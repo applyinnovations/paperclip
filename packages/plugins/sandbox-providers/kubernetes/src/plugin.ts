@@ -31,6 +31,7 @@ import { getAdapterDefaults, buildAdapterEnv, resolveRunAdapterType } from "./ad
 import { resolveImage } from "./image-allowlist.js";
 import { buildJobManifest } from "./pod-spec-builder.js";
 import { buildSandboxCrManifest, resolveSandboxShutdownMs } from "./sandbox-cr-builder.js";
+import { creationName, destroyCreation, inspectCreation } from "./creation-recovery.js";
 import { ensureTenant } from "./tenant-orchestrator.js";
 import { createPerRunSecret } from "./secret-manager.js";
 import { FastUploadInterceptor } from "./upload-interceptor.js";
@@ -40,13 +41,14 @@ import {
   sandboxCrOrchestrator,
   SandboxCrTimeoutError,
 } from "./sandbox-cr-orchestrator.js";
+import { AcquireDeadlineError, sandboxAcquireBudget } from "./acquire-deadline.js";
 import { createShutdownRenewer } from "./shutdown-renewal.js";
 import { describeExecError, execInPod, execInPodStreaming, openPodPty, wrapCommandWithEnv } from "./pod-exec.js";
 import { kubernetesApiUnavailableResult } from "./kubernetes-api-unavailable.js";
 import { openKubernetesLoginPtySession, type LoginPodExec } from "./login-pty.js";
 import { createLoginPtySessions, type LoginLeaseTarget } from "./login-pty-sessions.js";
 import { performSyncIn, performSyncOut, type PodStreamExec } from "./file-sync.js";
-import { checkLeaseResumable, confirmLeaseResourcesGone, destroyLeaseResources, inspectLeaseResources } from "./lease-lifecycle.js";
+import { checkLeaseResumable, confirmLeaseResourcesGone, destroyLeaseResources, inspectLeaseResources, isKubeNotFoundError } from "./lease-lifecycle.js";
 import { isKubeApiUnavailableError, logKubeApiAvailability } from "./kube-api-availability.js";
 import {
   checkPodIdentity,
@@ -611,6 +613,8 @@ const plugin = definePlugin({
     });
     const clients = makeKubeClients(kc);
 
+    const jobName = params.creationOperationId === undefined ? `pc-${newRunUlidDns()}` : creationName(params.creationOperationId);
+
     // Ensure the tenant namespace and all its RBAC / network policy resources
     // exist before we try to create the Job.
     await ensureTenant(clients, {
@@ -624,7 +628,6 @@ const plugin = definePlugin({
       resourceQuota: DEFAULT_RESOURCE_QUOTA,
     });
 
-    const jobName = `pc-${newRunUlidDns()}`;
     const secretName = `${jobName}-env`;
 
     const labels = paperclipLabels({
@@ -633,6 +636,8 @@ const plugin = definePlugin({
       companyId: params.companyId,
       adapterType: effectiveAdapterType,
     });
+
+    if (params.creationOperationId !== undefined) labels["paperclip.io/creation-operation-id"] = params.creationOperationId;
 
     const image = resolveImage(
       { imageOverride: null },
@@ -644,6 +649,8 @@ const plugin = definePlugin({
     const isSandboxCrBackend = config.backend === "sandbox-cr";
     const orchestrator = isSandboxCrBackend ? sandboxCrOrchestrator : jobOrchestrator;
 
+    const budget = sandboxAcquireBudget(isSandboxCrBackend ? params.acquireDeadlineAt : undefined, shutdown.shutdownMs);
+    budget.remainingMs();
     const manifest = isSandboxCrBackend
       ? buildSandboxCrManifest({
           namespace,
@@ -657,7 +664,7 @@ const plugin = definePlugin({
           runtimeClassName: config.runtimeClassName,
           imagePullSecrets: config.imagePullSecrets,
           activeDeadlineSec: config.podActivityDeadlineSec,
-          shutdownTime: new Date(shutdown.shutdownMs).toISOString(),
+          shutdownTime: new Date(budget.initialShutdownMs).toISOString(),
           terminationGraceSec: config.podTerminationGraceSec,
         })
       : buildJobManifest({
@@ -699,132 +706,140 @@ const plugin = definePlugin({
         },
         grant: scopedPolicyGrant,
       },
-      () => orchestrator.release(clients, namespace, jobName),
+      () => orchestrator.release(clients, namespace, jobName, ownerUid),
     );
 
-    // defaultEnv (non-secret base, e.g. the inference base URL) is layered first;
-    // the process-env secrets named by envKeys override it.
-    const adapterEnv = buildAdapterEnv(adapterDefaults);
-    adapterEnv.PAPERCLIP_NETWORK_EGRESS_POLICY = "kubernetes-default-deny";
-    adapterEnv.PAPERCLIP_NETWORK_EGRESS_GRANT_PATH = NETWORK_EGRESS_GRANT_PATH;
-    adapterEnv.PAPERCLIP_NETWORK_EGRESS_ALLOW_FQDNS = scopedNetworkEgress.allowFqdns.join(",");
-    adapterEnv.PAPERCLIP_NETWORK_EGRESS_ALLOW_CIDRS = scopedNetworkEgress.allowCidrs.join(",");
-    adapterEnv.PAPERCLIP_NETWORK_EGRESS_MODE = config.egressMode;
-    if (config.egressMode === "proxy") {
-      adapterEnv.PAPERCLIP_NETWORK_EGRESS_PROXY_ENFORCEMENT = config.egressProxy!.enforcement;
-    }
-    Object.assign(adapterEnv, buildEgressProxyEnv(config));
-    const bootstrapToken = generateBootstrapToken();
-
-    // Secret ownerRef: for job backend, the Job owns the Secret (cascade delete).
-    // For sandbox-cr backend, the Sandbox CR owns the Secret.
-    // NOTE: For sandbox-cr, if the Secret outlives the Sandbox due to a cluster
-    // quirk, the release() call will still clean it up via namespace GC or
-    // explicit delete in a future iteration.
-    await createPerRunSecret(clients, {
-      namespace,
-      secretName,
-      runId: params.runId,
-      ownerKind: isSandboxCrBackend ? "Sandbox" : "Job",
-      ownerApiVersion: isSandboxCrBackend ? "agents.x-k8s.io/v1beta1" : "batch/v1",
-      ownerName: jobName,
-      ownerUid,
-      bootstrapToken,
-      adapterEnv,
-    });
-
-    // A Sandbox lease is usable once its pod can take an exec. Wait for that
-    // here, on a start-up budget of its own, so a cold image pull or slow
-    // scheduling never eats the first command's timeout (a 15 s setup probe
-    // lost that race on every node without the image cached). A Sandbox that
-    // fails or never becomes Ready is released rather than handed out.
-    if (isSandboxCrBackend) {
-      try {
-        await sandboxCrOrchestrator.waitForCompletion(clients, namespace, jobName, {
-          timeoutMs: config.podStartTimeoutSec * 1000,
-          pollMs: 1000,
-          onApiAvailability: (event) => logKubeApiAvailability(pluginContext?.logger, params.runId, namespace, jobName, event),
-        });
-      } catch (readyError) {
-        try {
-          await orchestrator.release(clients, namespace, jobName);
-        } catch (releaseError) {
-          // The host classifies an acquisition failure by the errno or status
-          // on the error's cause chain (environmentAcquireErrorData). Point the
-          // cause at whichever error shows the API server was unreachable, so a
-          // control-plane restart is re-queued as provider-unavailable rather
-          // than failing the run as an opaque setup failure.
-          const cause = [readyError, releaseError].find(isKubeApiUnavailableError) ?? readyError;
-          throw new AggregateError(
-            [readyError, releaseError],
-            "Sandbox did not become Ready and could not be released",
-            { cause },
-          );
-        }
-        throw readyError;
+    try {
+      budget.remainingMs();
+      // defaultEnv (non-secret base, e.g. the inference base URL) is layered first;
+      // the process-env secrets named by envKeys override it.
+      const adapterEnv = buildAdapterEnv(adapterDefaults);
+      adapterEnv.PAPERCLIP_NETWORK_EGRESS_POLICY = "kubernetes-default-deny";
+      adapterEnv.PAPERCLIP_NETWORK_EGRESS_GRANT_PATH = NETWORK_EGRESS_GRANT_PATH;
+      adapterEnv.PAPERCLIP_NETWORK_EGRESS_ALLOW_FQDNS = scopedNetworkEgress.allowFqdns.join(",");
+      adapterEnv.PAPERCLIP_NETWORK_EGRESS_ALLOW_CIDRS = scopedNetworkEgress.allowCidrs.join(",");
+      adapterEnv.PAPERCLIP_NETWORK_EGRESS_MODE = config.egressMode;
+      if (config.egressMode === "proxy") {
+        adapterEnv.PAPERCLIP_NETWORK_EGRESS_PROXY_ENFORCEMENT = config.egressProxy!.enforcement;
       }
-      readySandboxesByLease.add(jobName);
+      Object.assign(adapterEnv, buildEgressProxyEnv(config));
+      const bootstrapToken = generateBootstrapToken();
+
+      // Secret ownerRef: for job backend, the Job owns the Secret (cascade delete).
+      // For sandbox-cr backend, the Sandbox CR owns the Secret.
+      // NOTE: For sandbox-cr, if the Secret outlives the Sandbox due to a cluster
+      // quirk, the release() call will still clean it up via namespace GC or
+      // explicit delete in a future iteration.
+      await createPerRunSecret(clients, {
+        namespace,
+        secretName,
+        runId: params.runId,
+        ownerKind: isSandboxCrBackend ? "Sandbox" : "Job",
+        ownerApiVersion: isSandboxCrBackend ? "agents.x-k8s.io/v1beta1" : "batch/v1",
+        ownerName: jobName,
+        ownerUid,
+        bootstrapToken,
+        adapterEnv,
+      });
+
+      if (isSandboxCrBackend) {
+        const configuredMs = config.podStartTimeoutSec * 1000;
+        const timeoutMs = Math.min(configuredMs, budget.remainingMs());
+        try {
+          await sandboxCrOrchestrator.waitForCompletion(clients, namespace, jobName, {
+            timeoutMs,
+            pollMs: 1000,
+            onApiAvailability: (event) => logKubeApiAvailability(pluginContext?.logger, params.runId, namespace, jobName, event),
+          });
+        } catch (error) {
+          if (error instanceof SandboxCrTimeoutError && timeoutMs < configuredMs) throw new AcquireDeadlineError();
+          throw error;
+        }
+        budget.remainingMs();
+      }
+
+      const podName = await orchestrator.findPod(clients, namespace, jobName);
+      // Pin the lease to this exact pod: the controller recreates a deleted pod
+      // under the same name, and that replacement must never pass for this one.
+      const podUid = isSandboxCrBackend && podName
+        ? await readPodUid(clients, namespace, podName)
+        : null;
+
+      if (isSandboxCrBackend) {
+        budget.remainingMs();
+        if (budget.initialShutdownMs < shutdown.shutdownMs) {
+          if (!podName || !podUid) throw new Error("Cannot extend a sandbox without a live pod identity");
+          await patchSandboxShutdownTime(clients, namespace, jobName, new Date(shutdown.shutdownMs).toISOString(), ownerUid);
+          budget.remainingMs();
+        }
+        readySandboxesByLease.add(jobName);
+      }
+
+      const leaseMetadata: KubernetesLeaseMetadata = {
+        image,
+        namespace,
+        jobName,
+        podName,
+        podUid,
+        // The deadline the Sandbox was created with, so a later "pod gone"
+        // can say the Sandbox expired (sandbox-gone.ts).
+        ...(isSandboxCrBackend ? { shutdownTime: new Date(shutdown.shutdownMs).toISOString() } : {}),
+        secretName,
+        phase: "Pending",
+        backend: config.backend,
+        scopedNetworkPolicyName,
+        scopedNetworkEgress,
+        // Native file sync streams over a pod exec; only the sandbox-cr backend
+        // exposes one. Flag the job backend so the server keeps the base64 fallback
+        // rather than routing its sync to a hook that would reject immediately.
+        nativeFileSyncUnsupported: config.backend !== "sandbox-cr",
+        shutdownAt: new Date(shutdown.shutdownMs).toISOString(),
+        // A Sandbox without a caller deadline lives as long as it is in use.
+        renewShutdownTime: isSandboxCrBackend && !shutdown.requested,
+      };
+      holdShutdownRenewal({
+        leaseId: jobName,
+        metadata: leaseMetadata as unknown as Record<string, unknown>,
+        config,
+        clients,
+        namespace,
+        shutdownMs: shutdown.shutdownMs,
+      });
+
+      // Only the Sandbox shutdown time is an absolute, controller-enforced
+      // deadline. A Job's activeDeadlineSeconds counts from when it starts, so a
+      // job lease attests no expiry and a caller with a deadline fails closed.
+      const attestedExpiresAt =
+        isSandboxCrBackend && shutdown.requested ? new Date(shutdown.shutdownMs).toISOString() : undefined;
+      loginPtySessions.rememberLease({
+        providerLeaseId: jobName,
+        companyId: params.companyId,
+        environmentId: params.environmentId,
+        config,
+        namespace,
+        podName,
+        backend: config.backend,
+        expiresAtMs: isSandboxCrBackend ? shutdown.shutdownMs : null,
+      });
+
+      return {
+        providerLeaseId: jobName,
+        metadata: leaseMetadata as unknown as Record<string, unknown>,
+        ...(attestedExpiresAt ? { expiresAt: attestedExpiresAt } : {}),
+      };
+    } catch (error) {
+      forgetLeaseState(jobName);
+      try {
+        await orchestrator.release(clients, namespace, jobName, ownerUid);
+      } catch (releaseError) {
+        if (!isKubeNotFoundError(releaseError)) {
+          // Preserve transient API diagnostics across the RPC boundary.
+          const cause = [error, releaseError].find(isKubeApiUnavailableError) ?? error;
+          throw new AggregateError([error, releaseError], "Sandbox acquisition and cleanup failed", { cause });
+        }
+      }
+      throw error;
     }
-
-    const podName = await orchestrator.findPod(clients, namespace, jobName);
-    // Pin the lease to this exact pod: the controller recreates a deleted pod
-    // under the same name, and that replacement must never pass for this one.
-    const podUid = isSandboxCrBackend && podName
-      ? await readPodUid(clients, namespace, podName)
-      : null;
-
-    const leaseMetadata: KubernetesLeaseMetadata = {
-      image,
-      namespace,
-      jobName,
-      podName,
-      podUid,
-      // The deadline the Sandbox was created with, so a later "pod gone"
-      // can say the Sandbox expired (sandbox-gone.ts).
-      ...(isSandboxCrBackend ? { shutdownTime: new Date(shutdown.shutdownMs).toISOString() } : {}),
-      secretName,
-      phase: "Pending",
-      backend: config.backend,
-      scopedNetworkPolicyName,
-      scopedNetworkEgress,
-      // Native file sync streams over a pod exec; only the sandbox-cr backend
-      // exposes one. Flag the job backend so the server keeps the base64 fallback
-      // rather than routing its sync to a hook that would reject immediately.
-      nativeFileSyncUnsupported: config.backend !== "sandbox-cr",
-      shutdownAt: new Date(shutdown.shutdownMs).toISOString(),
-      // A Sandbox without a caller deadline lives as long as it is in use.
-      renewShutdownTime: isSandboxCrBackend && !shutdown.requested,
-    };
-    holdShutdownRenewal({
-      leaseId: jobName,
-      metadata: leaseMetadata as unknown as Record<string, unknown>,
-      config,
-      clients,
-      namespace,
-      shutdownMs: shutdown.shutdownMs,
-    });
-
-    // Only the Sandbox shutdown time is an absolute, controller-enforced
-    // deadline. A Job's activeDeadlineSeconds counts from when it starts, so a
-    // job lease attests no expiry and a caller with a deadline fails closed.
-    const attestedExpiresAt =
-      isSandboxCrBackend && shutdown.requested ? new Date(shutdown.shutdownMs).toISOString() : undefined;
-    loginPtySessions.rememberLease({
-      providerLeaseId: jobName,
-      companyId: params.companyId,
-      environmentId: params.environmentId,
-      config,
-      namespace,
-      podName,
-      backend: config.backend,
-      expiresAtMs: isSandboxCrBackend ? shutdown.shutdownMs : null,
-    });
-
-    return {
-      providerLeaseId: jobName,
-      metadata: leaseMetadata as unknown as Record<string, unknown>,
-      ...(attestedExpiresAt ? { expiresAt: attestedExpiresAt } : {}),
-    };
   },
 
   async onEnvironmentResumeLease(
@@ -1026,6 +1041,13 @@ const plugin = definePlugin({
   ): Promise<PluginEnvironmentTerminationReceipt | void> {
     if (!params.providerLeaseId) return;
     const config = kubernetesProviderConfigSchema.parse(params.config);
+    if (params.leaseMetadata?.failedCreateCleanup !== undefined) {
+      return destroyCreation({
+        clients: makeKubeClients(createKubeConfig(config)),
+        namespace: deriveTenantNamespace(config, params.companyId),
+        config,
+      }, params);
+    }
     const namespace =
       typeof params.leaseMetadata?.namespace === "string"
         ? params.leaseMetadata.namespace
@@ -1077,6 +1099,13 @@ const plugin = definePlugin({
     params: PluginEnvironmentInspectLeaseParams,
   ): Promise<PluginEnvironmentLeaseObservation> {
     const config = kubernetesProviderConfigSchema.parse(params.config);
+    if (params.creationOperation !== undefined) {
+      return inspectCreation({
+        clients: makeKubeClients(createKubeConfig(config)),
+        namespace: deriveTenantNamespace(config, params.companyId),
+        config,
+      }, params);
+    }
     const namespace =
       typeof params.leaseMetadata?.namespace === "string"
         ? params.leaseMetadata.namespace
@@ -1100,6 +1129,7 @@ const plugin = definePlugin({
       name: params.providerLeaseId,
       backend: leaseBackend,
       podName,
+      podUid: leasePodUid(params.leaseMetadata),
     });
     return { providerLeaseId: params.providerLeaseId, state };
   },

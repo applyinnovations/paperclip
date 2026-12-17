@@ -25,6 +25,7 @@ import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { unadmittedChatWakeupCondition } from "../durable-chat-wakeup.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { issueService } from "../issues.js";
+import { hasPendingAgentExecutionStage } from "../issue-execution-policy.js";
 import { legacyControllerOwnerStamp } from "../legacy-controller-lease.js";
 import { currentProcessProbe, proveOwnerGone, type OwnerProof, type LocalOwnerStamp } from "../owner-proof.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
@@ -44,8 +45,15 @@ import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
 import { continueSweepTaskFromSavedWork } from "./sweep-saved-work-continuation.js";
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
-import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS, strandedHoldContinuesAutomatically,
-  type StrandedHoldRun } from "./stranded-hold-continuation.js";
+import {
+  isStrandedHoldAutoContinuableOwner,
+  STRANDED_CONTINUATION_MAX_AGE_MS,
+  STRANDED_KIND,
+  STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS,
+  strandedHoldContinuesAutomatically,
+  type StrandedHoldRun,
+} from "./stranded-hold-continuation.js";
+import { STRANDED_RUNTIME_RECOVERY_WAKE_POLICY_TYPE } from "./stranded-runtime-routing.js";
 import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import {
@@ -351,7 +359,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         .orderBy(desc(issueRecoveryActions.createdAt)),
     ]);
 
-    const strandedRunIds = [...actionMap.values()].filter(action => action.kind === STRANDED_KIND && action.ownerType === "board")
+    const strandedRunIds = [...actionMap.values()]
+      .filter(action => action.kind === STRANDED_KIND && isStrandedHoldAutoContinuableOwner(action))
       .map(action => action.evidence?.latestRunId).filter((id): id is string => typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id));
     const strandedRuns = new Map<string, StrandedHoldRun>((strandedRunIds.length ? await database.select({ id: heartbeatRuns.id,
       agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
@@ -633,8 +642,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         -- counts it pending for its bound and starts it once it is overdue
         and not (${issues.status} = 'blocked' and ra.cause not in ('configuration_incomplete', 'ownership_owner_unprovable')
           and coalesce(ra.evidence#>>'{systemRecovery,state}', '') in ('scheduled', 'running', 'awaiting_evidence'))
-        -- except a recent board escalation, which the predicate judges by its failed run's cause
-        and not (ra.kind = ${STRANDED_KIND} and ra.owner_type = 'board' and exists (select 1 from heartbeat_runs sr
+        -- except a recent stranded escalation (board-owned or agent-routed runtime outage), which the predicate judges by its failed run's cause
+        and not (ra.kind = ${STRANDED_KIND}
+          and (ra.owner_type = 'board' or (ra.owner_type = 'agent' and ra.wake_policy->>'type' = ${STRANDED_RUNTIME_RECOVERY_WAKE_POLICY_TYPE}))
+          and exists (select 1 from heartbeat_runs sr
           where sr.company_id = ra.company_id and sr.id::text = ra.evidence->>'latestRunId'
             and (sr.finished_at > ${new Date(at.getTime() - STRANDED_CONTINUATION_MAX_AGE_MS).toISOString()}::timestamptz
               or (sr.finished_at > ${new Date(at.getTime() - STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS).toISOString()}::timestamptz
@@ -1001,14 +1012,17 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   async function liftBlockBehindLiveRun(issue: IssueRow, at: Date): Promise<boolean> {
     const publications: ActivityPublication[] = [];
     const lifted = await db.transaction(async tx => {
-      const [current] = await tx.select(issueColumns).from(issues)
+      const [locked] = await tx.select({ ...issueColumns, executionPolicy: issues.executionPolicy }).from(issues)
         .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
-      if (!current || current.status !== "blocked" || current.statusVersion !== issue.statusVersion) return false;
+      if (!locked || locked.status !== "blocked" || locked.statusVersion !== issue.statusVersion) return false;
+      const { executionPolicy, ...current } = locked;
       const fresh = (await loadFacts(issue.companyId, [current], { database: tx as unknown as Db, proveOwners: false })).get(current.id)!;
       const verdict = evaluateAssignedWork(fresh, at);
       if (verdict.kind !== "violation" || verdict.reason !== "blocked_with_live_run") return false;
       const running = fresh.activeRuns.some(run => run.id === verdict.runId && run.status === "running");
-      const status = running ? "in_progress" : "todo";
+      // A pending agent review/approval stage goes back to its reviewer, not to implementation.
+      const status = hasPendingAgentExecutionStage({ ...current, executionPolicy }, current.assigneeAgentId)
+        ? "in_review" : running ? "in_progress" : "todo";
       await issueService(tx as unknown as Db).update(issue.id, { status }, tx);
       await logActivity(tx as unknown as Db, {
         companyId: issue.companyId, actorType: "system", actorId: "system", agentId: issue.assigneeAgentId, runId: null,

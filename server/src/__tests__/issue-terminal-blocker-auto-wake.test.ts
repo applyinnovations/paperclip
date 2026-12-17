@@ -8,6 +8,7 @@ import { ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON } from "@paperclipai/shared
 import { attentionService } from "../services/attention.js";
 import { loadTerminalBlockerAutoWakeStates, terminalBlockerAutoWakeKey } from "../services/attention-source-eligibility.js";
 import { decisionRetentionService } from "../services/decision-retention.js";
+import { ROUTABLE_BLOCKED_ROLLOUT_AT } from "../services/routable-blocked.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { terminalBlockerManagerWakeKey, wakeStrandedTerminalBlocker } from "../services/recovery/terminal-blocker-auto-wake.js";
 import { createHeartbeatQueue, shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
@@ -47,7 +48,7 @@ const ago = (minutes: number) => new Date(Date.now() - minutes * MINUTE);
     db = createDb(external ?? temporary!.connectionString);
     db.$client.options.onnotice = () => {};
   }, 30_000);
-  afterEach(async () => { afterAutoWakeSnapshot.once = null; vi.restoreAllMocks(); await db.execute(sql`truncate companies cascade`); });
+  afterEach(async () => { afterAutoWakeSnapshot.once = null; vi.unstubAllEnvs(); vi.restoreAllMocks(); await db.execute(sql`truncate companies cascade`); });
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
 
   /** Records each wake the way the queue does, so later passes see it. */
@@ -500,6 +501,96 @@ const ago = (minutes: number) => new Date(Date.now() - minutes * MINUTE);
       // Without a manager the board gets the card, and the keep with it.
       expect(await blockerCard(f.companyId, f.terminal.id)).toHaveLength(1);
       await expect(keep()).resolves.toMatchObject({ keep: true });
+    });
+
+    // APP-5695: bounded manager-escalation SLA on top of APP-2066.
+    it("keeps a manager-escalated root hidden during the SLA window, surfaces 1 collapsed card after expiry, and re-suppresses on progress or reassignment", async () => {
+      const f = await fixture({ quietMinutes: 30, managerStatus: "idle", dependents: 1 });
+      const transitionAt = new Date(ROUTABLE_BLOCKED_ROLLOUT_AT.getTime() + 60_000);
+      // Build a 3-hop chain with intermediate board unblockDescriptors behind the agent-owned root.
+      const [release] = await db.insert(issues).values({
+        companyId: f.companyId, identifier: `${f.terminal.identifier}-R`, title: "Release child", status: "blocked",
+        assigneeAgentId: f.developer, unblockDescriptor: { owner: "board", action: "Unblock release" },
+        blockedTransitionAt: transitionAt, createdAt: ago(30), updatedAt: ago(30),
+      }).returning();
+      const [verify] = await db.insert(issues).values({
+        companyId: f.companyId, identifier: `${f.terminal.identifier}-V`, title: "Verify child", status: "blocked",
+        assigneeAgentId: f.developer, unblockDescriptor: { owner: "board", action: "Unblock verify" },
+        blockedTransitionAt: transitionAt, createdAt: ago(30), updatedAt: ago(30),
+      }).returning();
+      await db.update(issues).set({
+        unblockDescriptor: { owner: "board", action: "Unblock build" }, blockedTransitionAt: transitionAt,
+      }).where(eq(issues.id, f.dependents[0]!.id));
+      await db.insert(issueRelations).values([
+        { companyId: f.companyId, issueId: f.dependents[0]!.id, relatedIssueId: release!.id, type: "blocks" },
+        { companyId: f.companyId, issueId: release!.id, relatedIssueId: verify!.id, type: "blocks" },
+      ]);
+
+      const { enqueueWakeup } = wakeRecorder(f.companyId);
+      await sweep(f, enqueueWakeup);
+      await endWakes(f.companyId, 16);
+      await sweep(f, enqueueWakeup);
+      await endWakes(f.companyId, 1);
+      const escalated = await sweep(f, enqueueWakeup);
+      expect(escalated).toMatchObject({ exhausted: true, escalated: true });
+      await endWakes(f.companyId, 1);
+
+      // Within the 24h SLA: stays hidden in both full feed and summaryOnly (and intermediate cards are suppressed).
+      expect(await blockerCard(f.companyId, f.terminal.id)).toEqual([]);
+      expect((await attentionService(db).list(f.companyId, { userId: "board-user" }))
+        .items.filter(item => item.sourceKind === "blocker_attention")).toEqual([]);
+      expect(await summaryCount(f.companyId)).toBe(0);
+
+      // After 25h on the same stall fingerprint with no live run: surfaces 1 collapsed card naming Blocks 3 tasks and age.
+      const backdated = new Date(Date.now() - 25 * 60 * MINUTE);
+      await db.update(activityLog).set({ createdAt: backdated }).where(and(
+        eq(activityLog.companyId, f.companyId),
+        eq(activityLog.entityId, f.terminal.id),
+        eq(activityLog.action, "issue.terminal_blocker_manager_escalation"),
+      ));
+
+      const expiredFeed = await attentionService(db).list(f.companyId, { userId: "board-user" });
+      const expiredCards = expiredFeed.items.filter(item => item.sourceKind === "blocker_attention");
+      expect(expiredCards).toHaveLength(1);
+      expect(expiredCards[0]).toMatchObject({
+        dedupKey: `blocker:${f.terminal.id}`,
+        subject: { id: f.terminal.id },
+        detail: { kind: "blocker", blockedTaskCount: 3 },
+      });
+      expect(expiredCards[0]!.whyNow).toContain("Manager escalation (CTO) unresolved for 25h.");
+      expect(expiredCards[0]!.whyNow).toContain("Blocks 3 tasks");
+
+      const expiredSummary = await attentionService(db).list(f.companyId, { userId: "board-user", summaryOnly: true });
+      expect(expiredSummary.countsBySourceKind.blocker_attention).toBe(1);
+      expect(expiredSummary.items.find(item => item.dedupKey === `blocker:${f.terminal.id}`)?.whyNow)
+        .toContain("Blocks 3 tasks");
+
+      // Custom PAPERCLIP_BLOCKER_MANAGER_ESCALATION_SLA_MS overrides the default window.
+      vi.stubEnv("PAPERCLIP_BLOCKER_MANAGER_ESCALATION_SLA_MS", String(48 * 60 * MINUTE));
+      expect(await blockerCard(f.companyId, f.terminal.id)).toEqual([]);
+      expect(await summaryCount(f.companyId)).toBe(0);
+      vi.unstubAllEnvs();
+
+      // Active run on the root re-suppresses immediately even past SLA.
+      const [liveRun] = await db.insert(heartbeatRuns).values({
+        companyId: f.companyId, agentId: f.manager, status: "running",
+        contextSnapshot: { issueId: f.terminal.id },
+      }).returning();
+      expect(await blockerCard(f.companyId, f.terminal.id)).toEqual([]);
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: ago(1), updatedAt: ago(1) })
+        .where(eq(heartbeatRuns.id, liveRun!.id));
+      expect(await blockerCard(f.companyId, f.terminal.id)).toHaveLength(1);
+
+      // Reassignment to another agent with a reachable manager changes the stall fingerprint and re-suppresses immediately.
+      const replacementOwner = randomUUID();
+      await db.insert(agents).values({
+        id: replacementOwner, companyId: f.companyId, name: "Engineer 2", role: "engineer", status: "idle",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {}, reportsTo: f.manager,
+      });
+      await db.update(issues).set({ assigneeAgentId: replacementOwner, statusVersion: 1, updatedAt: ago(30) })
+        .where(eq(issues.id, f.terminal.id));
+      expect(await blockerCard(f.companyId, f.terminal.id)).toEqual([]);
+      expect(await summaryCount(f.companyId)).toBe(0);
     });
   });
 });

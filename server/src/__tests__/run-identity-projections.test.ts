@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { applyPendingMigrations, createDb, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { applyPendingMigrations, createDb, heartbeatRunEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { captureIdentityQueries, seedIdentityProjection, type IdentityQuery } from "./helpers/run-identity-projection-fixture.js";
-import { captureRunIdentity } from "../services/run-identity.js";
+import { captureRunIdentity, reserveSteeredIdentity } from "../services/run-identity.js";
 import { projectToolContext } from "../services/project-tool-context.js";
 import { boundRunIssueId } from "../services/run-task-binding.js";
 
@@ -34,11 +34,29 @@ const scopes = ["identity", "task_authorization", "token_broker"] as const;
       status: "running", responsibleUserId: "operator", activeIdentityContextId: full.run.activeIdentityContextId });
     expect(narrow.run).not.toHaveProperty("runnerProfileJson");
     expect(narrow.run).not.toHaveProperty("resultJson");
-    const query = queries.find(query => query.sql.includes('from "heartbeat_runs"') && query.sql.includes("for no key update"))!;
+    expect(queries.some(query => /for (no key )?update/i.test(query.sql))).toBe(false);
+    const query = queries.find(query => query.sql.includes('from "heartbeat_runs"'))!;
+    expect(query).toBeDefined();
     const rows = await db.$client.unsafe(query.sql, query.params as never[]).raw();
     expect(rows).toHaveLength(1);
     expect(rows[0]!.reduce((bytes, value) => bytes + (value?.byteLength ?? 0), 0)).toBeLessThan(2_048);
     expect((await captureRunIdentity(db, f)).run).toEqual(full.run);
+
+    // The locking slow path (pending steered context) must also stay bounded.
+    const pending = await reserveSteeredIdentity(db, f);
+    await db.insert(heartbeatRunEvents).values({
+      companyId: f.companyId, runId: f.runId, agentId: f.agentId,
+      seq: 1, eventType: "item.completed", sourceEventId: randomUUID(),
+      payload: { prpEvent: { turnId: "proj-turn", itemId: `proj-turn:steer:${pending!.messageId}`, payload: { kind: "steering_acknowledgement" } } },
+    });
+    const slowQueries: IdentityQuery[] = [];
+    const steered = await captureRunIdentity(captureIdentityQueries(db, slowQueries), f, { readScope });
+    expect(steered.context?.id).toBe(pending!.id);
+    const lockedQuery = slowQueries.find(q => q.sql.includes('from "heartbeat_runs"') && q.sql.includes("for no key update"))!;
+    expect(lockedQuery).toBeDefined();
+    const lockedRows = await db.$client.unsafe(lockedQuery.sql, lockedQuery.params as never[]).raw();
+    expect(lockedRows).toHaveLength(1);
+    expect(lockedRows[0]!.reduce((bytes, value) => bytes + (value?.byteLength ?? 0), 0)).toBeLessThan(2_048);
   });
 
   it("preserves task binding types and legacy non-object contexts", async () => {

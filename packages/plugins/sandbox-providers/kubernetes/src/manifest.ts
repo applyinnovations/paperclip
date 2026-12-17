@@ -1,7 +1,8 @@
 import type { PaperclipPluginManifestV1 } from "@paperclipai/plugin-sdk";
+import { DEFAULT_POD_START_TIMEOUT_SEC } from "./acquire-deadline.js";
 
 const PLUGIN_ID = "paperclip.kubernetes-sandbox-provider";
-const PLUGIN_VERSION = "0.1.0-alpha.2";
+const PLUGIN_VERSION = "0.1.0-alpha.4";
 
 const manifest: PaperclipPluginManifestV1 = {
   id: PLUGIN_ID,
@@ -19,7 +20,9 @@ const manifest: PaperclipPluginManifestV1 = {
   environmentDrivers: [
     {
       driverKey: "kubernetes",
+      creationOperationVersion: 1,
       kind: "sandbox_provider",
+      defaultAcquireTimeoutMs: DEFAULT_POD_START_TIMEOUT_SEC * 1000,
       displayName: "Kubernetes",
       description:
         "Dispatches agent runs in per-tenant Kubernetes namespaces. Default backend (sandbox-cr, alpha) uses kubernetes-sigs/agent-sandbox for multi-command exec; fallback backend (job) uses stable batch/v1 Job for clusters without agent-sandbox installed.",
@@ -118,6 +121,13 @@ const manifest: PaperclipPluginManifestV1 = {
             type: "integer",
             minimum: 0,
             description: "Seconds after a Job completes before it is garbage-collected (default: 900).",
+          },
+          timeoutMs: {
+            type: "integer",
+            minimum: 1,
+            maximum: 86_400_000,
+            description:
+              "Optional host RPC budget in milliseconds before transport overhead. Lease acquisition defaults to the 300-second pod startup budget.",
           },
           podActivityDeadlineSec: {
             type: "integer",

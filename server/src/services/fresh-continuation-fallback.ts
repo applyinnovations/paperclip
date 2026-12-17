@@ -31,7 +31,7 @@ import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
-import { isActiveAgentReviewStage } from "./issue-execution-policy.js";
+import { hasPendingAgentExecutionStage, isActiveAgentReviewStage, REVIEW_STAGE_RECOVERY_RESTORED } from "./issue-execution-policy.js";
 import { PERMANENT_FAILURE_CODES, RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
 import { PROVIDER_ARTIFACT_WAIT_KEY, PROVIDER_ARTIFACT_WAIT_RETRY_REASON } from "./provider-artifact-wait.js";
@@ -832,12 +832,14 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
   }
   if (issue.status === "blocked") {
-    const restoredStatus = blockedReviewPreviousStatus ?? "todo";
+    const pendingReviewStage = hasPendingAgentExecutionStage(issue, issue.assigneeAgentId);
+    const restoredStatus = blockedReviewPreviousStatus ?? (pendingReviewStage ? "in_review" : "todo");
     await tx.update(issues).set({ status: restoredStatus, unblockDescriptor: null, blockedTransitionAt: null,
       blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
     await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR, action: "issue.updated",
       entityType: "issue", entityId: issue.id, agentId: issue.assigneeAgentId, runId: run.id,
       details: { status: restoredStatus, previousStatus: "blocked", reason: "fresh_continuation", recoveryActionId: primaryId,
+        ...(restoredStatus === "in_review" && pendingReviewStage ? { reasonCode: REVIEW_STAGE_RECOVERY_RESTORED } : {}),
         _previous: { status: "blocked" } } });
   }
   await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR,
@@ -900,11 +902,14 @@ async function settleLateHolds(tx: Db, input: { companyId: string; issue: typeof
     }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
   }
   if (ownsBlock) {
-    await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
+    const pendingReviewStage = hasPendingAgentExecutionStage(issue, issue.assigneeAgentId);
+    const status = pendingReviewStage ? "in_review" : "todo";
+    await tx.update(issues).set({ status, unblockDescriptor: null, blockedTransitionAt: null,
       blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
     await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR, action: "issue.updated",
       entityType: "issue", entityId: issue.id, agentId: run.agentId, runId: run.id,
-      details: { status: "todo", previousStatus: "blocked", reason: "fresh_continuation", recoveryActionId: prior.id,
+      details: { status, previousStatus: "blocked", reason: "fresh_continuation", recoveryActionId: prior.id,
+        ...(pendingReviewStage ? { reasonCode: REVIEW_STAGE_RECOVERY_RESTORED } : {}),
         _previous: { status: "blocked" } } });
   }
 }

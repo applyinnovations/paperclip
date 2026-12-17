@@ -15,7 +15,8 @@ import { assertWorkspaceFilePathAllowed } from "./workspace-file-resources.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { getStorageService } from "../storage/index.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
-import { persistActivity, publishActivity } from "./activity-log.js";
+import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { hasPendingAgentExecutionStage, REVIEW_STAGE_RECOVERY_RESTORED } from "./issue-execution-policy.js";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { inspectWorkspaceRecoverySource } from "./workspace-recovery-source.js";
@@ -323,6 +324,26 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
 }
 
 /**
+ * Releases a recovery hold's own Blocked status. A pending agent review or
+ * approval stage returns to its reviewer (`in_review`, recorded as an
+ * `issue.updated`); any other task returns to `todo`.
+ */
+async function releaseOwnedRecoveryBlock(tx: Db, input: { companyId: string; issue: typeof issues.$inferSelect;
+  run: { id: string }; recoveryActionId: string; now: Date }): Promise<ActivityPublication | null> {
+  const { issue, now } = input;
+  const reviewStage = hasPendingAgentExecutionStage(issue, issue.assigneeAgentId);
+  await tx.update(issues).set({ status: reviewStage ? "in_review" : "todo", unblockDescriptor: null, blockedTransitionAt: null,
+    blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));
+  if (!reviewStage) return null;
+  const { publication } = await persistActivity(tx, { companyId: input.companyId, actorType: "system",
+    actorId: "workspace-recovery", action: "issue.updated", entityType: "issue", entityId: issue.id,
+    agentId: issue.assigneeAgentId, runId: input.run.id, details: { status: "in_review", previousStatus: issue.status,
+      reason: REVIEW_STAGE_RECOVERY_RESTORED, reasonCode: REVIEW_STAGE_RECOVERY_RESTORED,
+      recoveryActionId: input.recoveryActionId, _previous: { status: issue.status } } });
+  return publication;
+}
+
+/**
  * Settles a retained-file hold whose source can never be verified. In one
  * transaction it abandons the unverified workspace epoch, resolves the hold
  * with a named outcome, and hands the task to its normal continuation from the
@@ -409,10 +430,9 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
       || ${JSON.stringify({ replacementDenied: RETAINED_SOURCE_FALLBACK_OUTCOME })}::jsonb` }).where(and(
       eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id)));
-    if (ownsBlock) {
-      await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
-        blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));
-    }
+    const statusPublication = ownsBlock
+      ? await releaseOwnedRecoveryBlock(tx as unknown as Db, { companyId: input.companyId, issue, run, recoveryActionId: action.id, now })
+      : null;
     await notifyDeferredWakesForIssue(tx, input);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
@@ -423,10 +443,13 @@ export async function continueFromLastSavedWorkspace(input: Source & {
       actorId: "workspace-recovery", action: "issue.workspace_recovery_continued_from_last_saved", entityType: "issue",
       entityId: issue.id, runId: run.id, details: { recoveryActionId: action.id, failureCode: current.system.failure?.code ?? null,
         ...fallback } });
-    return { result: { kind: "continued" as const }, publication };
+    return { result: { kind: "continued" as const }, publication, statusPublication };
   });
   if (outcome.publication) {
-    try { publishActivity(outcome.publication.publication); } catch { logger.warn({ runId: input.runId }, "Recovery activity delivery deferred"); }
+    try {
+      if (outcome.statusPublication) publishActivity(outcome.statusPublication);
+      publishActivity(outcome.publication.publication);
+    } catch { logger.warn({ runId: input.runId }, "Recovery activity delivery deferred"); }
   }
   return outcome.result;
 }
@@ -540,23 +563,28 @@ export async function settleSiblingRecoveredHold(db: Db, input: Source) {
     // so saved input and normal wakes continue the task. An export hold's
     // status stays with its own result finalization. A newer decision's
     // Blocked status is kept.
+    let statusPublication: ActivityPublication | null = null;
     if (noReplayHold && holdOwnsBlockedStatus(action, issue, run)) {
-      await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
-        blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));
+      statusPublication = await releaseOwnedRecoveryBlock(tx as unknown as Db,
+        { companyId: input.companyId, issue, run, recoveryActionId: action.id, now });
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
       await notifyStatusCardIssueChange(tx, input.companyId);
       await notifyRoutineExecutionStatus(tx, issue.id, input.companyId);
     }
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
-    return persistActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "workspace-recovery",
+    const recovered = await persistActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "workspace-recovery",
       action: "issue.workspace_recovered", entityType: "issue", entityId: issue.id, runId: run.id,
       details: { recoveryActionId: action.id, recoveredByRecoveryActionId: siblingActionId, receiptId,
         summary: "Saved work recovered by another recovery of the same run." } });
+    return { ...recovered, statusPublication };
   });
   if (settled === "unverified") return "unverified" as const;
   if (settled && settled !== "already") {
-    try { publishActivity(settled.publication); } catch { logger.warn({ runId: input.runId }, "Recovery activity delivery deferred"); }
+    try {
+      if (settled.statusPublication) publishActivity(settled.statusPublication);
+      publishActivity(settled.publication);
+    } catch { logger.warn({ runId: input.runId }, "Recovery activity delivery deferred"); }
   }
   return settled ? "settled" as const : "none" as const;
 }

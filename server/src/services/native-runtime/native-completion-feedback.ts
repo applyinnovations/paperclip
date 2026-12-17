@@ -394,6 +394,7 @@ export async function nativeCompletionFeedback(
     }
   }
   await assertNativeHumanBlockerRequest(db, {
+    contextSnapshot: run.contextSnapshot,
     companyId: run.companyId, issueId: issue.id, runId, agentId: run.agentId, conversationMode: isConversation(issue),
   }, result);
   if (interaction) {

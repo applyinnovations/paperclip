@@ -8,8 +8,9 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDb } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { currentProcessStartedAtMs } from "./controller-process-identity.js";
-import { currentLocalOwnerStamp } from "./owner-proof.js";
-import { readWorkspaceSourceHold, workspaceSourceHoldsDirectory } from "./workspace-source-holds.js";
+import { registerControllerInstanceDb, resetControllerInstanceLeaseForTests } from "./controller-instance-lease.js";
+import { currentLocalOwnerStamp, proveOwnerGone } from "./owner-proof.js";
+import { readWorkspaceSourceHold, releaseWorkspaceSourceHolds, workspaceSourceHoldsDirectory } from "./workspace-source-holds.js";
 import {
   assertCurrentWorkspaceSourceHeld, currentWorkspaceSourceSignal, IsolatedRepositorySourceBusy, WorkspaceLockLeaseLost,
   WorkspaceSourceQuarantined, withIsolatedRepositorySourceLock, withWorkspaceSourceLocks,
@@ -258,6 +259,45 @@ describePostgres("workspace source lock holder lifetime", () => {
       expect(Date.now() - lostAt).toBeLessThan(5_000);
     });
     await vi.waitFor(async () => expect(await sourceLockConnections()).toBe(0));
+  });
+
+  it("keeps a fenced writer in another PID space quarantined until its filesystem work settles", async () => {
+    const companyId = randomUUID(), issueId = randomUUID(), holderId = randomUUID();
+    const key = sourceKey(companyId, issueId);
+    const owner = {
+      ...currentLocalOwnerStamp("workspace_source_hold"), bootId: randomUUID(),
+      processSpace: "other-pid-space", touchedAt: "2000-01-01T00:00:00.000Z",
+    };
+    await db.execute(sql`insert into controller_instances (boot_id, process_space, pid, lease_expires_at, fenced_at)
+      values (${owner.bootId}, ${owner.processSpace}, ${process.pid}, now() - interval '1 day', now())`);
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "source-fenced-"));
+    const file = path.join(root, "tracked.txt");
+    const resume = deferred();
+    const writer = resume.promise.then(() => fs.writeFile(file, "old writer"))
+      .finally(() => releaseWorkspaceSourceHolds([key], holderId));
+    registerControllerInstanceDb(db);
+    try {
+      await fs.mkdir(workspaceSourceHoldsDirectory(), { recursive: true });
+      await fs.writeFile(path.join(workspaceSourceHoldsDirectory(), `${createHash("sha256").update(key).digest("hex")}.json`),
+        JSON.stringify({ version: 1, key, holderId, owner, acquiredAt: owner.touchedAt }));
+      expect(await proveOwnerGone(owner)).toEqual({ verdict: "gone", reason: "controller_fenced" });
+      const successor = vi.fn(async () => fs.writeFile(file, "successor"));
+      await expect(withIsolatedRepositorySourceLock(other, companyId, issueId, successor))
+        .rejects.toBeInstanceOf(WorkspaceSourceQuarantined);
+      expect(successor).not.toHaveBeenCalled();
+      expect(await readWorkspaceSourceHold(key)).toMatchObject({ holderId });
+      await vi.waitFor(async () => expect(await sourceLockConnections()).toBe(0));
+      resume.resolve();
+      await writer;
+      expect(await fs.readFile(file, "utf8")).toBe("old writer");
+      await withIsolatedRepositorySourceLock(other, companyId, issueId, successor);
+      expect(await fs.readFile(file, "utf8")).toBe("successor");
+    } finally {
+      resetControllerInstanceLeaseForTests();
+      resume.resolve();
+      await writer;
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 
   it("judges a hold left by another server process by proof of that process, not by age", async () => {

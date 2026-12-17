@@ -171,6 +171,7 @@ import {
   NATIVE_STATUS_COMMITTER_ACTOR_ID,
 } from "../issue-rewake-throttle.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
+import { restoreBlockedPendingStageForAdmittedRun } from "../interruption-block-release.js";
 import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   isDependencyResolvedWakePayload,
@@ -301,6 +302,10 @@ export class ChatControlRecoveryUnresolvedError extends Error {
   }
 }
 
+/** Queued retry/recovery runs that hand a recovery-blocked pending review stage back on claim. */
+const RECOVERY_RETRY_CLAIM_WAKE_REASONS = new Set([
+  "task_retry", "retry_failed_run", "issue_recovery_action_restored", "execution_review_participant_recovery",
+]);
 const RUNNING_ISSUE_WAKE_REASONS_REQUIRING_FOLLOWUP = new Set([
   CHAT_COMPLETION_WAKE_REASON,
   "approval_approved",
@@ -1498,9 +1503,26 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       return { ownsIssue, blocked: false };
     }
+    const claimActivityPublications: ActivityPublication[] = [];
+    const claimsRecoveryRetry = RECOVERY_RETRY_CLAIM_WAKE_REASONS.has(readNonEmptyString(context.wakeReason) ?? "")
+      || Boolean(readNonEmptyString(context.taskRetryRequestId) || context.explicitUserContinuation);
     async function bindClaimedIssueExecution(tx: Db, ownsIssue: boolean, claimedRun: typeof heartbeatRuns.$inferSelect | null | undefined) {
       if (!claimedRun || !issueId || !ownsIssue) return;
       await notifyStatusCardIssueChange(tx, run.companyId);
+      if (claimsRecoveryRetry) {
+        // Backstop for retry runs queued before admission restored the
+        // pending review stage: no-op once the issue is already in_review.
+        const [current] = await tx.select().from(issues)
+          .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
+        const restored = current?.status === "blocked"
+          ? await restoreBlockedPendingStageForAdmittedRun(tx, { task: current, agentId: run.agentId,
+            successorRunId: claimedRun.id, source: "claim_queued_recovery_retry",
+            taskRetryRequestId: readNonEmptyString(context.taskRetryRequestId),
+            recoveryActionId: readNonEmptyString(context.recoveryActionId) })
+          : null;
+        claimActivityPublications.length = 0;
+        if (restored) claimActivityPublications.push(restored);
+      }
       await tx.update(issues).set({
         executionRunId: claimedRun.id,
         executionAgentNameKey: normalizeAgentNameKey(agent.name),
@@ -1942,6 +1964,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           throw error;
         });
     if (!claimed) return null;
+    for (const publication of claimActivityPublications) publishActivity(publication);
 
     // The claim transaction has committed: this run is `running` and the issue
     // execution lock is bound when this agent owns the issue. Everything below
@@ -5397,6 +5420,24 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             },
           });
           if (!newRun) return { kind: "deferred" as const };
+          if (opts.taskRetryRequestId || executionReconciliationWake || opts.failedRunId || explicitContinuation
+              || reason === "execution_review_participant_recovery") {
+            // A stalled-review hold can leave the issue blocked while its
+            // pending review stage is retried; hand it back to the reviewer.
+            const [currentIssue] = await tx.select().from(issues)
+              .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
+            if (currentIssue?.status === "blocked") {
+              const restored = await restoreBlockedPendingStageForAdmittedRun(tx as unknown as Db, {
+                task: currentIssue, agentId, successorRunId: newRun.id, source: "enqueue_recovery_retry",
+                taskRetryRequestId: opts.taskRetryRequestId ?? null,
+                recoveryActionId: readNonEmptyString(enrichedContextSnapshot.recoveryActionId),
+              });
+              if (restored) {
+                issueActivityPublications.push(restored);
+                await notifyStatusCardIssueChange(tx, issue.companyId);
+              }
+            }
+          }
 
           // executionRunId is NOT stamped here (enqueueWakeup queues the run but
           // doesn't start it). It will be stamped in claimQueuedRun() once the run

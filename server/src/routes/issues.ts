@@ -461,6 +461,10 @@ import {
   setIssueExecutionPolicyMonitorScheduledBy,
   withRecordedExecutionDecision,
 } from "../services/issue-execution-policy.js";
+import {
+  assertEnteredReviewStageHasActiveParticipants,
+  assertReviewStagesHaveActiveParticipants,
+} from "../services/review-stage-participants.js";
 import { configuredReviewGuidance } from "../services/native-runtime/configured-review-guidance.js";
 import {
   assertAgentExecutionPolicyStagesNotRemoved,
@@ -4033,6 +4037,7 @@ export function issueRoutes(
     opts.searchRateLimiter ?? defaultCompanySearchRateLimiter;
   const instanceSettings = instanceSettingsService(db);
   const agentsSvc = agentService(db);
+  const reviewStageAgentLookup = (agentId: string) => agentsSvc.getById(agentId);
   const projectsSvc = projectService(db);
   const goalsSvc = goalService(db);
   const issueApprovalsSvc = issueApprovalService(db);
@@ -14370,6 +14375,10 @@ export function issueRoutes(
         ),
         actor.actorType,
       );
+      await assertReviewStagesHaveActiveParticipants(reviewStageAgentLookup, {
+        companyId,
+        policy: createBody.executionPolicy,
+      });
       await assertCanManageIssueMonitor(
         access,
         req,
@@ -14827,6 +14836,10 @@ export function issueRoutes(
         ),
         actor.actorType,
       );
+      await assertReviewStagesHaveActiveParticipants(reviewStageAgentLookup, {
+        companyId: parent.companyId,
+        policy: createBody.executionPolicy,
+      });
       await assertCanManageIssueMonitor(
         access,
         req,
@@ -16508,6 +16521,13 @@ export function issueRoutes(
         const monitorOnlyPolicy =
           expectedExecutionPolicy === undefined &&
           isMonitorOnlyExecutionPolicyBody(req.body.executionPolicy);
+        // A monitor-only body keeps the stored stages, so it is not a stage edit.
+        if (!monitorOnlyPolicy) {
+          await assertReviewStagesHaveActiveParticipants(reviewStageAgentLookup, {
+            companyId: existing.companyId,
+            policy: req.body.executionPolicy,
+          });
+        }
         updateFields.executionPolicy = applyActorMonitorScheduledBy(
           normalizeIssueExecutionPolicy(
             monitorOnlyPolicy && existing.executionPolicy
@@ -16632,6 +16652,27 @@ export function issueRoutes(
         monitorExplicitlyUpdated: monitorPresentInBody || monitorChanged,
         administrativeClose: skipExecutionPolicy === true,
       });
+      // Stage-entry guard: participants valid when the policy was saved may
+      // all have been terminated since. Refuse to enter a dead review stage.
+      const enteredExecutionState = transition.patch.executionState === undefined
+        ? null
+        : parseIssueExecutionState(transition.patch.executionState);
+      if (
+        enteredExecutionState?.status === "pending" &&
+        enteredExecutionState.currentStageType === "review" &&
+        enteredExecutionState.currentStageId &&
+        (existingExecutionState?.status !== "pending" ||
+          existingExecutionState.currentStageId !== enteredExecutionState.currentStageId)
+      ) {
+        await assertEnteredReviewStageHasActiveParticipants(reviewStageAgentLookup, {
+          companyId: existing.companyId,
+          policy: nextExecutionPolicy,
+          stageId: enteredExecutionState.currentStageId,
+          executorAgentId: enteredExecutionState.returnAssignee?.type === "agent"
+            ? enteredExecutionState.returnAssignee.agentId ?? null
+            : null,
+        });
+      }
       const decisionId = transition.decision ? randomUUID() : null;
       if (decisionId) {
         const nextExecutionState = transition.patch.executionState;

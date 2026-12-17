@@ -6,6 +6,8 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 const h = vi.hoisted(() => ({
   waitForReady: vi.fn(async (..._args: unknown[]) => ({ phase: "Running", active: 1 })),
   release: vi.fn(async () => undefined),
+  patch: vi.fn(async () => undefined),
+  createSecret: vi.fn(async () => undefined),
   claim: vi.fn(async () => ({ uid: "uid-1" })),
   ensureTenant: vi.fn(async () => undefined),
   jobWait: vi.fn(),
@@ -18,11 +20,12 @@ vi.mock("../../src/kube-client.js", () => ({
   })),
 }));
 vi.mock("../../src/tenant-orchestrator.js", () => ({ ensureTenant: h.ensureTenant }));
-vi.mock("../../src/secret-manager.js", () => ({ createPerRunSecret: vi.fn(async () => undefined) }));
+vi.mock("../../src/secret-manager.js", () => ({ createPerRunSecret: h.createSecret }));
 vi.mock("../../src/sandbox-cr-orchestrator.js", async (importActual) => {
   const actual = await importActual<typeof import("../../src/sandbox-cr-orchestrator.js")>();
   return {
     ...actual,
+    patchSandboxShutdownTime: h.patch,
     sandboxCrOrchestrator: {
       claim: h.claim,
       findPod: vi.fn(async () => "pc-pod"),
@@ -42,6 +45,8 @@ vi.mock("../../src/job-orchestrator.js", async (importActual) => {
       findPod: vi.fn(async () => "pc-job-pod"),
       waitForCompletion: h.jobWait,
       release: vi.fn(async () => undefined),
+  patch: vi.fn(async () => undefined),
+  createSecret: vi.fn(async () => undefined),
       getStatus: vi.fn(),
       streamLogs: vi.fn(),
     },
@@ -54,13 +59,18 @@ vi.mock("../../src/scoped-network-egress.js", async (importActual) => {
 
 import { environmentAcquireErrorData, readEnvironmentAcquireErrorDiagnostic } from "@paperclipai/plugin-sdk";
 import plugin from "../../src/plugin.js";
+import manifest from "../../src/manifest.js";
+import { SandboxCrTimeoutError } from "../../src/sandbox-cr-orchestrator.js";
 
-function acquire(config: Record<string, unknown> = {}) {
+function acquire(config: Record<string, unknown> = {}, acquireDeadlineAt?: string, requestedExpiresAt?: string, creationOperationId?: string) {
   return plugin.definition.onEnvironmentAcquireLease!({
     driverKey: "kubernetes",
     companyId: "company-1",
     environmentId: "env-1",
     runId: "run-1",
+    creationOperationId,
+    acquireDeadlineAt,
+    requestedExpiresAt,
     // Built-in adapters always carry a hostname list, which egressMode=standard
     // refuses (APP-464 AC4), so these leases use the proxy in observe mode.
     config: {
@@ -82,6 +92,106 @@ beforeEach(() => {
   h.ensureTenant.mockReset();
   h.ensureTenant.mockImplementation(async () => undefined);
   h.jobWait.mockClear();
+  h.patch.mockReset();
+  h.createSecret.mockReset();
+});
+
+describe("sandbox provisioning before the host deadline", () => {
+  const start = Date.parse("2026-01-01T00:00:00Z");
+  const at = (seconds: number) => new Date(start + seconds * 1000).toISOString();
+  beforeEach(() => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    return () => { clock.mockRestore(); };
+  });
+
+  it("allows a cold start past 30 s on a previously saved environment with no explicit timeout", async () => {
+    const driver = manifest.environmentDrivers?.find((entry) => entry.driverKey === "kubernetes");
+    const saved = await plugin.definition.onEnvironmentValidateConfig!({
+      driverKey: "kubernetes",
+      config: { inCluster: true },
+    });
+    expect(saved.normalizedConfig?.timeoutMs).toBeUndefined();
+    const budget = driver?.defaultAcquireTimeoutMs;
+    expect(budget).toBe(Number(saved.normalizedConfig?.podStartTimeoutSec) * 1000);
+    // The host adds 30 s RPC overhead to the declared acquisition budget.
+    h.waitForReady.mockImplementationOnce(async () => {
+      vi.mocked(Date.now).mockReturnValue(start + 62_000);
+      return { phase: "Running", active: 1 };
+    });
+    const lease = await acquire({}, at(budget! / 1000 + 30));
+    expect(h.waitForReady).toHaveBeenCalledWith(expect.anything(), expect.any(String), lease.providerLeaseId,
+      expect.objectContaining({ timeoutMs: 300_000 }));
+    expect(h.patch).toHaveBeenCalledOnce();
+    expect(h.release).not.toHaveBeenCalled();
+  });
+
+  it("bounds a lost create by the RPC deadline and extends only a ready sandbox", async () => {
+    const lease = await acquire({ podActivityDeadlineSec: 3600 }, at(30));
+    expect(h.claim).toHaveBeenCalledWith(expect.anything(), expect.any(String),
+      expect.objectContaining({ spec: expect.objectContaining({ shutdownTime: at(30), shutdownPolicy: "Delete" }) }));
+    expect(h.waitForReady).toHaveBeenCalledWith(expect.anything(), expect.any(String), lease.providerLeaseId,
+      expect.objectContaining({ timeoutMs: 25_000 }));
+    expect(h.patch).toHaveBeenCalledWith(expect.anything(), expect.any(String), lease.providerLeaseId, at(3600), "uid-1");
+    expect(h.patch.mock.invocationCallOrder[0]).toBeGreaterThan(h.waitForReady.mock.invocationCallOrder[0]!);
+    expect(lease.metadata?.shutdownTime).toBe(at(3600));
+    expect(h.release).not.toHaveBeenCalled();
+  });
+
+  it("never claims a sandbox when the host can no longer take the reply", async () => {
+    await expect(acquire({}, at(4))).rejects.toMatchObject({ code: "ETIMEDOUT" });
+    await expect(acquire({}, "invalid")).rejects.toThrow("Invalid sandbox acquire deadline");
+    expect(h.claim).not.toHaveBeenCalled();
+  });
+
+  it("returns a transient failure on a host-limited wait even if the controller already deleted it", async () => {
+    h.waitForReady.mockRejectedValueOnce(new SandboxCrTimeoutError("ns", "pc-one", 25_000));
+    h.release.mockRejectedValueOnce(Object.assign(new Error("already gone"), { code: 404 }));
+    await expect(acquire({}, at(30))).rejects.toMatchObject({ code: "ETIMEDOUT" });
+    expect(h.release).toHaveBeenCalledTimes(1);
+    expect(h.patch).not.toHaveBeenCalled();
+  });
+
+  it("preserves a shorter configured wait and does not mask a rejected UID test", async () => {
+    const conflict = Object.assign(new Error("UID mismatch"), { code: 409 });
+    h.patch.mockRejectedValueOnce(conflict);
+    await expect(acquire({ podStartTimeoutSec: 10 }, at(30))).rejects.toBe(conflict);
+    expect(h.waitForReady).toHaveBeenCalledWith(expect.anything(), expect.any(String), expect.any(String),
+      expect.objectContaining({ timeoutMs: 10_000 }));
+    expect(h.release).toHaveBeenCalledWith(expect.anything(), expect.any(String), expect.any(String), "uid-1");
+  });
+
+  it("cleans up a late ready reply before it can extend the sandbox", async () => {
+    h.waitForReady.mockImplementationOnce(async () => {
+      vi.mocked(Date.now).mockReturnValue(start + 31_000);
+      return { phase: "Running", active: 1 };
+    });
+    const error = await acquire({}, at(30)).catch((e: unknown) => e);
+    expect(readEnvironmentAcquireErrorDiagnostic({ data: environmentAcquireErrorData(error) }))
+      .toEqual({ errorCode: "ETIMEDOUT" });
+    expect(h.release).toHaveBeenCalledWith(expect.anything(), expect.any(String), expect.any(String), "uid-1");
+    expect(h.patch).not.toHaveBeenCalled();
+  });
+
+  it("releases the original UID after a failure between claim and readiness", async () => {
+    h.createSecret.mockRejectedValueOnce(new Error("setup failed"));
+    await expect(acquire({}, at(30))).rejects.toThrow("setup failed");
+    expect(h.release).toHaveBeenCalledWith(expect.anything(), expect.any(String), expect.any(String), "uid-1");
+    expect(h.waitForReady).not.toHaveBeenCalled();
+  });
+
+  it("does not return a lease if the deadline expires during the patch", async () => {
+    h.patch.mockImplementationOnce(async () => { vi.mocked(Date.now).mockReturnValue(start + 31_000); });
+    await expect(acquire({}, at(30))).rejects.toMatchObject({ code: "ETIMEDOUT" });
+    expect(h.release).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves a shorter sign-in lease and leaves job acquisition alone", async () => {
+    const lease = await acquire({}, at(30), at(15));
+    expect(lease.expiresAt).toBe(at(15));
+    await acquire({ backend: "job" }, at(1));
+    expect(h.patch).not.toHaveBeenCalled();
+    expect(h.release).not.toHaveBeenCalled();
+  });
 });
 
 describe("onEnvironmentAcquireLease readiness", () => {
@@ -184,4 +294,17 @@ describe("onEnvironmentAcquireLease while the Kubernetes API is unreachable", ()
     expect(info).toHaveBeenCalledWith(expect.stringContaining("Kubernetes API reachable again"),
       expect.objectContaining({ event: "kubernetes_api_availability", available: true, unavailableForMs: 90_000 }));
   });
+});
+
+it("derives the workload and secret names from the creation operation", async () => {
+  const id = "01234567-89ab-cdef-0123-456789abcdef";
+  const name = "pc-0123456789abcdef0123456789abcdef";
+  const lease = await acquire({}, undefined, undefined, id);
+  expect(lease.providerLeaseId).toBe(name);
+  expect(lease.metadata?.secretName).toBe(name + "-env");
+  expect(h.claim).toHaveBeenCalledWith(expect.anything(), expect.any(String), expect.objectContaining({
+    metadata: expect.objectContaining({ name, labels: expect.objectContaining({
+      "paperclip.io/creation-operation-id": id, "paperclip.io/company-id": "company-1", "paperclip.io/run-id": "run-1",
+    }) }),
+  }));
 });

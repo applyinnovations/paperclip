@@ -242,6 +242,7 @@ export async function patchSandboxShutdownTime(
   namespace: string,
   name: string,
   shutdownTime: string,
+  expectedUid?: string,
 ): Promise<void> {
   await clients.custom.patchNamespacedCustomObject({
     group: SANDBOX_GROUP,
@@ -249,7 +250,10 @@ export async function patchSandboxShutdownTime(
     namespace,
     plural: SANDBOX_PLURAL,
     name,
-    body: [{ op: "replace", path: "/spec/shutdownTime", value: shutdownTime }],
+    body: [
+      ...(expectedUid ? [{ op: "test", path: "/metadata/uid", value: expectedUid }] : []),
+      { op: "replace", path: "/spec/shutdownTime", value: shutdownTime },
+    ],
   });
 }
 
@@ -257,6 +261,7 @@ export async function deleteSandboxCr(
   clients: KubeClients,
   namespace: string,
   name: string,
+  expectedUid?: string,
 ): Promise<void> {
   await clients.custom.deleteNamespacedCustomObject({
     group: SANDBOX_GROUP,
@@ -265,6 +270,7 @@ export async function deleteSandboxCr(
     plural: SANDBOX_PLURAL,
     name,
     propagationPolicy: "Foreground",
+    ...(expectedUid ? { body: { preconditions: { uid: expectedUid } } } : {}),
   });
 }
 

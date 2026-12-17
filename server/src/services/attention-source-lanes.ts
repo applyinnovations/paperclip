@@ -336,7 +336,7 @@ async function loadReviewLane(
   });
 }
 
-async function loadBlockedLane(options: AttentionSourceLaneOptions) {
+export async function loadBlockedLane(options: AttentionSourceLaneOptions) {
   const { readDb, companyId, readCondition, includeAllSources, timing } = options;
   if (!includeAllSources) {
     return {

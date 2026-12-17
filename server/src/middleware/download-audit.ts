@@ -62,7 +62,7 @@ export function startDownloadAuditHeartbeat() {
     logger.info({ event: "audit.download.heartbeat", eventsSinceLast, deniedSinceLast }, "download audit heartbeat");
     eventsSinceLast = deniedSinceLast = 0;
   }, 300_000);
-  timer.unref();
+  timer.unref?.();
   return () => clearInterval(timer);
 }
 

@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agentWakeupRequests, agents, companies, applyPendingMigrations, createDb, closeRegisteredClients, heartbeatRuns, heartbeatRunEvents, issueComments, issueThreadInteractions, issues, runIdentityContexts, secretAccessEvents } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { acceptSteeredIdentity, reconcileSteeredIdentity, captureRunIdentity, initializeRunIdentity, listRunIdentityContexts, rejectSteeredIdentity, reserveSteeredIdentity } from "../services/run-identity.js";
+import { captureIdentityQueries, type IdentityQuery } from "./helpers/run-identity-projection-fixture.js";
+import { acceptSteeredIdentity, reconcileSteeredIdentity, captureRunCompletionIdentity, captureRunIdentity, initializeRunIdentity, listRunIdentityContexts, rejectSteeredIdentity, reserveSteeredIdentity } from "../services/run-identity.js";
 
 const externalDatabaseUrl = process.env.PAPERCLIP_TEST_DATABASE_URL;
 const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -489,6 +490,115 @@ const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPos
     await db.insert(heartbeatRuns).values({ id: runId, companyId: input.companyId, agentId: input.agentId, status: "running" });
     const retry = await initializeRunIdentity(db, { companyId: input.companyId, runId, parentRunId: input.runId, responsibleUserId: "A", cause: "retry" });
     expect(retry.cause).toBe("company_default");
+  });
+
+  it("takes a lock-free fast path without transactions or FOR NO KEY UPDATE when no pending context exists", async () => {
+    const input = await seed();
+    const initial = await initializeRunIdentity(db, { ...input, messageIds: [], responsibleUserId: "A", cause: "instruction" });
+    // Rejected steering contexts must not push capture onto the locking slow path.
+    const rejected = await reserveSteeredIdentity(db, { ...input, messageId: input.messageIds[1] });
+    await rejectSteeredIdentity(db, rejected!);
+
+    for (const readScope of [undefined, "identity", "github_credentials", "task_authorization", "token_broker", "project_execution", "request_authentication"] as const) {
+      const queries: IdentityQuery[] = [];
+      const observed = captureIdentityQueries(db, queries);
+      const txSpy = vi.spyOn(db, "transaction");
+      try {
+        const captured = await captureRunIdentity(observed, input, readScope ? { readScope } : undefined);
+        expect(captured.context).toEqual(initial);
+        expect(captured.run.responsibleUserId).toBe("A");
+        expect(txSpy).not.toHaveBeenCalled();
+        expect(queries.length).toBeGreaterThan(0);
+        expect(queries.some((q) => /for (no key )?update/i.test(q.sql))).toBe(false);
+        expect(queries.some((q) => q.sql.includes('from "issues"'))).toBe(false);
+      } finally {
+        txSpy.mockRestore();
+      }
+    }
+
+    // Uninitialized (pre-broker) runs with activeIdentityContextId = null also
+    // take the lock-free fast path and return context: null.
+    const legacyRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: legacyRunId, companyId: input.companyId, agentId: input.agentId,
+      status: "running", contextSnapshot: { issueId: input.issueId },
+    });
+    const legacyTxSpy = vi.spyOn(db, "transaction");
+    try {
+      const legacy = await captureRunIdentity(db, { ...input, runId: legacyRunId }, { readScope: "github_credentials" });
+      expect(legacy.context).toBeNull();
+      expect(legacy.run.activeIdentityContextId).toBeNull();
+      expect(legacyTxSpy).not.toHaveBeenCalled();
+    } finally {
+      legacyTxSpy.mockRestore();
+    }
+
+    // Prove lock freedom at the PostgreSQL lock level: even while another
+    // transaction holds exclusive FOR UPDATE locks on both issues and
+    // heartbeat_runs, captureRunIdentity resolves immediately with a tight lock_timeout.
+    const fastUrl = new URL(externalDatabaseUrl ?? database.connectionString);
+    fastUrl.searchParams.set("options", [fastUrl.searchParams.get("options"), "-c lock_timeout=250"].filter(Boolean).join(" "));
+    const fastDb = createDb(fastUrl.toString(), { maxConnections: 1 });
+    try {
+      await db.transaction(async (holder) => {
+        await holder.select({ id: issues.id }).from(issues).where(eq(issues.id, input.issueId)).for("update");
+        await holder.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, input.runId)).for("update");
+        const captured = await captureRunIdentity(fastDb, input, { readScope: "github_credentials" });
+        expect(captured.run.responsibleUserId).toBe("A");
+        expect(captured.context?.id).toBe(initial.id);
+      });
+      await db.update(heartbeatRuns).set({ nativeIssueId: input.issueId, status: "succeeded" }).where(eq(heartbeatRuns.id, input.runId));
+      await db.transaction(async (holder) => {
+        await holder.select({ id: issues.id }).from(issues).where(eq(issues.id, input.issueId)).for("update");
+        await holder.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, input.runId)).for("update");
+        const captured = await captureRunCompletionIdentity(fastDb, input);
+        expect(captured.run.responsibleUserId).toBe("A");
+        expect(captured.context?.id).toBe(initial.id);
+      });
+    } finally {
+      await fastDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("acquires task and run locks on the slow path when a pending steered context exists and handles concurrent reconciliation safely", async () => {
+    const input = await seed();
+    await initializeRunIdentity(db, { ...input, messageIds: [], responsibleUserId: "A", cause: "instruction" });
+    const pending = await reserveSteeredIdentity(db, { ...input, messageId: input.messageIds[1] });
+    expect(pending).not.toBeNull();
+    await db.insert(heartbeatRunEvents).values({
+      companyId: input.companyId, runId: input.runId, agentId: input.agentId,
+      seq: 1, eventType: "item.completed", sourceEventId: randomUUID(),
+      payload: { prpEvent: { turnId: "turn-steer", itemId: `turn-steer:steer:${pending!.messageId}`, payload: { kind: "steering_acknowledgement" } } },
+    });
+
+    const queries: IdentityQuery[] = [];
+    const observed = captureIdentityQueries(db, queries);
+    let capturePromise!: ReturnType<typeof captureRunIdentity>;
+    let racingCapture!: ReturnType<typeof captureRunIdentity>;
+    await db.transaction(async (holder) => {
+      await holder.select({ id: issues.id }).from(issues).where(eq(issues.id, input.issueId)).for("no key update");
+      const [backend] = await holder.execute(sql`select pg_backend_pid() as pid`) as unknown as Array<{ pid: number }>;
+      capturePromise = captureRunIdentity(observed, input, { readScope: "github_credentials" });
+      racingCapture = captureRunIdentity(db, input, { readScope: "identity" });
+      let waiting = false;
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const [state] = await db.execute(sql`select exists (
+          select 1 from pg_stat_activity where ${backend.pid} = any(pg_blocking_pids(pid))
+        ) as waiting`) as unknown as Array<{ waiting: boolean }>;
+        if (state.waiting) { waiting = true; break; }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(waiting).toBe(true);
+    });
+    const [first, second] = await Promise.all([capturePromise, racingCapture]);
+    expect(first.context).toMatchObject({ id: pending!.id, responsibleUserId: "B", status: "accepted" });
+    expect(first.run.responsibleUserId).toBe("B");
+    expect(second.context).toMatchObject({ id: pending!.id, responsibleUserId: "B", status: "accepted" });
+    expect(second.run.responsibleUserId).toBe("B");
+    expect(queries.some((q) => q.sql.includes('from "issues"') && /for no key update/i.test(q.sql))).toBe(true);
+    expect(queries.some((q) => q.sql.includes('from "heartbeat_runs"') && /for no key update/i.test(q.sql))).toBe(true);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, input.issueId));
+    expect(issue.continuationIdentityContextId).toBe(pending!.id);
   });
 
 });

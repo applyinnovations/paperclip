@@ -65,7 +65,8 @@ follow-up to offer it.
    slots, and CI check pods (priority class `ci-check`) may evict its lanes
    (`ci-background`) when they need the room. Its run is the `test-full-*`
    PipelineRun in `tekton-buildkit` labelled `ci.xlab.now/revision=<sha>`;
-   a failure raises `PaperclipFullTestsFailed`. Check it before shipping
+   a failure raises `PaperclipFullTestsFailed` for a fix-forward issue. It is
+   signal only: no release waits for it
    (see [One promotion pipeline](#one-promotion-pipeline)). Run the
    PR checks locally with
    `CI_TEST_SCOPE=changed CI_BASE_REF=origin/xlab nix develop ./.xlab --command .xlab/ci.sh`.
@@ -245,9 +246,9 @@ work. Explain each additional product commit with an `Intake-Compatibility:`
 Git trailer naming the upstream change it repairs. The trusted guard excludes
 commits already in the target or upstream, rejects folded feature commits and
 checks for the trailer. Review the merge resolution itself for hidden additions.
-Run `/test-full` on that isolated head before landing it. After merge, qualify
-the checkpoint on `xlab` before bringing discretionary work into the release.
-If the baseline fails, land fixes separately and qualify the corrected SHA.
+`/test-full` on that isolated head is optional signal. After merge, record the
+checkpoint's `test-affected` and `fork-guard` baseline before bringing
+discretionary work into the release. Fix failures forward in separate PRs.
 
 The PR body is the **factual intake report**. It covers:
 
@@ -315,22 +316,20 @@ declaration PaC leaves the placeholder, and the lookup treats it as no pin.
 Weekly checkpoints, expedited pins and `xlab`-only expedited fixes all ship
 the same way once merged into `xlab`:
 
-1. **`test-full`** green on the exact `xlab` commit being shipped: the check
-   `tekton-xlab / test-full-passed-` on that commit (`test-full-` on commits
-   from before APP-2342). The nightly run (`.xlab/tekton/test-full.yaml`)
-   posts no check itself. Once it has passed and `xlab` HEAD is still that
-   commit, deployments' trigger fires `.tekton/test-full-passed.yaml`, which
-   posts the check. The trigger runs at 01:00 and 09:00 Brisbane. A commit
-   that was not HEAD when its run passed gets no check; shipping it needs
-   `bump_image.py --allow-untested` with a reason on the release issue.
-   deployments' `bump_image.py` refuses a paperclip bump without the check.
-2. **`paperclip-staging` migration rehearsal** when the range changes
+1. **`paperclip-staging` migration rehearsal** when the range changes
    `packages/db/src/migrations` (the report's migrations,
    `needs-review: db-migration`).
-3. **`xlab-containers`** builds the images (a push to `xlab` triggers it; see
+2. **`xlab-containers`** builds the images (a push to `xlab` triggers it; see
    [Shipping](#shipping)).
-4. **`deployments`** pins `tag@digest`. A range with migrations gets its own
+3. **`deployments`** pins `tag@digest`. A range with migrations gets its own
    PR and `migration-approval`.
+4. **Production verification** by the Release Manager, rolling back to the
+   previous `tag@digest` if the release regresses.
+
+`test-full` is not a step: a blocked bug fix costs more than an occasional
+regression that production verification catches. The nightly run still
+posts `tekton-xlab / test-full-passed-` through deployments' trigger as
+signal, and a failure raises `PaperclipFullTestsFailed`.
 
 ### How the pipeline is split
 
@@ -370,8 +369,8 @@ never run here. The clone and the pull request use the run's App token.
 Upstream runs its full test suite on its own runners, so the intake trusts a
 green checkpoint's results instead of re-running them. The intake PR's own
 check runs only the test files that differ from upstream (our patches and the
-merge resolution; `.xlab/ci.sh`). `test-full` catches what our patches and our
-CI environment change elsewhere.
+merge resolution; `.xlab/ci.sh`). The nightly `test-full` reports what our
+patches and our CI environment change elsewhere, after release if need be.
 
 The `needs-review: db-migration` rule is deliberately broad (`MIGRATION_RE`
 in `intake_plan.py`): `packages/db/**`, any `migration(s)` or `schema`
