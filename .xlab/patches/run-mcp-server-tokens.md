@@ -59,3 +59,5 @@ The shared cache keys tokens, retries and renewal timers by server name,
 upstream URL, token URL, OAuth client, secret file and scopes. A reload can
 change those settings while earlier runs still use the previous grant.
 Invalidating one grant must leave the other usable.
+
+Fixture hygiene (APP-2984): replaced deployment-specific OIDC token URL fixtures in `server/src/__tests__/run-mcp-servers.test.ts` with generic RFC 2606 `.invalid` placeholders while preserving all proxy and security boundary assertions.

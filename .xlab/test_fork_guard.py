@@ -74,6 +74,13 @@ class MigratedPatchesTest(unittest.TestCase):
                 problems = [p for p in problems if "needs exactly one '- Disposition:" not in p]
             self.assertEqual(problems, [], path)
 
+    def test_fork_guard_baseline_is_valid_and_empty(self):
+        baseline_file = HERE / "fork-guard-baseline.txt"
+        self.assertTrue(baseline_file.exists())
+        line_counts, path_set = fork_guard.parse_baseline(baseline_file.read_text(), source=str(baseline_file))
+        self.assertEqual(len(line_counts), 0)
+        self.assertEqual(len(path_set), 0)
+
 
 class ForkGuardTest(unittest.TestCase):
     def setUp(self):
@@ -485,7 +492,7 @@ class ForkGuardTest(unittest.TestCase):
         self.commit(self.fork, "loosen")
         self.assertFails(self.check(), "deployment names", "src/app.ts:1: adds xlab")
 
-    # Report
+    # Report & full-tree baseline
 
     def test_report_lists_fork_names_and_never_fails(self):
         git(self.fork, "merge", "--quiet", "--no-edit", "v1.1.0")
@@ -496,6 +503,112 @@ class ForkGuardTest(unittest.TestCase):
         self.assertNotIn("OWNERS:", result.stdout)
         self.assertNotIn(".xlab/README.md", result.stdout)
         self.assertIn("1 lines in 1 files", result.stdout)
+
+    def test_full_tree_baseline_passes_when_tree_is_clean(self):
+        git(self.fork, "checkout", "--quiet", "xlab")
+        git(self.fork, "merge", "--quiet", "--no-edit", "v1.1.0")
+        self.write(self.fork, "src/fixture.ts", 'export const bot = "paperclip-example[bot]";\n')
+        self.write(self.fork, ".xlab/fork-guard-baseline.txt", "# clean tree\n")
+        self.commit(self.fork, "clean fixtures and enable baseline")
+        git(self.fork, "checkout", "--quiet", "-B", "pr")
+        self.write(self.fork, "src/app.ts", "export const a = 2;\n")
+        self.record("a-is-2")
+        self.commit(self.fork, "clean change")
+
+        check_res = self.check()
+        self.assertPasses(check_res)
+        self.assertIn("ok   full-tree deployment names", check_res.stdout)
+        self.assertPasses(self.run_guard("report", "--check"))
+        self.assertPasses(self.run_guard("report", "--max-hits", "0"))
+
+    def test_full_tree_baseline_fails_on_preexisting_unbaselined_match(self):
+        git(self.fork, "checkout", "--quiet", "xlab")
+        self.write(self.fork, ".xlab/fork-guard-baseline.txt", "# zero allowed\n")
+        self.commit(self.fork, "enable zero baseline")
+        git(self.fork, "checkout", "--quiet", "-B", "pr")
+        self.write(self.fork, "src/app.ts", "export const a = 2;\n")
+        self.record("a-is-2")
+        self.commit(self.fork, "unrelated change")
+
+        result = self.check()
+        self.assertFails(result, "full-tree deployment names", "src/fixture.ts:1: xlab")
+
+    def test_full_tree_baseline_allows_exact_entry_and_blocks_growth_and_loosening(self):
+        git(self.fork, "checkout", "--quiet", "xlab")
+        self.write(
+            self.fork,
+            ".xlab/fork-guard-baseline.txt",
+            'line src/fixture.ts: export const bot = "paperclip-xlab-now[bot]";\n',
+        )
+        self.commit(self.fork, "baseline legacy fixture")
+        git(self.fork, "checkout", "--quiet", "-B", "pr")
+
+        # Unrelated clean change passes within the baseline.
+        self.write(self.fork, "src/app.ts", "export const a = 2;\n")
+        self.record("a-is-2")
+        self.commit(self.fork, "unrelated change")
+        self.assertPasses(self.check())
+        self.assertPasses(self.run_guard("report", "--check"))
+
+        # Adding a second identical line exceeds the single baselined occurrence,
+        # even if the PR tries to loosen .xlab/fork-guard-baseline.txt.
+        self.write(
+            self.fork,
+            "src/fixture.ts",
+            'export const bot = "paperclip-xlab-now[bot]";\n'
+            'export const bot = "paperclip-xlab-now[bot]";\n',
+        )
+        self.write(
+            self.fork,
+            ".xlab/fork-guard-baseline.txt",
+            'line src/fixture.ts: export const bot = "paperclip-xlab-now[bot]";\n'
+            'line src/fixture.ts: export const bot = "paperclip-xlab-now[bot]";\n',
+        )
+        self.commit(self.fork, "duplicate line and try to loosen baseline")
+        self.assertFails(self.check(), "full-tree deployment names", "src/fixture.ts:2: xlab")
+
+    def test_full_tree_baseline_catches_new_denylist_term(self):
+        git(self.fork, "checkout", "--quiet", "xlab")
+        self.write(self.fork, "src/fixture.ts", 'export const org = "acme-corp";\n')
+        self.write(self.fork, ".xlab/fork-guard-baseline.txt", "# clean\n")
+        self.commit(self.fork, "clean tree with acme")
+        git(self.fork, "checkout", "--quiet", "-B", "pr")
+
+        # Adding a new deny-list term immediately checks existing tree lines.
+        denylist = (self.fork / ".xlab/fork-guard-denylist.txt").read_text() + "\nacme\n"
+        self.write(self.fork, ".xlab/fork-guard-denylist.txt", denylist)
+        self.commit(self.fork, "add acme to denylist")
+        self.assertFails(self.check(), "full-tree deployment names", "src/fixture.ts:1: acme")
+
+    def test_report_check_and_max_hits_cover_file_names(self):
+        git(self.fork, "checkout", "--quiet", "xlab")
+        self.write(self.fork, "src/fixture.ts", 'export const bot = "paperclip-example[bot]";\n')
+        self.write(self.fork, "src/calile-empty.ts", "export {};\n")
+        self.write(self.fork, ".xlab/fork-guard-baseline.txt", "# zero allowed\n")
+        self.commit(self.fork, "empty file with deployment name")
+        git(self.fork, "checkout", "--quiet", "-B", "pr")
+
+        report_plain = self.run_guard("report")
+        self.assertPasses(report_plain)
+        self.assertIn("src/calile-empty.ts: file name contains calile", report_plain.stdout)
+
+        report_check = self.run_guard("report", "--check")
+        self.assertEqual(report_check.returncode, 1, report_check.stdout + report_check.stderr)
+        self.assertIn("FAIL: 1 unbaselined", report_check.stdout)
+
+        report_max = self.run_guard("report", "--max-hits=0")
+        self.assertEqual(report_max.returncode, 1, report_max.stdout + report_max.stderr)
+        self.assertIn("FAIL: 1 > max-hits 0", report_max.stdout)
+
+        self.write(self.fork, ".xlab/fork-guard-baseline.txt", "path src/calile-empty.ts\n")
+        self.commit(self.fork, "baseline path")
+        self.assertPasses(self.run_guard("report", "--check"))
+        self.assertPasses(self.run_guard("report", "--max-hits", "1"))
+
+    def test_malformed_baseline_fails_check(self):
+        self.write(self.fork, ".xlab/fork-guard-baseline.txt", "bogus entry\n")
+        self.commit(self.fork, "bad baseline")
+        self.assertFails(self.check(), "full-tree deployment names", "invalid baseline entry")
 
     # Patches table
 
@@ -519,6 +632,9 @@ class ForkGuardTest(unittest.TestCase):
 
     def test_usage_error(self):
         self.assertEqual(self.run_guard("bogus").returncode, 2)
+        self.assertEqual(self.run_guard("report", "--max-hits", "-1").returncode, 2)
+        self.assertEqual(self.run_guard("report", "--max-hits", "abc").returncode, 2)
+        self.assertEqual(self.run_guard("report", "--bogus").returncode, 2)
 
 
 if __name__ == "__main__":
