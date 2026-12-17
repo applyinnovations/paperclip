@@ -1,6 +1,6 @@
 # A short environment provider outage re-queues the run instead of failing it
 
-- Branch: `APP-1577-paperclip-a-1-2-minute-api-server-restart-fails-sandbox-runs-and-puts-the-agent-in-error` ([#188](https://github.com/applyinnovations/paperclip/pull/188))
+- Branch: `APP-1577-paperclip-a-1-2-minute-api-server-restart-fails-sandbox-runs-and-puts-the-agent-in-error` ([#188](https://github.com/applyinnovations/paperclip/pull/188)) · `APP-7476-build-paperclip_environment_provider_unavailable_total-is-never-incremented-wire-recordenvironmentproviderwait-`
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: keep-minimal
 
@@ -38,3 +38,7 @@ In `failRunSetup` the provider wait needs the retry result and the classified pr
 The end-to-end `failRunSetup` case stays in `run-completion.test.ts`: it drives the real completion module through eleven refusals with the real scheduler, and needs that file's completion dependency harness (about 100 lines, wired to every `HeartbeatRunCompletionDependencies` member). A copy would drift with each upstream change to that type. All other regression coverage is in fork-owned test files.
 
 Offer it upstream as one PR (the lane, the readiness wait and the cause). Once upstream carries an equivalent, drop this record and the fork module.
+
+## Follow-up: wire `/metrics` counter into upstream wait lane (APP-7476)
+
+Upstream adopted its own `environment_provider_wait` lane in `server/src/services/environment-provider-wait.ts` and `server/src/services/heartbeat/retries.ts`, leaving `server/src/services/environment-provider-wait-metrics.ts` registered on `/metrics` without any non-test caller. `APP-7476` adds `recordEnvironmentProviderWaitDecision` in the fork-only `server/src/services/environment-provider-wait-metrics.ts` (extracting `httpStatus`/`providerCode` from `run.resultJson.providerFailure`, incrementing `paperclip_environment_provider_unavailable_total{outcome,reason}`, and logging a structured `environment_provider_wait` warning) and calls it from two one-line hooks in `server/src/services/heartbeat/retries.ts`: once when a non-reused `environment_provider_wait` retry is committed (`requeued`) and once on `environment_provider_wait` exhaustion (`exhausted`). Regression coverage in `server/src/services/heartbeat/retries.test.ts` drives `scheduleBoundedRetryForRun` end-to-end and scrapes `/metrics`.
