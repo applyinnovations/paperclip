@@ -15,3 +15,8 @@ A full window gets 25 seconds. If a retry has less time left, the probe uses
 the original single check within the remaining recovery budget. Keep recovery
 and signal commands one-shot. Drop this patch when upstream provides equivalent
 bounded supervision with prompt exit and identity failure reporting.
+
+In the affected executor suite, the hot-restart fixtures use the real host
+clock rate from PATH when a non-root Nix shell lacks a system getconf. This
+keeps the actual process start check in the local gate without changing
+production command lookup.

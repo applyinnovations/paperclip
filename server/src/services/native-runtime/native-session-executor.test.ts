@@ -9628,11 +9628,17 @@ describe("native startup restart detachment", () => {
   it.each(["startup", "active"])("keeps healthy hot-restart adoption when another %s Stop cleanup exceeds the sweep deadline", async (mode) => {
     const { coordinateHeartbeatSchedulerShutdown } = await import("../../shutdown.js");
     const { createHeartbeatRecovery } = await import("../heartbeat/recovery.js");
-    const { writeHotRestartIntent, readHotRestartIntent } = await import("../hot-restart.js");
+    const { writeHotRestartIntent, readHotRestartIntent, readProcessStartedAt } = await import("../hot-restart.js");
+    // A non-root Nix shell can provide getconf only on PATH. Keep the real /proc start time.
+    const previousServerStartedAt = process.platform === "linux" && !existsSync("/usr/bin/getconf") && !existsSync("/bin/getconf")
+      ? await readProcessStartedAt(process.pid, {
+          linuxProcessStart: { clockTicksPerSecond: Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" })) },
+        })
+      : undefined;
     const home = await mkdtemp(join(tmpdir(), "native-restart-stop-sweep-"));
     const previousHome = process.env.PAPERCLIP_HOME;
     process.env.PAPERCLIP_HOME = home;
-    await writeHotRestartIntent({ previousServerPid: process.pid, previousServerIdentity: "test-controller" });
+    await writeHotRestartIntent({ previousServerPid: process.pid, previousServerIdentity: "test-controller", previousServerStartedAt });
     const stoppingExecution = structuredClone(execution);
     stoppingExecution.binding.runId = `restart-${mode}-stop-timeout`;
     stoppingExecution.session.normalizedSessionId = "d371f9bb-6c46-44c6-9e3a-026fa9be0153";
