@@ -61,6 +61,7 @@ import { readFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { plugins, type Db } from "@paperclipai/db";
 import { ne } from "drizzle-orm";
+import { receiptRetentionDeleted } from "./services/run-usage-receipt-retention.js";
 import { Counter, Gauge, Registry, collectDefaultMetrics } from "@prometheus-io/client";
 import { workspaceSourceGateStats } from "./services/workspace-source-lock.js";
 import { environmentProviderWaitCounts } from "./services/environment-provider-wait-metrics.js";
@@ -264,6 +265,17 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
     gauge("paperclip_sandbox_transfers_queued", "Native sandbox file transfers waiting for a slot.", (s) => s.queued);
     gauge("paperclip_sandbox_transfers_limit", "Maximum native sandbox file transfers that run at once.", (s) => s.concurrency);
   }
+
+  new Counter({
+    name: "paperclip_run_usage_receipt_retention_deleted_total",
+    help: "Run usage receipts deleted by live retention sweeps.",
+    labelNames: ["tier"],
+    registers: [registry],
+    collect() {
+      this.reset();
+      for (const tier of ["A", "B"] as const) this.inc({ tier }, receiptRetentionDeleted(tier));
+    },
+  });
 
   new Counter({
     name: "paperclip_environment_provider_unavailable_total",
