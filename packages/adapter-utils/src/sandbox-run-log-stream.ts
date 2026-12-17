@@ -4,6 +4,12 @@ import type { CommandManagedRuntimeRunner } from "./command-managed-runtime.js";
 import { preferredShellForSandbox, shellCommandArgs } from "./sandbox-shell.js";
 import { shellQuote } from "./ssh.js";
 import { createSandboxRunProcessControl, type SandboxRunProcessControl } from "./sandbox-run-process-control.js";
+import {
+  buildRunLogTailWaitPrefix,
+  computeNextTailSleepMs,
+  DEFAULT_TAIL_STOP_DRAIN_TIMEOUT_MS,
+  resolveTailLongPollConfig,
+} from "./sandbox-run-log-long-poll.js";
 
 // Sandbox providers execute commands through batch RPCs, so agent CLI output
 // normally only reaches the host when the process exits. This module streams
@@ -18,7 +24,6 @@ const SANDBOX_EXEC_CHANNEL_BRIDGE = "bridge";
 
 const DEFAULT_TAIL_POLL_INTERVAL_MS = 250;
 const DEFAULT_TAIL_MAX_CHUNK_BYTES = 64 * 1024;
-const DEFAULT_TAIL_TICK_TIMEOUT_MS = 15_000;
 const DEFAULT_TAIL_MAX_CONSECUTIVE_FAILURES = 3;
 
 const TAIL_MARKER_STDOUT = "__PAPERCLIP_RUN_LOG_STDOUT__";
@@ -64,6 +69,8 @@ export interface SandboxRunLogTailFactoryOptions {
   maxChunkBytesPerTick?: number | null;
   tickTimeoutMs?: number | null;
   maxConsecutiveFailures?: number | null;
+  minTickGapMs?: number | null;
+  longPollWaitMs?: number | null;
 }
 
 function normalizePositiveInt(value: number | null | undefined, fallback: number): number {
@@ -89,9 +96,20 @@ export function createSandboxRunLogTailFactory(
   options: SandboxRunLogTailFactoryOptions,
 ): SandboxRunLogTailFactory {
   const shellCommand = preferredShellForSandbox(options.shellCommand);
-  const pollIntervalMs = normalizePositiveInt(options.pollIntervalMs, DEFAULT_TAIL_POLL_INTERVAL_MS);
+  const {
+    pollIntervalMs,
+    tickTimeoutMs,
+    minTickGapMs,
+    longPollWaitMs,
+    processControlTimeoutMs,
+  } = resolveTailLongPollConfig({
+    pollIntervalMs: options.pollIntervalMs,
+    tickTimeoutMs: options.tickTimeoutMs,
+    minTickGapMs: options.minTickGapMs,
+    longPollWaitMs: options.longPollWaitMs,
+    defaultPollIntervalMs: DEFAULT_TAIL_POLL_INTERVAL_MS,
+  });
   const maxChunkBytes = normalizePositiveInt(options.maxChunkBytesPerTick, DEFAULT_TAIL_MAX_CHUNK_BYTES);
-  const tickTimeoutMs = normalizePositiveInt(options.tickTimeoutMs, DEFAULT_TAIL_TICK_TIMEOUT_MS);
   const maxConsecutiveFailures = normalizePositiveInt(
     options.maxConsecutiveFailures,
     DEFAULT_TAIL_MAX_CONSECUTIVE_FAILURES,
@@ -114,8 +132,9 @@ export function createSandboxRunLogTailFactory(
     let sink: SandboxRunLogSink | null = null;
     let stopped = false;
     let degraded = false;
-    const processControl = createSandboxRunProcessControl({ runner: options.runner, shellCommand, remoteCwd: options.remoteCwd, logsDir: options.logsDir, baseName, env: { [SANDBOX_EXEC_CHANNEL_ENV]: SANDBOX_EXEC_CHANNEL_BRIDGE }, timeoutMs: tickTimeoutMs, isStreaming: () => !degraded });
+    const processControl = createSandboxRunProcessControl({ runner: options.runner, shellCommand, remoteCwd: options.remoteCwd, logsDir: options.logsDir, baseName, env: { [SANDBOX_EXEC_CHANNEL_ENV]: SANDBOX_EXEC_CHANNEL_BRIDGE }, timeoutMs: processControlTimeoutMs, isStreaming: () => !degraded });
     let loopPromise: Promise<void> | null = null;
+    let activeEmit: Promise<void> | null = null;
     let wakeSleep: (() => void) | null = null;
 
     function sleep(ms: number): Promise<void> {
@@ -133,7 +152,19 @@ export function createSandboxRunLogTailFactory(
     }
 
     function buildTickScript(): string {
-      const lines: string[] = [`printf '%s\\n' ${shellQuote(TAIL_MARKER_STDOUT)}`];
+      const lines: string[] = [
+        ...buildRunLogTailWaitPrefix({
+          logsDir: options.logsDir,
+          stdoutLog,
+          stderrLog,
+          statusFile,
+          stdoutOffset: streams[0].offset,
+          stderrOffset: streams[1].offset,
+          waitMs: longPollWaitMs,
+          pollIntervalMs,
+        }),
+        `printf '%s\\n' ${shellQuote(TAIL_MARKER_STDOUT)}`,
+      ];
       for (const state of streams) {
         if (state.stream === "stderr") {
           lines.push(`printf '%s\\n' ${shellQuote(TAIL_MARKER_STDERR)}`);
@@ -161,11 +192,17 @@ export function createSandboxRunLogTailFactory(
     }
 
     async function emitBytes(state: TailStreamState, bytes: Buffer): Promise<void> {
-      if (bytes.length === 0) return;
+      if (stopped || bytes.length === 0) return;
       state.offset += bytes.length;
       const text = state.decoder.write(bytes);
       if (text.length > 0 && sink) {
-        await sink(state.stream, text);
+        const pending = sink(state.stream, text);
+        activeEmit = pending;
+        try {
+          await pending;
+        } finally {
+          if (activeEmit === pending) activeEmit = null;
+        }
       }
     }
 
@@ -192,9 +229,11 @@ export function createSandboxRunLogTailFactory(
 
     async function loop(): Promise<void> {
       let consecutiveFailures = 0;
+      let nextSleepMs = pollIntervalMs;
       while (!stopped) {
-        await sleep(pollIntervalMs);
+        await sleep(nextSleepMs);
         if (stopped) break;
+        const tickStartedAt = Date.now();
         try {
           await tick();
           consecutiveFailures = 0;
@@ -205,15 +244,35 @@ export function createSandboxRunLogTailFactory(
             break;
           }
         }
+        nextSleepMs = computeNextTailSleepMs({
+          elapsedMs: Date.now() - tickStartedAt,
+          pollIntervalMs,
+          minTickGapMs,
+        });
       }
     }
 
-    async function stopLoop(): Promise<void> {
+    async function stopLoop(drainTimeoutMs: number): Promise<void> {
       stopped = true;
       wakeSleep?.();
       if (loopPromise) {
-        await loopPromise.catch(() => undefined);
+        const pendingLoop = loopPromise.catch(() => undefined);
         loopPromise = null;
+        if (drainTimeoutMs > 0) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([
+            pendingLoop,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, drainTimeoutMs);
+              if (typeof timer.unref === "function") timer.unref();
+            }),
+          ]).finally(() => {
+            if (timer !== undefined) clearTimeout(timer);
+          });
+        }
+      }
+      if (activeEmit) {
+        await activeEmit.catch(() => undefined);
       }
     }
 
@@ -247,7 +306,7 @@ export function createSandboxRunLogTailFactory(
         loopPromise = loop();
       },
       async finish(finalBatch) {
-        await stopLoop();
+        await stopLoop(Math.min(DEFAULT_TAIL_STOP_DRAIN_TIMEOUT_MS, tickTimeoutMs));
         if (!sink) return;
         for (const state of streams) {
           const finalBytes = Buffer.from(
@@ -273,7 +332,7 @@ export function createSandboxRunLogTailFactory(
         }
       },
       async abort() {
-        await stopLoop();
+        await stopLoop(0);
       },
       processControl,
     };
