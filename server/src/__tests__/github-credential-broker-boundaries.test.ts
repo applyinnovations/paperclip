@@ -5,8 +5,8 @@
  *   `unavailable` never falls back to the company credential. A run that resolves `absent` (no
  *   identity context, or upstream's unconfigured case: a write-profile run with an identity context
  *   but no managed GitHub identity and no App) verifies with the company credential on the server
- *   only, and that token never reaches the agent. The second `absent` case awaits the CTO decision
- *   on APP-2739.
+ *   only, and that token never reaches the agent. Both `absent` cases are accepted as
+ *   server-side-only boundaries (APP-2566 item 2; CTO decision APP-4929, Option A).
  * - The plugin RPC `githubApp.getInstallationToken` returns the company's full App token, but only to a
  *   plugin granted `github.app.token`.
  *
@@ -223,8 +223,9 @@ function authorizations(fetcher: { mock: { calls: unknown[][] } }) {
     });
 
     it("keeps a fallback for an unconfigured identity-context run on the server, and gives the agent nothing", async () => {
-      // Upstream behaviour: a write-profile run with no managed identity and no App resolves
-      // `absent`, so completion verifies with the company credential. The agent's own broker
+      // Upstream behaviour (accepted as a server-side-only boundary per CTO decision APP-4929,
+      // Option A): a write-profile run with no managed identity and no App resolves `absent`,
+      // so completion verifies with the company credential on the server. The agent's own broker
       // returns `absent` with no token for the same run.
       const binding = await seed();
       stubApp(false);
