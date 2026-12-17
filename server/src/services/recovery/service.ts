@@ -136,6 +136,17 @@ import {
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
 import {
+  classifyTransientInfraWaitFailure,
+  createHoldPassBudget,
+  isTransientInfraWaitAction,
+  planTransientInfraWait,
+  resolveTransientInfraEscalationOwner,
+  transientInfraExhaustedFailure,
+  transientInfraWaitActionFields,
+  transientInfraWaitService,
+  type TransientInfraWaitPlan,
+} from "./transient-infra-wait.js";
+import {
   isStrandedHoldAutoContinuableOwner,
   STRANDED_CONTINUATION_MAX_AGE_MS,
   STRANDED_KIND,
@@ -3041,6 +3052,7 @@ export function recoveryService(
       failure: StrandedRuntimeFailureClassification;
       issue: DebouncedRuntimeRecoveryIssueResult;
     } | null;
+    transientInfraWait?: TransientInfraWaitPlan | null;
   }, database: DbOrTransaction = db) {
     const recoveryCause = resolveStrandedRecoveryCause(
       input.latestRun,
@@ -3058,6 +3070,16 @@ export function recoveryService(
         ? (input.runtimeRecovery ?? null)
         : null;
     const now = new Date();
+    // APP-7448: a transient infrastructure failure rests on a system-owned,
+    // bounded retry wait instead of a Board-owned hold.
+    const transientWait = !runtimeRecovery && !isProviderQuotaWait && !isEnvironmentProviderWait
+      && input.transientInfraWait?.mode === "wait"
+      ? transientInfraWaitActionFields({ plan: input.transientInfraWait, recoveryCause, now })
+      : null;
+    const transientWaitExhausted = input.transientInfraWait?.mode === "exhausted"
+      ? { transientInfraWait: { state: "exhausted", errorCode: input.transientInfraWait.errorCode,
+          attemptsUsed: input.transientInfraWait.attemptCount, exhaustedAt: now.toISOString() } }
+      : {};
     const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
     const action = await actions.upsertSourceScoped({
       companyId: input.issue.companyId,
@@ -3071,7 +3093,7 @@ export function recoveryService(
       preserveExistingOwner: true,
       kind: strandedRecoveryActionKind(recoveryCause),
       ownerType:
-        isProviderQuotaWait || isEnvironmentProviderWait
+        isProviderQuotaWait || isEnvironmentProviderWait || transientWait
           ? "system"
           : runtimeRecovery
             ? "agent"
@@ -3110,16 +3132,20 @@ export function recoveryService(
               recoveryIssueIdentifier: runtimeRecovery.issue.recoveryIssue.identifier,
             }
           : {}),
+        ...(transientWait?.evidence ?? {}),
+        ...transientWaitExhausted,
         failureSummary:
           summarizeRunFailureForIssueComment(input.latestRun)?.trim() ?? null,
       },
       evidenceOnCreate:
         isProviderQuotaWait || isEnvironmentProviderWait
           ? {}
+          : transientWait
+          ? transientWait.evidenceOnCreate
           : runtimeRecovery
             ? { routingPolicy: STRANDED_RUNTIME_RECOVERY_POLICY }
             : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
-      nextAction: input.nextActionOverride ??
+      nextAction: input.nextActionOverride ?? transientWait?.nextAction ??
         (runtimeRecovery
           ? buildStrandedRuntimeRecoveryNextAction({
               causeSummary: runtimeRecovery.failure.summary,
@@ -3185,6 +3211,8 @@ export function recoveryService(
           }
         : isEnvironmentProviderWait
         ? { type: "manual_retry", reason: recoveryCause, preservesSourceAssignee: true }
+        : transientWait
+        ? transientWait.wakePolicy
         : runtimeRecovery
         ? {
             type: STRANDED_RUNTIME_RECOVERY_WAKE_POLICY_TYPE,
@@ -3201,7 +3229,8 @@ export function recoveryService(
       monitorPolicy: isProviderQuotaWait
         ? { type: "wait_recovery", retryAgentId: routing.returnOwnerAgentId }
         : null,
-      maxAttempts: null,
+      maxAttempts: transientWait ? transientWait.maxAttempts : null,
+      ...(transientWait ? { attemptCount: transientWait.attemptCount, timeoutAt: transientWait.timeoutAt } : {}),
       lastAttemptAt: now,
     });
 
@@ -4105,7 +4134,7 @@ export function recoveryService(
     const rows = await db
       .select({
         action: issueRecoveryActions,
-        issue: { ...dispositionRepairIssueFields, projectWorkspaceId: issues.projectWorkspaceId },
+        issue: { ...dispositionRepairIssueFields, projectWorkspaceId: issues.projectWorkspaceId, identifier: issues.identifier },
       })
       .from(issueRecoveryActions)
       .innerJoin(
@@ -4119,6 +4148,21 @@ export function recoveryService(
         opts?.companyId ? eq(issueRecoveryActions.companyId, opts.companyId) : undefined));
 
     let sourceBlockRetryAt: number | null = null;
+    // APP-7448: bounded transient-infrastructure waits and rate-limited
+    // auto-resume of stranded holds whose assignee became healthy again.
+    const holdBudget = createHoldPassBudget();
+    let holdRetryAt: number | null = null;
+    const transientWaits = transientInfraWaitService(db, {
+      enqueueWakeup: deps.enqueueWakeup,
+      enqueueContinuation: (wake) => enqueueStrandedIssueRecovery({
+        issueId: wake.issueId,
+        agentId: wake.agentId,
+        reason: "issue_continuation_needed",
+        retryReason: "issue_continuation_needed",
+        source: wake.source,
+        extraContext: wake.extraContext,
+      }),
+    });
     const result = {
       requeued: 0,
       escalated: 0,
@@ -4158,6 +4202,14 @@ export function recoveryService(
           result.resolved += 1;
           result.issueIds.push(issue.id);
         }
+        continue;
+      }
+
+      if (isTransientInfraWaitAction(action) && action.status === "active") {
+        const wait = await transientWaits.reconcileWait(action, issue, holdBudget);
+        result[wait.outcome] += 1;
+        if (wait.outcome !== "skipped") result.issueIds.push(issue.id);
+        if (wait.retryAt !== null) holdRetryAt = Math.min(holdRetryAt ?? wait.retryAt, wait.retryAt);
         continue;
       }
 
@@ -4260,6 +4312,14 @@ export function recoveryService(
         continue;
       }
 
+      const resumedHold = await transientWaits.reconcileStrandedHold(action, issue, holdBudget);
+      if (resumedHold) {
+        result[resumedHold.outcome] += 1;
+        if (resumedHold.outcome !== "skipped") result.issueIds.push(issue.id);
+        if (resumedHold.retryAt !== null) holdRetryAt = Math.min(holdRetryAt ?? resumedHold.retryAt, resumedHold.retryAt);
+        continue;
+      }
+
       if (wakePolicyType === "bounded_owner_disposition_repair") {
         if (
           await isAutomaticRecoverySuppressedByPauseHold(
@@ -4306,7 +4366,7 @@ export function recoveryService(
     const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup, { companyId: opts?.companyId });
     // A failed delivery is reported so the recovery worker retries this pass.
     // The earliest owed wake of a moved legacy subtask is a deadline of this pass too.
-    const retryAts = [stalls.retryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt].filter((at): at is number => typeof at === "number");
+    const retryAts = [stalls.retryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt, holdRetryAt].filter((at): at is number => typeof at === "number");
     return { ...result, blockerStallWakes: stalls.woken, blockerStallWakeFailures: stalls.failed,
       blockerStallRetryAt: retryAts.length ? Math.min(...retryAts) : null };
   }
@@ -4795,20 +4855,49 @@ export function recoveryService(
           }
         : null,
     });
+    // APP-7448: a transient infrastructure failure first waits on a bounded,
+    // system-owned retry lane; once its attempts are spent it is routed up the
+    // assignee's manager chain like a runtime outage.
+    const transientInfraErrorCode = classifyTransientInfraWaitFailure({
+      issue: { assigneeAgentId: input.issue.assigneeAgentId, assigneeUserId: input.issue.assigneeUserId },
+      recoveryKind,
+      recoveryCause,
+      hasUnavailableOwner: Boolean(input.unavailableOwner),
+      aiAuthenticationBlocked: isAiAuthenticationBlocked(input.latestRun),
+      continuationFailureKind: classifyContinuationFailure(input.latestRun).kind,
+      latestRun: input.latestRun
+        ? { status: input.latestRun.status, errorCode: input.latestRun.errorCode, error: input.latestRun.error }
+        : null,
+    });
+    const transientInfraWait = transientInfraErrorCode && input.issue.assigneeAgentId
+      ? await planTransientInfraWait(tx, {
+          companyId: input.issue.companyId,
+          issueId: input.issue.id,
+          assigneeAgentId: input.issue.assigneeAgentId,
+          errorCode: transientInfraErrorCode,
+        })
+      : null;
+    const routedRuntimeFailure = transientInfraWait?.mode === "wait"
+      ? null
+      : transientInfraWait?.mode === "exhausted"
+        ? transientInfraExhaustedFailure(transientInfraWait.errorCode)
+        : runtimeFailure;
     let runtimeRecovery: {
       failure: StrandedRuntimeFailureClassification;
       issue: DebouncedRuntimeRecoveryIssueResult;
     } | null = null;
-    if (runtimeFailure && input.issue.assigneeAgentId) {
-      const runtimeOwner = await resolveStrandedRuntimeRecoveryOwner(
-        tx,
-        input.issue.companyId,
-        input.issue.assigneeAgentId,
-      );
+    if (routedRuntimeFailure && input.issue.assigneeAgentId) {
+      const runtimeOwner = transientInfraWait?.mode === "exhausted"
+        ? await resolveTransientInfraEscalationOwner(tx, input.issue.companyId, input.issue.assigneeAgentId)
+        : await resolveStrandedRuntimeRecoveryOwner(
+            tx,
+            input.issue.companyId,
+            input.issue.assigneeAgentId,
+          );
       if (runtimeOwner) {
         const debouncedIssue = await ensureDebouncedRuntimeRecoveryIssue(tx, {
           companyId: input.issue.companyId,
-          failure: runtimeFailure,
+          failure: routedRuntimeFailure,
           owner: runtimeOwner,
           sourceIssue: {
             id: input.issue.id,
@@ -4818,7 +4907,7 @@ export function recoveryService(
             responsibleUserId: input.issue.responsibleUserId,
           },
         });
-        runtimeRecovery = { failure: runtimeFailure, issue: debouncedIssue };
+        runtimeRecovery = { failure: routedRuntimeFailure, issue: debouncedIssue };
       }
     }
     const resolvedNextActionOverride =
@@ -4835,7 +4924,9 @@ export function recoveryService(
       nextActionOverride: resolvedNextActionOverride,
       unavailableOwner: input.unavailableOwner,
       runtimeRecovery,
+      transientInfraWait,
     }, tx);
+    const isTransientInfraWait = isTransientInfraWaitAction(recoveryAction);
     if (
       input.unavailableOwner &&
       resolvedNextActionOverride &&
@@ -4935,14 +5026,22 @@ export function recoveryService(
       ? describeClaudeCodeVersionFailure(input.latestRun)
       : null;
     const escalationNotice = buildStrandedRecoveryEscalationNotice({
-      seed: versionFailure
+      seed: isTransientInfraWait
+        ? {
+            title: "Retrying after a temporary infrastructure failure",
+            tone: "warning",
+            body: "A temporary infrastructure failure stopped this task. Paperclip retries it automatically with a growing delay before asking anyone for help.",
+            nextAction: recoveryAction.nextAction ?? undefined,
+          }
+        : versionFailure
         ? { title: "Claude Code version is incompatible", tone: "danger", body: versionFailure, nextAction: versionFailure }
         : input.notice,
       fallbackBody: input.comment,
       recoveryCause,
       recoveryActionId: recoveryAction.id,
       retryOffered,
-      preferSeedOverRunError: Boolean(input.unavailableOwner),
+      recoveryOwnerLabel: isTransientInfraWait ? "Automatic retry" : undefined,
+      preferSeedOverRunError: Boolean(input.unavailableOwner) || isTransientInfraWait,
       continuesAutomatically: Boolean(input.latestRun) && recoveryAction.kind === STRANDED_KIND
         && isStrandedHoldAutoContinuableOwner(recoveryAction) && input.latestRun?.agentId === input.issue.assigneeAgentId
         && strandedRunCauseIsTemporary({
@@ -5080,6 +5179,9 @@ export function recoveryService(
         returnOwnerAgentId: recoveryAction.returnOwnerAgentId,
         routingPolicy:
           parseObject(recoveryAction.evidence).routingPolicy ?? null,
+        ...(parseObject(recoveryAction.evidence).transientInfraWait
+          ? { transientInfraWait: parseObject(recoveryAction.evidence).transientInfraWait }
+          : {}),
         sourceAssigneeBefore: {
           agentId: input.issue.assigneeAgentId,
           userId: input.issue.assigneeUserId,
@@ -5104,6 +5206,24 @@ export function recoveryService(
         },
         "automatic stranded recovery observed a concurrent source-owner change",
       );
+    }
+
+    const transientInfraWaitEvidence = parseObject(parseObject(recoveryAction.evidence).transientInfraWait);
+    if (Object.keys(transientInfraWaitEvidence).length > 0) {
+      logger.info({
+        event: isTransientInfraWait ? "transient_infra_wait.enrolled" : "transient_infra_wait.exhausted",
+        companyId: input.issue.companyId,
+        issueId: input.issue.id,
+        agentId: input.issue.assigneeAgentId,
+        recoveryActionId: recoveryAction.id,
+        recoveryOwnerType: recoveryAction.ownerType,
+        recoveryOwnerAgentId: recoveryAction.ownerAgentId,
+        latestRunErrorCode: input.latestRun?.errorCode ?? null,
+        attemptCount: recoveryAction.attemptCount,
+        nextAttemptAt: recoveryAction.timeoutAt ? new Date(recoveryAction.timeoutAt).toISOString() : null,
+      }, isTransientInfraWait
+        ? "stranded task entered the transient infrastructure wait"
+        : "transient infrastructure retries exhausted; escalated");
     }
 
     const delegateWake: PausedOwnerDelegateWakeInput | null =

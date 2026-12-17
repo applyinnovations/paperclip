@@ -88,7 +88,10 @@ const RUNTIME_PROCESS_LOST_ERROR_CODES = new Set<string>([
 export type RuntimeOutageGroup =
   | "disk_full"
   | "runtime_setup"
-  | "runtime_process_lost";
+  | "runtime_process_lost"
+  // APP-7448: a transient infrastructure failure whose bounded automatic
+  // retries (`transient-infra-wait.ts`) are spent.
+  | "transient_infra";
 
 export type StrandedRuntimeFailureClassification = {
   group: RuntimeOutageGroup;

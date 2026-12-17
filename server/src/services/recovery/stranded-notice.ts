@@ -472,6 +472,8 @@ export function buildStrandedRecoveryEscalationNotice(input: {
   continuesAutomatically?: boolean;
   retryOffered?: boolean;
   preferSeedOverRunError?: boolean;
+  /** Shown as the recovery owner when no agent owns the recovery (APP-7448). */
+  recoveryOwnerLabel?: string;
   recoveryOwner: { id: string; name: string | null } | null | undefined;
   delegate?: { id: string; name: string | null } | null;
   sourceRun: {
@@ -522,7 +524,8 @@ export function buildStrandedRecoveryEscalationNotice(input: {
       : keyValueRow(
           "Recovery owner",
           // A pre-dispatch provider outage needs no board decision, only Retry.
-          input.recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE ? "Retry when ready" : "Waiting for you",
+          input.recoveryOwnerLabel
+            ?? (input.recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE ? "Retry when ready" : "Waiting for you"),
         ),
     ...(input.delegate ? [agentLinkRow("Delegate", input.delegate)] : []),
     keyValueRow(
