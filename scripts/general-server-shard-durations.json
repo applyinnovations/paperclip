@@ -321,7 +321,7 @@
     "server/src/__tests__/decision-training.test.ts": 11604,
     "server/src/__tests__/decision-wakeup.test.ts": 737,
     "server/src/__tests__/decisions-service.test.ts": 22211,
-    "server/src/__tests__/deferred-execution-receipt-work.test.ts": 292434,
+    "server/src/__tests__/deferred-execution-receipt-work.test.ts": 152310,
     "server/src/__tests__/deployment-notifications.test.ts": 2765,
     "server/src/__tests__/dev-runner-native-binary.test.ts": 1771,
     "server/src/__tests__/dev-runner-options.test.ts": 903,
