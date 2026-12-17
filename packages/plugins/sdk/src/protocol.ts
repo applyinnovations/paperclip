@@ -66,6 +66,8 @@ import type {
   PluginIssueRelationSummary,
   PluginIssueSubtree,
   PluginIssueAttachmentContent,
+  PluginIssueEnterReviewStageInput,
+  PluginIssueEnterReviewStageResult,
   PluginIssueExecutionDecision,
   PluginIssueWakeupBatchResult,
   PluginIssueWakeupResult,
@@ -2201,6 +2203,7 @@ export interface WorkerToHostMethods {
     },
     result: PluginIssueSubtree,
   ];
+  "issues.enterReviewStage": [params: PluginIssueEnterReviewStageInput, result: PluginIssueEnterReviewStageResult];
   "issues.requestWakeup": [
     params: {
       issueId: string;

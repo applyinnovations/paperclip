@@ -285,6 +285,8 @@ export type {
   PluginIssueRelationsClient,
   PluginIssueRelationSummary,
   PluginIssueCheckoutOwnership,
+  PluginIssueEnterReviewStageInput,
+  PluginIssueEnterReviewStageResult,
   PluginIssueExecutionDecision,
   PluginIssueExecutionDecisionAmendedPayload,
   PluginIssueExecutionDecisionRecordedPayload,
