@@ -1,6 +1,6 @@
 # Project default execution policy (`executionWorkspacePolicy.defaultIssueExecutionPolicy`)
 
-- Branch: `APP-107-paperclip-project-default-execution-policy-so-every-build-issue-gets-its-review-stage-at-creation`; `feat/project-default-execution-policy`
+- Branch: `APP-107-paperclip-project-default-execution-policy-so-every-build-issue-gets-its-review-stage-at-creation`; `feat/project-default-execution-policy`; `APP-5697-build-allow-flow-coordinator-cto-to-return-conflicting-escalated-in_review-issues-to-merge-resolver-and-guard-h`
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: keep-minimal — the defaults must be on the issue row at insert inside `issues.create` (see below); the policy logic already lives in `project-default-execution-policy.ts`. Generic: offer upstream (upstream #15267 closed unmerged) and switch to `drop-on-upstream` if upstream ships an equivalent
 - Review-by: 2027-03-14
@@ -9,7 +9,9 @@ Why `keep-minimal`: the defaults must be on the issue row when it is inserted, i
 
 Review stages existed only when an author remembered them: on 2026-11-23 none of 106 issues had any, and the approval gate (APP-2) reads review-stage decisions on the issue a PR links to, so 14 of 15 open deployments PRs had nothing it could accept. A project now declares stages (e.g. review by the Code Reviewer) that `issues.create` adds to every new issue with no stages of its own, on every creation path. Stored in the project's existing `execution_workspace_policy` jsonb beside `authorizationPolicy`, so no migration; set through the project API and the company package (`.paperclip.yaml`), which names agents by slug and resolves them in the importing company. No behaviour change for projects without one
 
-APP-1806: an issue assigned to a person at creation (`assigneeUserId`) does not get the defaults, for agent and board callers alike, so a hand-off has no review stage to send it to `in_review`. Stages the caller gives it are kept. Reassignment on PATCH is unchanged.
+APP-1806: an issue assigned to a person at creation (`assigneeUserId`) does not get the defaults, for agent and board callers alike, so a hand-off has no review stage to send it to `in_review`. Stages the caller gives it are kept.
+
+APP-5697 (`server/src/services/human-assigned-execution-policy-guard.ts`, wired thinly in `server/src/routes/issues.ts`): closes the two remaining human-assigned (`board-handoff`) stage inheritance holes. First, when `PATCH /api/issues/:id` reassigns an unstarted (`backlog`/`todo`) issue with `executionState == null | idle`, zero recorded `issue_execution_decisions`, zero owned/attached pull requests, and an `executionPolicy` matching the project's `defaultIssueExecutionPolicy` (ignoring per-issue stage/participant UUIDs) to a human (`assigneeUserId` set, `assigneeAgentId: null`) without an explicit `executionPolicy` in the body, the server automatically clears `executionPolicy` to `null` (re-verified under row lock) and logs `issue.inherited_execution_policy_cleared`. PR-linked, already-reviewed, started, or custom-policy issues keep their policy intact. Second, on `POST /api/companies/:companyId/issues`, `POST /api/issues/:id/children`, and open non-pending `PATCH /api/issues/:id` with `assigneeUserId != null`, any `executionPolicy` containing an uncompleted `approval` stage whose sole eligible participant is that `assigneeUserId` fails fast with HTTP 422 `execution_stage_unreachable` (reusing `findUnreachableExecutionStage` from APP-428). No schema change.
 
 ## Folded follow-up records
 

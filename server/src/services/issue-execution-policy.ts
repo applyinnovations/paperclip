@@ -23,6 +23,11 @@ import {
   restoreAgentReturnAssigneePatch,
   withChangesReturnAssignee,
 } from "./issue-execution-return-assignee.js";
+import {
+  buildExecutionStageConflictReturnTransition,
+  type ExecutionStageConflictReturnGrant,
+  type ExecutionStageReturnedForReworkAudit,
+} from "./execution-stage-conflict-return.js";
 
 type AssigneeLike = {
   assigneeAgentId?: string | null;
@@ -94,6 +99,13 @@ type TransitionInput = {
    * responsible human. Left undefined, rounds escalate to the human.
    */
   reviewEscalationManager?: IssueExecutionStagePrincipal | null;
+  /**
+   * Pre-verified conflict-return grant (`execution-stage-conflict-return.ts`,
+   * APP-5697) when an authorized coordinator (CTO, Flow Coordinator, or
+   * manager) returns a pending/escalated `in_review` PR issue backward to
+   * `todo` assigned to an agent with a comment and untouched `executionPolicy`.
+   */
+  conflictReturnGrant?: ExecutionStageConflictReturnGrant | null;
 };
 
 export type ExecutionPolicyDecisionLike = {
@@ -122,6 +134,11 @@ type TransitionResult = {
    * descriptor gets.
    */
   workflowBlocked?: true;
+  /**
+   * Audit details recorded when an authorized coordinator returned a pending
+   * `in_review` PR issue backward to `todo` for rework (`APP-5697`).
+   */
+  returnedForRework?: ExecutionStageReturnedForReworkAudit;
 };
 
 /** Unblock action recorded when an exhausted review loop blocks on a human. */
@@ -1479,6 +1496,23 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       currentParticipant.type === "user" &&
       !stageHasParticipant(activeStage, currentParticipant) &&
       (existingState?.changesRequestedCount ?? 0) >= resolveMaxReviewRounds(input.policy);
+    if (input.conflictReturnGrant && !principalsEqual(currentParticipant, actor)) {
+      const conflictReturn = buildExecutionStageConflictReturnTransition({
+        grant: input.conflictReturnGrant,
+        actor,
+        issueStatus: input.issue.status,
+        policy: input.policy,
+        activeStage,
+        existingState,
+        currentParticipant,
+        escalatedHold,
+        requestedStatus,
+        requestedDecision,
+        requestedAssigneePatch: input.requestedAssigneePatch,
+        commentBody: input.commentBody,
+      });
+      if (conflictReturn) return conflictReturn;
+    }
     if (escalatedHold && !principalsEqual(currentParticipant, actor)) {
       // An empty patch would not override the caller's own requested fields,
       // so a status or assignee change from a non-escalated actor must be

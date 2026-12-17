@@ -109,6 +109,18 @@ import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } fr
 import type { Db } from "@paperclipai/db";
 import { loadStageParticipantLoads } from "../services/stage-participant-loads.js";
 import { loadReviewEscalationManager } from "../services/review-escalation-manager.js";
+import {
+  EXECUTION_STAGE_RETURNED_FOR_REWORK_ACTION,
+  buildExecutionStageReturnedForReworkActivityDetails,
+  loadExecutionStageConflictReturnGrant,
+} from "../services/execution-stage-conflict-return.js";
+import {
+  assertHumanAssignedApprovalStageReachable,
+  buildInheritedExecutionPolicyClearedActivityDetails,
+  evaluateInheritedExecutionPolicyClearOnHumanHandoff,
+  INHERITED_EXECUTION_POLICY_CLEARED_ACTION,
+  type InheritedExecutionPolicyClearDecision,
+} from "../services/human-assigned-execution-policy-guard.js";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { ANTIGRAVITY_SWARM_COMMAND, ANTIGRAVITY_SWARM_UNAVAILABLE, antigravitySwarmCommentRefusal, antigravitySwarmRequestFromComment, antigravitySwarmRequestRefusal, recordAntigravitySwarmRequest, withAntigravitySwarmMarkers } from "../services/antigravity-swarm.js";
 import {
@@ -14379,6 +14391,14 @@ export function issueRoutes(
         companyId,
         policy: createBody.executionPolicy,
       });
+      if (createBody.status !== "done" && createBody.status !== "cancelled") {
+        assertHumanAssignedApprovalStageReachable({
+          policy: executionPolicy,
+          assigneeUserId: createAssignmentScope.assigneeUserId,
+          assigneeAgentId: createAssignmentScope.assigneeAgentId,
+          action: "Cannot create issue with unreachable approval stage",
+        });
+      }
       await assertCanManageIssueMonitor(
         access,
         req,
@@ -14840,6 +14860,14 @@ export function issueRoutes(
         companyId: parent.companyId,
         policy: createBody.executionPolicy,
       });
+      if (createBody.status !== "done" && createBody.status !== "cancelled") {
+        assertHumanAssignedApprovalStageReachable({
+          policy: executionPolicy,
+          assigneeUserId: childAssignmentScope.assigneeUserId,
+          assigneeAgentId: childAssignmentScope.assigneeAgentId,
+          action: "Cannot create issue with unreachable approval stage",
+        });
+      }
       await assertCanManageIssueMonitor(
         access,
         req,
@@ -16512,15 +16540,16 @@ export function issueRoutes(
           }
         }
       }
+      const monitorOnlyPolicy =
+        req.body.executionPolicy !== undefined &&
+        expectedExecutionPolicy === undefined &&
+        isMonitorOnlyExecutionPolicyBody(req.body.executionPolicy);
       if (req.body.executionPolicy !== undefined) {
         // A body that only carries `monitor` schedules or clears a wait. It
         // merges onto the stored policy, as the native set_task_monitor tool
         // does, so a review participant can wait on CI without replacing the
         // policy and dissolving the review stage it is pending on. A
         // snapshot-guarded update keeps its full-replacement contract.
-        const monitorOnlyPolicy =
-          expectedExecutionPolicy === undefined &&
-          isMonitorOnlyExecutionPolicyBody(req.body.executionPolicy);
         // A monitor-only body keeps the stored stages, so it is not a stage edit.
         if (!monitorOnlyPolicy) {
           await assertReviewStagesHaveActiveParticipants(reviewStageAgentLookup, {
@@ -16540,7 +16569,7 @@ export function issueRoutes(
       const previousExecutionPolicy = normalizeIssueExecutionPolicy(
         existing.executionPolicy ?? null,
       );
-      const nextExecutionPolicy =
+      let nextExecutionPolicy =
         updateFields.executionPolicy !== undefined
           ? (updateFields.executionPolicy as NormalizedExecutionPolicy | null)
           : previousExecutionPolicy;
@@ -16576,6 +16605,31 @@ export function issueRoutes(
       const existingExecutionState = parseIssueExecutionState(
         existing.executionState,
       );
+      let clearedInheritedExecutionPolicy: InheritedExecutionPolicyClearDecision | null =
+        await evaluateInheritedExecutionPolicyClearOnHumanHandoff(db, {
+          companyId: existing.companyId,
+          issueId: existing.id,
+          projectId: existing.projectId,
+          currentStatus: existing.status,
+          requestedStatus:
+            typeof updateFields.status === "string"
+              ? updateFields.status
+              : undefined,
+          currentAssigneeAgentId: existing.assigneeAgentId,
+          currentAssigneeUserId: existing.assigneeUserId,
+          requestedAssigneeAgentId: normalizedAssigneeAgentId,
+          requestedAssigneeUserId:
+            req.body.assigneeUserId === undefined
+              ? undefined
+              : (req.body.assigneeUserId as string | null),
+          explicitExecutionPolicyProvided: req.body.executionPolicy !== undefined,
+          previousPolicy: previousExecutionPolicy,
+          existingExecutionState,
+        });
+      if (clearedInheritedExecutionPolicy) {
+        updateFields.executionPolicy = null;
+        nextExecutionPolicy = null;
+      }
       const reopeningFromTerminal =
         (existing.status === "done" || existing.status === "cancelled") &&
         typeof updateFields.status === "string" &&
@@ -16622,6 +16676,28 @@ export function issueRoutes(
           companyId: existing.companyId,
           executionState: existing.executionState,
           actorAgentId: actor.agentId,
+        })),
+        ...(await loadExecutionStageConflictReturnGrant(db, {
+          companyId: existing.companyId,
+          issueId: existing.id,
+          issueStatus: existing.status,
+          policy: nextExecutionPolicy,
+          executionState: existingExecutionState,
+          actorAgentId: actor.agentId,
+          requestedStatus:
+            typeof updateFields.status === "string"
+              ? updateFields.status
+              : undefined,
+          decision: requestedDecision,
+          requestedAssigneePatch: {
+            assigneeAgentId: normalizedAssigneeAgentId,
+            assigneeUserId:
+              req.body.assigneeUserId === undefined
+                ? undefined
+                : (req.body.assigneeUserId as string | null),
+          },
+          commentBody,
+          executionPolicyProvided: req.body.executionPolicy !== undefined,
         })),
         issue: existing,
         policy: nextExecutionPolicy,
@@ -16747,6 +16823,31 @@ export function issueRoutes(
         updateFields.executionState !== undefined
           ? parseIssueExecutionState(updateFields.executionState)
           : existingExecutionState;
+      const plannedAssigneeAgentId =
+        updateFields.assigneeAgentId === undefined
+          ? existing.assigneeAgentId
+          : (updateFields.assigneeAgentId as string | null);
+      const plannedAssigneeUserId =
+        updateFields.assigneeUserId === undefined
+          ? existing.assigneeUserId
+          : (updateFields.assigneeUserId as string | null);
+      if (
+        skipExecutionPolicy !== true &&
+        !transition.workflowControlledAssignment &&
+        nextStatus !== "done" &&
+        nextStatus !== "cancelled" &&
+        plannedNextExecutionState?.status !== "pending" &&
+        (req.body.assigneeUserId !== undefined ||
+          (req.body.executionPolicy !== undefined && !monitorOnlyPolicy))
+      ) {
+        assertHumanAssignedApprovalStageReachable({
+          policy: nextExecutionPolicy,
+          assigneeUserId: plannedAssigneeUserId,
+          assigneeAgentId: plannedAssigneeAgentId,
+          completedStageIds: plannedNextExecutionState?.completedStageIds,
+          action: "Cannot assign issue with unreachable approval stage",
+        });
+      }
       const requiredStagesPolicy =
         getRequiredExecutionStages(nextExecutionPolicy).length > 0
           ? nextExecutionPolicy
@@ -17536,7 +17637,9 @@ export function issueRoutes(
         persistReviewActivityTransactionally ||
         reviewPolicySensitiveMutationRequested ||
         agentCompletingGatedIssue ||
-        agentRemovingExecutionPolicyStages;
+        agentRemovingExecutionPolicyStages ||
+        Boolean(transition.returnedForRework) ||
+        Boolean(clearedInheritedExecutionPolicy);
       try {
         if (shouldUseTransactionalIssueUpdate) {
           issue = await db.transaction(async (tx) => {
@@ -17617,6 +17720,57 @@ export function issueRoutes(
                 );
               }
             }
+            if (clearedInheritedExecutionPolicy) {
+              const lockedIssue = await svc.getByIdForUpdate(id, tx);
+              if (!lockedIssue) return null;
+              const lockedPreviousPolicy = normalizeIssueExecutionPolicy(
+                lockedIssue.executionPolicy ?? null,
+              );
+              const lockedExecutionState = parseIssueExecutionState(
+                lockedIssue.executionState,
+              );
+              const lockedClear = await evaluateInheritedExecutionPolicyClearOnHumanHandoff(
+                tx as unknown as Db,
+                {
+                  companyId: lockedIssue.companyId,
+                  issueId: lockedIssue.id,
+                  projectId: lockedIssue.projectId,
+                  currentStatus: lockedIssue.status,
+                  requestedStatus:
+                    typeof req.body.status === "string" ? req.body.status : undefined,
+                  currentAssigneeAgentId: lockedIssue.assigneeAgentId,
+                  currentAssigneeUserId: lockedIssue.assigneeUserId,
+                  requestedAssigneeAgentId: normalizedAssigneeAgentId,
+                  requestedAssigneeUserId:
+                    req.body.assigneeUserId === undefined
+                      ? undefined
+                      : (req.body.assigneeUserId as string | null),
+                  explicitExecutionPolicyProvided: req.body.executionPolicy !== undefined,
+                  previousPolicy: lockedPreviousPolicy,
+                  existingExecutionState: lockedExecutionState,
+                },
+              );
+              if (!lockedClear) {
+                clearedInheritedExecutionPolicy = null;
+                delete updateFields.executionPolicy;
+                if (
+                  skipExecutionPolicy !== true &&
+                  nextStatus !== "done" &&
+                  nextStatus !== "cancelled" &&
+                  lockedExecutionState?.status !== "pending"
+                ) {
+                  assertHumanAssignedApprovalStageReachable({
+                    policy: lockedPreviousPolicy,
+                    assigneeUserId: plannedAssigneeUserId,
+                    assigneeAgentId: plannedAssigneeAgentId,
+                    completedStageIds: lockedExecutionState?.completedStageIds,
+                    action: "Cannot assign issue with unreachable approval stage",
+                  });
+                }
+              } else {
+                clearedInheritedExecutionPolicy = lockedClear;
+              }
+            }
             const updated = await updateIssue(tx);
             if (!updated) return null;
             if (commentAttachmentIds?.length || commentWithAdapterOverrides || commentWithStructuredPayload || agentCommentUpdate) {
@@ -17694,6 +17848,49 @@ export function issueRoutes(
                     stageIds: waivedExecutionPolicyStageIds,
                     commentId: transactionalComment?.id ?? null,
                   },
+                },
+                postCommitActivityPublications,
+              );
+            }
+            if (transition.returnedForRework) {
+              await logActivity(
+                tx as unknown as Db,
+                {
+                  companyId: updated.companyId,
+                  actorType: actor.actorType,
+                  actorId: actor.actorId,
+                  agentId: actor.agentId,
+                  runId: actor.runId,
+                  agentApiKeyId: actor.agentApiKeyId,
+                  action: EXECUTION_STAGE_RETURNED_FOR_REWORK_ACTION,
+                  entityType: "issue",
+                  entityId: updated.id,
+                  details: buildExecutionStageReturnedForReworkActivityDetails({
+                    identifier: updated.identifier,
+                    audit: transition.returnedForRework,
+                    commentId: transactionalComment?.id ?? null,
+                  }),
+                },
+                postCommitActivityPublications,
+              );
+            }
+            if (clearedInheritedExecutionPolicy) {
+              await logActivity(
+                tx as unknown as Db,
+                {
+                  companyId: updated.companyId,
+                  actorType: actor.actorType,
+                  actorId: actor.actorId,
+                  agentId: actor.agentId,
+                  runId: actor.runId,
+                  agentApiKeyId: actor.agentApiKeyId,
+                  action: INHERITED_EXECUTION_POLICY_CLEARED_ACTION,
+                  entityType: "issue",
+                  entityId: updated.id,
+                  details: buildInheritedExecutionPolicyClearedActivityDetails({
+                    identifier: updated.identifier,
+                    cleared: clearedInheritedExecutionPolicy,
+                  }),
                 },
                 postCommitActivityPublications,
               );
