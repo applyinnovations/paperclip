@@ -1,6 +1,6 @@
 # Lock-free fast path in `captureRunIdentity` for non-steered runs
 
-- Branch: `APP-5375-build-lock-free-fast-path-in-capturerunidentity-for-non-steered-runs`
+- Branch: `APP-5375-build-lock-free-fast-path-in-capturerunidentity-for-non-steered-runs`; test-full follow-up: `APP-7825-build-fix-test-full-regressions-from-459-review-stage-mocks-and-452-slack-tx-count-ci-test-map-guard-paperclip` ([APP-7825](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+in%3Atitle+APP-7825))
 - Upstream status: Not yet offered; generic lock-contention fix, to be offered upstream after merge
 - Disposition: upstream-pr
 - Review-by: 2027-03-15
@@ -12,3 +12,4 @@ Changes:
 - Added a single-query, non-locking MVCC fast path (`captureRunIdentityFastPath`) in `server/src/services/run-identity.ts`, mirroring `resolveRequestRunIdentity`: reads `heartbeat_runs` (with the caller's read scope projection), validates `assertRunTaskIdentity`, checks `exists (... run_identity_contexts ... status = 'pending')`, and `LEFT JOIN`s the active `run_identity_contexts` row in one consistent snapshot with no transaction and no `FOR NO KEY UPDATE`.
 - Preserved the transactional locking slow path (`captureRunIdentityLocked` with `lockIdentityTask` + `FOR NO KEY UPDATE` on `issues` and `heartbeat_runs`) whenever a `pending` steered identity context exists, and routed `resolveRequestRunIdentity` directly to `captureRunIdentityLocked` when `pendingIdentityContext` is already known to be true.
 - Added regression tests in `server/src/__tests__/run-identity.test.ts`, `server/src/__tests__/run-identity-projections.test.ts`, and `server/src/__tests__/github-operation-credentials.test.ts` verifying lock-free execution (including under concurrent `FOR UPDATE` locks on `issues` and `heartbeat_runs`), bounded projection sizes on both fast and slow paths, and atomic steering reconciliation. No schema migration.
+- Follow-up (APP-7825): a warm Slack connector assignment (`resolveConnectorAssignments`) now opens one transaction, the Slack task-authority lock, instead of two; `server/src/__tests__/chat-channels/slack-interactions-and-files.integration.test.ts` expects 1, and `.xlab/ci-test-map.txt` runs it on PRs that change `run-identity.ts` or `connectors/slack-authority.ts`.

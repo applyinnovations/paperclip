@@ -46,6 +46,15 @@ server/src/services/recovery/service.ts server/src/services/agent-lifecycle.ts -
 # Exercise both the executor entering review and the reviewer handing work back.
 server/src/services/issue-execution-policy.ts server/src/services/native-runtime/native-completion-feedback.ts server/src/services/native-runtime/native-run-finalizer.ts server/src/services/native-runtime/execution-stage-approval.ts -> server/src/services/native-runtime/native-execution-policy-review-stage.test.ts server/src/services/native-runtime/native-stage-reviewer-finish.test.ts
 
+# Saving or entering a review stage needs an active participant, so the mocked
+# issue route suites must stub their reviewers (APP-7825: PR #459 broke them
+# unseen). About 22 s of suites.
+server/src/services/review-stage-participants.ts server/src/services/issue-execution-policy.ts server/src/routes/issues.ts -> server/src/__tests__/issue-comment-reopen-routes.test.ts server/src/__tests__/issue-update-comment-wakeup-routes.test.ts server/src/__tests__/issue-execution-policy-routes.test.ts server/src/__tests__/issue-activity-events-routes.test.ts
+
+# The warm Slack connector assignment counts its transactions; run identity is
+# read lock-free (APP-7825: PR #452 changed the count unseen). About 90 s.
+server/src/services/run-identity.ts server/src/services/connectors/slack-authority.ts -> server/src/__tests__/chat-channels/slack-interactions-and-files.integration.test.ts
+
 # Finalization and projection must return while telemetry is pending.
 server/src/services/native-runtime/native-run-finalizer.ts server/src/services/native-runtime/native-run-projection.ts -> server/src/__tests__/missing-server-telemetry-emissions.test.ts
 

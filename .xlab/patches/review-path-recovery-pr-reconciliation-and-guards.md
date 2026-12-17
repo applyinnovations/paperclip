@@ -1,6 +1,6 @@
 # Review-path recovery: reconcile linked PRs, keep transient retries, guard empty review stages (APP-7451)
 
-- Branch: `APP-7451-build-pre-escalation-pr-reconciliation-transient-failure-retry-preservation-and-empty-participant-guard-for-rev`
+- Branch: `APP-7451-build-pre-escalation-pr-reconciliation-transient-failure-retry-preservation-and-empty-participant-guard-for-rev`; test-full follow-up: `APP-7825-build-fix-test-full-regressions-from-459-review-stage-mocks-and-452-slack-tx-count-ci-test-map-guard-paperclip` ([APP-7825](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+in%3Atitle+APP-7825))
 - Upstream status: Not yet offered; generic liveness fixes to upstream review-path recovery, upstream candidate.
 - Disposition: upstream-pr
 - Review-by: 2027-03-16
@@ -18,6 +18,8 @@ Approved and merged tasks were stranded `blocked` on the Code Reviewer with a Bo
 3. **Review stages need an active participant.**
    `POST /api/companies/:companyId/issues`, the child-issue create route and `PATCH /api/issues/:id` reject (HTTP 422, `review_stage_no_active_participants`) an execution policy whose `review` stage has no participant or only agents that are terminated or not in the company (`services/review-stage-participants.ts`). Previously normalization silently dropped such a stage. A monitor-only `PATCH` keeps the stored stages and is not checked. When `PATCH` would enter a saved `review` stage whose participants (other than the executor) have all been terminated or removed since, the same 422 refuses the transition instead of parking the task in a dead `in_review`.
 
+Follow-up (APP-7825): the mocked route suites `issue-comment-reopen-routes`, `issue-update-comment-wakeup-routes` and `issue-activity-events-routes` stub `agentService.getById` with an active in-company reviewer where a test saves or enters a review stage, and `.xlab/ci-test-map.txt` runs them, with `issue-execution-policy-routes`, on PRs that change `review-stage-participants.ts`, `issue-execution-policy.ts` or `routes/issues.ts`.
+
 No migrations: retry counts live in the run context, and results use existing `issue_recovery_actions`, `issue_comments` and `activity_log` rows.
 
 ## Footprint (`upstream-pr`)
@@ -34,3 +36,6 @@ No migrations: retry counts live in the run context, and results use existing `i
 | `server/src/services/recovery/review-path-recovery-guards.test.ts` | fork test file | Unit tests for the classifiers and the participant guard |
 | `server/src/__tests__/heartbeat-issue-liveness-escalation.test.ts` | upstream test | Escalation integration tests for transient retries and PR reconciliation |
 | `server/src/__tests__/issue-execution-policy-routes.test.ts` | upstream test | Route tests for the 422 on create, update and stage entry |
+| `server/src/__tests__/issue-comment-reopen-routes.test.ts` | upstream test | Stubs an active reviewer for a review-stage entry |
+| `server/src/__tests__/issue-update-comment-wakeup-routes.test.ts` | upstream test | Stubs an active reviewer for a review-stage entry |
+| `server/src/__tests__/issue-activity-events-routes.test.ts` | upstream test | Stubs an active reviewer for a saved review stage |
