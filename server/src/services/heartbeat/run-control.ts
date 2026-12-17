@@ -16,7 +16,11 @@ import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
 import { publishLiveEvent } from "../live-events.js";
-import { DEFERRED_WAKE_CONTEXT_KEY } from "./queue.js";
+import {
+  DEFERRED_WAKE_CONTEXT_KEY,
+  listOtherAgentsQueuedOnSettledIssue,
+  notifyOtherAgentsQueuedOnSettledIssue,
+} from "./queue.js";
 import { CANCELLABLE_HEARTBEAT_RUN_STATUSES } from "./recovery.js";
 import {
   type WakeupOptions,
@@ -1116,11 +1120,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       }
       const [completed] = await db.select({
         id: heartbeatRuns.id,
+        companyId: heartbeatRuns.companyId,
+        agentId: heartbeatRuns.agentId,
+        runtimeMode: heartbeatRuns.runtimeMode,
         status: heartbeatRuns.status,
         startedAt: heartbeatRuns.startedAt,
         nativeIssueId: heartbeatRuns.nativeIssueId,
         contextIssueId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'issueId'`,
         contextTaskId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'taskId'`,
+        issueHandoffIssueId: sql<unknown>`${heartbeatRuns.resultJson}->'issueHandoffIssueId'`,
       }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
       ));
@@ -1130,6 +1138,35 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         await settleSlackConversation(db, run.companyId, issueId).catch((err) => {
           logger.warn({ err, runId: run.id }, "Slack conversation settlement deferred to reconciliation");
         });
+      }
+      // If a handed-off run settled outside executeRun (for example via
+      // cancelRun or recovery), immediately dispatch any participant run that
+      // was queued behind it.
+      if (
+        completed &&
+        issueId &&
+        isHeartbeatRunTerminalStatus(completed.status) &&
+        !activeRunExecutions.has(run.id) &&
+        readNonEmptyString(completed.issueHandoffIssueId) === issueId
+      ) {
+        const settledHandedOffRun = {
+          companyId: completed.companyId,
+          agentId: completed.agentId,
+          runtimeMode: completed.runtimeMode,
+          contextSnapshot: { issueId },
+          resultJson: { issueHandoffIssueId: issueId },
+        };
+        const waitingAgentIds = await listOtherAgentsQueuedOnSettledIssue(db, settledHandedOffRun).catch(() => []);
+        if (waitingAgentIds.length > 0) {
+          await notifyOtherAgentsQueuedOnSettledIssue(db, settledHandedOffRun).catch((err) => {
+            logger.warn({ err, runId: run.id }, "failed to notify queued dispatch for settled handoff issue");
+          });
+          for (const waitingAgentId of waitingAgentIds) {
+            await startNextQueuedRunForAgent(waitingAgentId).catch((err) => {
+              logger.warn({ err, runId: run.id, waitingAgentId }, "failed to dispatch queued successor after handoff release");
+            });
+          }
+        }
       }
     } catch (error) {
       if (
