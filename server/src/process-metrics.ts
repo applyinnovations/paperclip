@@ -66,6 +66,7 @@ import { workspaceSourceGateStats } from "./services/workspace-source-lock.js";
 import { environmentProviderWaitCounts } from "./services/environment-provider-wait-metrics.js";
 import { getSandboxTransferLimiter, type SandboxTransferLimiterSnapshot } from "./services/sandbox-transfer-limiter.js";
 import { registerBlockerAttentionMetrics, type BlockerAttentionMetricsOptions } from "./services/blocker-attention-metrics.js";
+import { registerConnectionInteractionMetrics } from "./services/connection-interaction-metrics.js";
 import { registerDeliveryLifecycleMetrics, type DeliveryLifecycleMetricsOptions } from "./services/delivery-lifecycle-metrics.js";
 import type { PluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
 import type { SchedulerDiagnostics } from "./services/plugin-job-scheduler.js";
@@ -284,7 +285,10 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
   registerAuthOidcMetrics(registry);
   if (sources.buildInfo) registerBuildInfoMetrics(registry, sources.buildInfo);
   registerAiUsageMetrics(registry, sources.aiUsageStore);
-  if (db) registerOwnerReportMetrics(registry, db);
+  if (db) {
+    registerOwnerReportMetrics(registry, db);
+    registerConnectionInteractionMetrics(registry, db);
+  }
 
   registerBlockerAttentionMetrics(registry, sources.db ?? null, sources.blockerAttention);
   if (sources.db || sources.deliveryLifecycle?.loadSnapshot) {
