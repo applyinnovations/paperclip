@@ -2908,9 +2908,12 @@ export async function executeNativeSession(
     // Diagnostics cannot prevent provider cleanup. The observer may throw
     // synchronously or reject asynchronously (for example ENOSPC while
     // appending its log line); neither may escape as an unhandled rejection.
-    void Promise.resolve()
-      .then(() => options.onSessionQuarantined?.(reason))
-      .catch(() => undefined);
+    try {
+      const observed = options.onSessionQuarantined?.(reason);
+      if (observed) void Promise.resolve(observed).catch(() => undefined);
+    } catch {
+      // Ignored for the same reason as an asynchronous rejection.
+    }
     try {
       options.onSession?.(null);
     } catch {
