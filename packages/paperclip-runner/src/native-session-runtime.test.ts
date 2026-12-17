@@ -11500,7 +11500,8 @@ describe("remote Runner retention after a failed run", () => {
     async replayEvents() { return { events: [], highestContiguousSourceSeq: 0 }; },
   });
   const startCodexRun = (transport: FakeCodexTransport, options: { timeoutMs?: number;
-    onSession?: (session: NativeSession | null) => void } = {}) => {
+    onSession?: (session: NativeSession | null) => void;
+    onSessionQuarantined?: (reason: string) => Promise<void> | void } = {}) => {
     const close = vi.spyOn(transport, "close");
     const executionInput = { ...input, workspace: { ...input.workspace, cwd: WORKSPACE } };
     const backend = createCodexNativeSessionBackend(executionInput, {
@@ -11508,7 +11509,8 @@ describe("remote Runner retention after a failed run", () => {
     });
     const execution = executeNativeSession({ input: executionInput, backend, controlPlane: port(),
       runnerInstanceId: "runner-recovery", controlPlaneInstanceId: "control-recovery",
-      timeoutMs: options.timeoutMs ?? 5_000, requireSessionCloseBeforeReturn: true, onSession: options.onSession });
+      timeoutMs: options.timeoutMs ?? 5_000, requireSessionCloseBeforeReturn: true, onSession: options.onSession,
+      onSessionQuarantined: options.onSessionQuarantined });
     void execution.catch(() => undefined);
     return { execution, close };
   };
@@ -11533,6 +11535,41 @@ describe("remote Runner retention after a failed run", () => {
     await expect(execution).rejects.toThrow("native session timed out after 100ms");
     expect(retainedOn(close)).not.toHaveLength(0);
     expect(retainedOn(close).every(retained => retained === true)).toBe(true);
+  });
+
+  it.each([
+    ["rejects asynchronously", async () => {
+      throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+    }],
+    ["throws synchronously", () => {
+      throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+    }],
+  ] as const)("finishes cleanup without an unhandled rejection when the quarantine observer %s", async (_label, observer) => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const transport = new FakeCodexTransport();
+      transport.rejectMethods.set("turn/start", new Error("turn start failed"));
+      const published: Array<NativeSession | null> = [];
+      // A plain function, not vi.fn: a spy observes the returned promise and
+      // would mark its rejection handled, hiding the crash this test guards.
+      const quarantined: string[] = [];
+      const onSessionQuarantined = (reason: string) => { quarantined.push(reason); return observer(); };
+      const { execution, close } = startCodexRun(transport, {
+        onSession: session => { published.push(session); }, onSessionQuarantined,
+      });
+      await expect(execution).rejects.toThrow("turn start failed");
+      // Let a stray rejection reach the process-level handler before asserting.
+      await new Promise(resolve => setImmediate(resolve));
+      await new Promise(resolve => setImmediate(resolve));
+      expect(quarantined).toHaveLength(1);
+      expect(close).toHaveBeenCalled();
+      expect(published.at(-1)).toBeNull();
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 
   it("still stops the Runner after a Stop, even when the stopped run then fails", async () => {

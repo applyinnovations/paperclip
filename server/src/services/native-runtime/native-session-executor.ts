@@ -11603,6 +11603,54 @@ async function executePaperclipNativeSessionWithinScope(
   }
 }
 
+/**
+ * Runner diagnostic lines appended to the run log from quarantine, cleanup and
+ * post-completion observers. A failed append (ENOSPC/EIO on a full run-log
+ * volume) stays visible as a structured warning but never rejects: these
+ * observers run on cleanup paths where a rejection would abort cleanup or
+ * escape as an unhandled rejection and crash the server.
+ */
+export function createNativeRunnerDiagnosticLog(input: {
+  companyId: string;
+  runId: string;
+  onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+  /** Redacts provider/runtime-controlled text before it reaches the run log. */
+  redact: (text: string) => string;
+}) {
+  const append = async (diagnostic: string, chunk: string) => {
+    try {
+      await input.onLog?.("stderr", chunk);
+    } catch (err) {
+      logger.warn(
+        { err, companyId: input.companyId, runId: input.runId, diagnostic },
+        "Native runner diagnostic log append failed",
+      );
+    }
+  };
+  return {
+    sessionQuarantined: (reason: string) => append(
+      "session_quarantined",
+      `[paperclip-runner] warm native session quarantined: ${input.redact(reason).slice(-1_000)}\n`,
+    ),
+    postCompletionEnrichmentFailure: ({ stage, error }: { stage: string; error: unknown }) => append(
+      "post_completion_enrichment_failure",
+      `[paperclip-runner] post-completion ${stage} enrichment failed: ${input.redact(
+        error instanceof Error ? error.message : String(error),
+      ).slice(-4_096)}\n`,
+    ),
+    continuityBreak: (continuity: {
+      reason: string;
+      previousDriverSessionId: string;
+      previousProviderSessionId?: string | null;
+      replacementDriverSessionId: string;
+      replacementProviderSessionId?: string | null;
+    }) => append(
+      "continuity_break",
+      `[paperclip-runner] provider session continuity break: exact resume failed (${continuity.reason}); old driver session=${continuity.previousDriverSessionId}, old provider session=${continuity.previousProviderSessionId ?? "unavailable"}, replacement driver session=${continuity.replacementDriverSessionId}, replacement provider session=${continuity.replacementProviderSessionId ?? "unavailable"}\n`,
+    ),
+  };
+}
+
 async function executePaperclipNativeSessionAttempt(
   input: Parameters<typeof executePaperclipNativeSession>[0],
   prepareAfterClaim?: () => Promise<Parameters<typeof executePaperclipNativeSession>[0]>,
@@ -11696,6 +11744,12 @@ async function executePaperclipNativeSessionAttempt(
     Date.now(),
   );
   const traceRunId = input.execution.binding.runId;
+  const runnerDiagnosticLog = createNativeRunnerDiagnosticLog({
+    companyId: input.execution.binding.companyId,
+    runId: traceRunId,
+    onLog: input.onLog,
+    redact: redactOutputText,
+  });
   const flushRecovery = () => {
     if (nativeRunRecoveryFlushers.get(traceRunId) === flushRecovery) nativeRunRecoveryFlushers.delete(traceRunId);
     trace.flushRestartRecovery();
@@ -13564,21 +13618,8 @@ async function executePaperclipNativeSessionAttempt(
                 await input.onGoalCheckpoint?.(snapshot);
               }
             },
-            onPostCompletionEnrichmentFailure: async ({ stage, error }) => {
-              const detail = redactOutputText(
-                error instanceof Error ? error.message : String(error),
-              ).slice(-4_096);
-              await input.onLog?.(
-                "stderr",
-                `[paperclip-runner] post-completion ${stage} enrichment failed: ${detail}\n`,
-              );
-            },
-            onSessionQuarantined: async (reason) => {
-              await input.onLog?.(
-                "stderr",
-                `[paperclip-runner] warm native session quarantined: ${redactOutputText(reason).slice(-1_000)}\n`,
-              );
-            },
+            onPostCompletionEnrichmentFailure: runnerDiagnosticLog.postCompletionEnrichmentFailure,
+            onSessionQuarantined: runnerDiagnosticLog.sessionQuarantined,
             onContinuityBreak: async (continuity) => {
               const atMs = Date.now();
               await trace.record({
@@ -13598,10 +13639,7 @@ async function executePaperclipNativeSessionAttempt(
                     continuity.replacementProviderSessionId ?? "unavailable",
                 },
               });
-              await input.onLog?.(
-                "stderr",
-                `[paperclip-runner] provider session continuity break: exact resume failed (${continuity.reason}); old driver session=${continuity.previousDriverSessionId}, old provider session=${continuity.previousProviderSessionId ?? "unavailable"}, replacement driver session=${continuity.replacementDriverSessionId}, replacement provider session=${continuity.replacementProviderSessionId ?? "unavailable"}\n`,
-              );
+              await runnerDiagnosticLog.continuityBreak(continuity);
             },
             onSession: async (session) => {
               if (session) settleReattachRun(input.execution.binding.runId, "reached");

@@ -551,6 +551,7 @@ import {
   remoteProviderStateNeverOpened,
   providerSessionReplaceableAfterStateLoss,
   restoreRemoteSuspendedRunnerCheckpoint,
+  createNativeRunnerDiagnosticLog,
 } from "./native-session-executor.js";
 import { onNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
 
@@ -29061,5 +29062,52 @@ describe("closeWarmNativeSessionsForEnvironment lease scoping", () => {
       await runPromise.catch(() => undefined);
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "test cleanup" });
     }
+  });
+});
+
+describe("native runner diagnostic log appends", () => {
+  const enospc = () => Object.assign(new Error("ENOSPC: no space left on device, write"), {
+    code: "ENOSPC", errno: -28, syscall: "write",
+  });
+  const owner = { companyId: "company-diagnostic", runId: "run-diagnostic" };
+  const redact = (text: string) => text.replaceAll("secret-token", "[REDACTED]");
+
+  it.each([
+    ["sessionQuarantined", "session_quarantined",
+      (log: ReturnType<typeof createNativeRunnerDiagnosticLog>) => log.sessionQuarantined("session_close_started")],
+    ["postCompletionEnrichmentFailure", "post_completion_enrichment_failure",
+      (log: ReturnType<typeof createNativeRunnerDiagnosticLog>) =>
+        log.postCompletionEnrichmentFailure({ stage: "usage", error: new Error("usage unavailable") })],
+    ["continuityBreak", "continuity_break",
+      (log: ReturnType<typeof createNativeRunnerDiagnosticLog>) => log.continuityBreak({
+        reason: "resume_failed", previousDriverSessionId: "driver-old", previousProviderSessionId: null,
+        replacementDriverSessionId: "driver-new", replacementProviderSessionId: "provider-new",
+      })],
+  ] as const)("%s resolves and warns when the run-log append fails with ENOSPC", async (_name, diagnostic, observe) => {
+    const { logger } = await import("../../middleware/logger.js");
+    const warned = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    onTestFinished(() => warned.mockRestore());
+    const error = enospc();
+    const onLog = vi.fn(async () => { throw error; });
+    await expect(observe(createNativeRunnerDiagnosticLog({ ...owner, onLog, redact }))).resolves.toBeUndefined();
+    expect(onLog).toHaveBeenCalledOnce();
+    expect(onLog).toHaveBeenCalledWith("stderr", expect.stringContaining("[paperclip-runner]"));
+    expect(warned).toHaveBeenCalledWith(
+      { err: error, companyId: owner.companyId, runId: owner.runId, diagnostic },
+      "Native runner diagnostic log append failed",
+    );
+  });
+
+  it("writes the redacted quarantine line when the run log accepts it", async () => {
+    const { logger } = await import("../../middleware/logger.js");
+    const warned = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    onTestFinished(() => warned.mockRestore());
+    const onLog = vi.fn(async () => undefined);
+    await createNativeRunnerDiagnosticLog({ ...owner, onLog, redact }).sessionQuarantined("closed with secret-token");
+    expect(onLog).toHaveBeenCalledWith(
+      "stderr",
+      "[paperclip-runner] warm native session quarantined: closed with [REDACTED]\n",
+    );
+    expect(warned).not.toHaveBeenCalled();
   });
 });
