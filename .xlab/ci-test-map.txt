@@ -167,3 +167,6 @@ packages/plugins/sandbox-providers/kubernetes/src/acquire-deadline.ts packages/p
 # A failed acquire is recovered through the plugin's creation identity and the host cleanup sweep.
 packages/plugins/sandbox-providers/kubernetes/src/creation-recovery.ts packages/plugins/sandbox-providers/kubernetes/src/plugin.ts -> packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-lease-lifecycle.test.ts packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-acquire-ready.test.ts
 server/src/services/sandbox-creation-operations.ts -> server/src/__tests__/environment-runtime.test.ts
+
+# Journal expiry depends on accounting replay and the worker lifecycle.
+server/src/services/run-usage-receipt-retention.ts server/src/services/run-usage-receipt-retention-work.ts server/src/services/usage-receipts.ts server/src/services/run-cost-accounting.ts server/src/services/native-runtime/native-usage-delivery.ts -> server/src/services/run-usage-receipt-retention.test.ts

@@ -182,6 +182,7 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
         // ten-minute usage probes or hourly run/event-retention scans.
         PAPERCLIP_AI_USAGE_POLL_INTERVAL_MS: "0", PAPERCLIP_HEARTBEAT_RUN_RETENTION_DAYS: "0",
         PAPERCLIP_HEARTBEAT_RUN_EVENT_RETENTION_DAYS: "0",
+        PAPERCLIP_RUN_USAGE_RECEIPT_RETENTION_ENABLED: "false",
         PAPERCLIP_DB_BACKUP_ENABLED: String(Boolean(configuration?.automaticBackups)), PAPERCLIP_UI_DEV_MIDDLEWARE: "false",
         ...(configuration?.automaticBackups ? { PAPERCLIP_DB_BACKUP_IDLE_CHECKPOINT_ENABLED: configuration.automaticBackups.idleCheckpoint ? "1" : "0" } : {}),
         ...(configuration?.telemetryOrigin ? { PAPERCLIP_TELEMETRY_ENDPOINT: configuration.telemetryOrigin } : {}),
