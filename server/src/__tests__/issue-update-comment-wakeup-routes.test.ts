@@ -92,6 +92,8 @@ vi.mock("../services/runner-goals.js", () => ({
   RunnerGoalConflictError: class RunnerGoalConflictError extends Error {},
 }));
 
+const mockAgentGetById = vi.hoisted(() => vi.fn(async (_agentId: string): Promise<unknown> => null));
+
 const createServicesMock = vi.hoisted(() => () => ({
   companyService: () => ({
     getById: vi.fn(async () => ({ id: "company-1" })),
@@ -102,7 +104,7 @@ const createServicesMock = vi.hoisted(() => () => ({
     hasPermission: vi.fn(async () => true),
   }),
   agentService: () => ({
-    getById: vi.fn(async () => null),
+    getById: mockAgentGetById,
     resolveByReference: vi.fn(async (_companyId: string, raw: string) => ({
       ambiguous: false,
       agent: { id: raw },
@@ -242,6 +244,7 @@ describe("issue update comment wakeups", () => {
     mockAccessDecide.mockImplementation(async (input) => ({ allowed: true, action: input.action, reason: "allow_explicit_grant", explanation: "Allowed by test grant." }));
     mockPauseGate.mockResolvedValue(null);
     mockExecutionBlocker.mockResolvedValue(null);
+    mockAgentGetById.mockResolvedValue(null);
     mockIssueService.findMentionedAgents.mockResolvedValue([]);
     mockIssueService.getByIdentifier.mockResolvedValue(null);
     mockIssueService.getByIdForUpdate.mockImplementation(async () => mockIssueService.getById());
@@ -1090,6 +1093,10 @@ describe("issue update comment wakeups", () => {
     it("keeps the default: a board done on a policy issue goes to review and wakes the reviewer", async () => {
       const existing = shipped();
       mockIssueService.getById.mockResolvedValue(existing);
+      // Entering the review stage requires an active in-company participant
+      // (assertEnteredReviewStageHasActiveParticipants, APP-7451).
+      mockAgentGetById.mockImplementation(async (agentId: string) =>
+        agentId === REVIEWER_AGENT_ID ? { id: agentId, companyId: "company-1", status: "idle" } : null);
       echoUpdate(existing);
 
       const res = await request(await createApp()).patch(`/api/issues/${existing.id}`).send({ status: "done" });
