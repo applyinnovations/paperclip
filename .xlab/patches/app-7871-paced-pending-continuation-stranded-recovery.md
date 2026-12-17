@@ -1,6 +1,6 @@
 # Stranded recovery recognizes paced pending continuations and the pre-provider setup max-age
 
-- Branch: `APP-7871-build-prevent-24h-false-alarm-runtime_outage-escalations-on-paced-pending-continuations-paperclip`
+- Branch: `APP-7871-build-prevent-24h-false-alarm-runtime_outage-escalations-on-paced-pending-continuations-paperclip` ([#505](https://github.com/applyinnovations/paperclip/pull/505))
 - Upstream status: Not yet offered; generic bug fix in upstream code, upstream candidate
 - Disposition: `upstream-pr` — small fix to upstream's stranded recovery, no deployment knowledge
 - Review-by: 2027-03-17
