@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import type { Issue, PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import type { Issue, IssueComment, PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { createTestHarness } from "../../../packages/plugins/sdk/src/testing.js";
 import { PLUGIN_RPC_ERROR_CODES } from "../../../packages/plugins/sdk/src/protocol.js";
 
@@ -258,5 +258,64 @@ describe("plugin SDK orchestration contract", () => {
       code: PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED,
       data: { kind: "wake_refused", reason: "blocked_by_unresolved_blockers", issueId: blockedIssueId },
     });
+  });
+
+  it("wakes a dependency-blocked issue only for a verified non-assignee comment", async () => {
+    const companyId = randomUUID();
+    const blockerIssueId = randomUUID();
+    const blockedIssueId = randomUUID();
+    const otherIssueId = randomUUID();
+    const assigneeAgentId = randomUUID();
+    const harness = createTestHarness({
+      manifest: manifest(["issues.wakeup", "issues.read"]),
+    });
+    const comment = (id: string, issueId: string, extra: Partial<IssueComment> = {}): IssueComment => ({
+      id,
+      companyId,
+      issueId,
+      authorAgentId: null,
+      authorUserId: null,
+      body: "mirrored comment",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      ...extra,
+    } as IssueComment);
+    const blockedBy = [{
+      id: blockerIssueId,
+      identifier: null,
+      title: "Unresolved blocker",
+      status: "todo" as const,
+      priority: "medium" as const,
+      assigneeAgentId: null,
+      assigneeUserId: null,
+    }];
+    harness.seed({
+      issues: [
+        issue({ id: blockerIssueId, companyId, title: "Unresolved blocker", status: "todo" }),
+        issue({ id: blockedIssueId, companyId, title: "Blocked work", status: "blocked", assigneeAgentId, blockedBy }),
+        issue({ id: otherIssueId, companyId, title: "Other", status: "todo" }),
+      ],
+      issueComments: [
+        comment("external", blockedIssueId),
+        comment("self", blockedIssueId, { authorAgentId: assigneeAgentId }),
+        comment("deleted", blockedIssueId, { deletedAt: new Date() }),
+        comment("elsewhere", otherIssueId),
+      ],
+    });
+
+    for (const commentIds of [[], ["missing"], ["self"], ["deleted"], ["elsewhere"]]) {
+      await expect(
+        harness.ctx.issues.requestWakeup(blockedIssueId, companyId, { commentIds }),
+      ).rejects.toMatchObject({
+        code: PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED,
+        data: { reason: "blocked_by_unresolved_blockers", issueId: blockedIssueId },
+      });
+    }
+    await expect(
+      harness.ctx.issues.requestWakeup(blockedIssueId, companyId, { commentId: "external" }),
+    ).resolves.toMatchObject({ queued: true });
+    await expect(
+      harness.ctx.issues.requestWakeup(blockedIssueId, companyId, { commentIds: ["self", "external"] }),
+    ).resolves.toMatchObject({ queued: true });
   });
 });

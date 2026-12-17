@@ -79,6 +79,8 @@ import {
 } from "./plugin-local-folders.js";
 import { createPluginSecretsHandler } from "./plugin-secrets-handler.js";
 import { PluginWakeRefusedError } from "./plugin-wake-refusal.js";
+import { listVerifiedWakeCommentIds, normalizePluginWakeCommentIds, PLUGIN_COMMENT_WAKE_KEY } from "./plugin-comment-wake.js";
+import { WAKE_COMMENT_IDS_KEY } from "../lib/queued-comment-context.js";
 import { isAgentInvokabilityBlockReason } from "./agent-invokability.js";
 import { HttpError } from "../errors.js";
 import { githubAppInstallationTokenSource } from "./github-app-installation-credentials.js";
@@ -1091,10 +1093,14 @@ export function buildHostServices(
    * assignee to wake. Each refusal is a typed {@link PluginWakeRefusedError}
    * (an expected outcome, logged below `error`), not a plain `Error`. Messages
    * are unchanged, because deployed plugins match on them.
+   *
+   * `allowUnresolvedBlockers` lifts only the unresolved-blocker refusal, for a
+   * wake backed by a verified comment on the issue; every other rule holds.
    */
   const assertIssueWakeable = async (
     companyId: string,
     issue: { id: string; identifier: string | null; status: string; assigneeAgentId: string | null; projectId: string | null },
+    options: { allowUnresolvedBlockers?: boolean } = {},
   ): Promise<string> => {
     const refusal = { issueId: issue.id, issueIdentifier: issue.identifier };
     if (!issue.assigneeAgentId) {
@@ -1107,8 +1113,8 @@ export function buildHostServices(
         status: issue.status,
       });
     }
-    const relations = await issues.getRelationSummaries(issue.id);
-    const unresolvedBlockers = relations.blockedBy.filter((blocker) => blocker.status !== "done");
+    const relations = options.allowUnresolvedBlockers ? null : await issues.getRelationSummaries(issue.id);
+    const unresolvedBlockers = relations?.blockedBy.filter((blocker) => blocker.status !== "done") ?? [];
     if (unresolvedBlockers.length > 0) {
       throw new PluginWakeRefusedError("Issue is blocked by unresolved blockers", {
         ...refusal,
@@ -2611,7 +2617,24 @@ export function buildHostServices(
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         const issue = requireInCompany("Issue", await issues.getById(params.issueId), companyId);
-        const assigneeAgentId = await assertIssueWakeable(companyId, issue);
+        // Comments that caused the wake (e.g. a mirrored external comment)
+        // let it run past unresolved blockers as a bounded interaction, the
+        // same as a human comment. Only live comments on this issue not
+        // written by its assignee count; anything else is ignored, so the
+        // wake falls back to the ordinary blocker refusal.
+        const requestedCommentIds = normalizePluginWakeCommentIds(params);
+        const verifiedCommentIds = requestedCommentIds.length > 0
+          ? await listVerifiedWakeCommentIds(db, {
+              companyId,
+              issueId: issue.id,
+              assigneeAgentId: issue.assigneeAgentId,
+              commentIds: requestedCommentIds,
+            })
+          : [];
+        const latestCommentId = verifiedCommentIds.at(-1) ?? null;
+        const assigneeAgentId = await assertIssueWakeable(companyId, issue, {
+          allowUnresolvedBlockers: verifiedCommentIds.length > 0,
+        });
         const contextSource = params.contextSource ?? "plugin.issue.requestWakeup";
         const run = await wakeIssueAssigneeForPlugin(issue, assigneeAgentId, {
           source: "assignment",
@@ -2623,6 +2646,7 @@ export function buildHostServices(
             pluginId,
             pluginKey,
             contextSource,
+            ...(latestCommentId ? { commentId: latestCommentId, [WAKE_COMMENT_IDS_KEY]: verifiedCommentIds } : {}),
           },
           idempotencyKey: params.idempotencyKey ?? null,
           requestedByActorType: "system",
@@ -2634,6 +2658,14 @@ export function buildHostServices(
             source: contextSource,
             pluginId,
             pluginKey,
+            ...(latestCommentId
+              ? {
+                  commentId: latestCommentId,
+                  wakeCommentId: latestCommentId,
+                  [WAKE_COMMENT_IDS_KEY]: verifiedCommentIds,
+                  [PLUGIN_COMMENT_WAKE_KEY]: true,
+                }
+              : {}),
           },
         });
         await logPluginActivity({
@@ -2652,6 +2684,7 @@ export function buildHostServices(
             runId: run?.id ?? null,
             reason: params.reason ?? "plugin_issue_wakeup_requested",
             contextSource,
+            ...(latestCommentId ? { commentIds: verifiedCommentIds } : {}),
           },
         });
         return { queued: Boolean(run), runId: run?.id ?? null };
