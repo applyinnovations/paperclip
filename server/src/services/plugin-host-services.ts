@@ -44,6 +44,10 @@ import { agentService } from "./agents.js";
 import { projectService } from "./projects.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { issueService } from "./issues.js";
+import {
+  applyExecutionPolicyStageProvenance,
+  normalizeIssueExecutionPolicy,
+} from "./issue-execution-policy.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { enterReviewStage } from "./plugin-enter-review-stage.js";
 import { listIssueExecutionDecisions } from "./issue-execution-decisions.js";
@@ -2395,8 +2399,20 @@ export function buildHostServices(
             await requirePluginReadableIssue(sourceRun.issueId, companyId);
           }
         }
+        const rawCreateExecutionPolicy = (issueInput as Record<string, unknown>).executionPolicy;
+        const stampedCreateExecutionPolicy =
+          rawCreateExecutionPolicy !== undefined
+            ? applyExecutionPolicyStageProvenance({
+                previousPolicy: null,
+                nextPolicy: normalizeIssueExecutionPolicy(rawCreateExecutionPolicy),
+                actor: { type: "plugin", id: pluginId },
+              })
+            : undefined;
         const issue = (await issues.create(companyId, {
           ...(issueInput as any),
+          ...(stampedCreateExecutionPolicy !== undefined
+            ? { executionPolicy: stampedCreateExecutionPolicy }
+            : {}),
           originKind: normalizedOriginKind,
           originId: params.originId ?? null,
           originRunId: params.originRunId ?? actorRunId ?? null,
@@ -2436,6 +2452,13 @@ export function buildHostServices(
         delete patch.actorRunId;
         if (patch.originKind !== undefined) {
           patch.originKind = normalizePluginOriginKind(patch.originKind);
+        }
+        if (patch.executionPolicy !== undefined) {
+          patch.executionPolicy = applyExecutionPolicyStageProvenance({
+            previousPolicy: normalizeIssueExecutionPolicy(existing.executionPolicy ?? null),
+            nextPolicy: normalizeIssueExecutionPolicy(patch.executionPolicy),
+            actor: { type: "plugin", id: pluginId },
+          });
         }
         const updated = (await issues.update(params.issueId, {
           ...(patch as any),
