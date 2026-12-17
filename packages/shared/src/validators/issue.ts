@@ -649,6 +649,7 @@ export const issueExecutionStateSchema = z.object({
   lastDecisionOutcome: z.enum(ISSUE_EXECUTION_DECISION_OUTCOMES).nullable(),
   monitor: issueExecutionMonitorStateSchema.optional().nullable(),
   changesRequestedCount: z.number().int().nonnegative().optional().default(0),
+  reviewReplayUntilStageId: z.string().guid().optional(),
   completionRequested: z.boolean().optional(),
   cycleDecisionIds: z.array(z.string().guid()).optional(),
 });

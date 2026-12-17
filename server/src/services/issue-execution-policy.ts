@@ -232,9 +232,45 @@ function buildFreshReviewCycleState(
     reviewRequest: null,
     completedStageIds: [],
     changesRequestedCount: 0,
+    reviewReplayUntilStageId: undefined,
     completionRequested: false,
     cycleDecisionIds: [],
   };
+}
+
+function resolveReviewResubmission(
+  policy: IssueExecutionPolicy,
+  state: IssueExecutionState,
+  currentStage: IssueExecutionStage,
+): { stage: IssueExecutionStage; state: IssueExecutionState } {
+  const completed = new Set(state.completedStageIds);
+  const retained: string[] = [];
+  for (const stage of policy.stages) {
+    if (stage.id === currentStage.id) break;
+    if (!completed.has(stage.id)) continue;
+    if (!stage.requireReviewedSha) {
+      retained.push(stage.id);
+      continue;
+    }
+
+    // A resubmission can change the head. Replay every stage from the first
+    // SHA review. With a retained prefix, let the existing hydration path
+    // recover its decisions by stage ID (decision IDs alone have no stage).
+    return {
+      stage,
+      state: {
+        ...state,
+        completedStageIds: retained,
+        cycleDecisionIds: retained.length ? undefined : [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+        reviewReplayUntilStageId: state.changesRequestedCount
+          ? state.reviewReplayUntilStageId ?? currentStage.id
+          : undefined,
+      },
+    };
+  }
+  return { stage: currentStage, state };
 }
 
 function inheritCycleDecisionIds(previous: IssueExecutionState | null): string[] | undefined {
@@ -1037,6 +1073,9 @@ function buildPendingState(input: {
     lastDecisionOutcome: input.previous?.lastDecisionOutcome ?? null,
     monitor: input.previous?.monitor ?? null,
     changesRequestedCount: input.changesRequestedCount ?? input.previous?.changesRequestedCount ?? 0,
+    ...(input.previous?.reviewReplayUntilStageId && input.previous.reviewReplayUntilStageId !== input.stage.id
+      ? { reviewReplayUntilStageId: input.previous.reviewReplayUntilStageId }
+      : {}),
     ...(completionRequested !== undefined ? { completionRequested } : {}),
     ...(cycleDecisionIds !== undefined ? { cycleDecisionIds } : {}),
   };
@@ -1057,6 +1096,7 @@ function buildChangesRequestedState(
     reviewRequest: null,
     lastDecisionOutcome: "changes_requested",
     changesRequestedCount,
+    reviewReplayUntilStageId: changesRequestedCount ? previous.reviewReplayUntilStageId : undefined,
     ...(cycleDecisionIds !== undefined ? { cycleDecisionIds } : {}),
   };
 }
@@ -1610,7 +1650,15 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
 
         buildPendingStagePatch({
           patch,
-          previous: approvedState,
+          // Re-approving an earlier stage must not give the requesting agent
+          // a fresh round budget each time it asks for changes.
+          previous: actor?.type === "agent" && existingState?.reviewReplayUntilStageId
+            ? {
+                ...approvedState,
+                reviewReplayUntilStageId: existingState.reviewReplayUntilStageId,
+                changesRequestedCount: existingState.changesRequestedCount,
+              }
+            : approvedState,
           policy: input.policy,
           stage: nextStage,
           participant,
@@ -1837,12 +1885,11 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         nextPendingStage(input.policy, existingState) === null))
       ? buildFreshReviewCycleState(existingState ?? blankExecutionState(), currentAssignee)
       : null;
-  const cycleState = freshCycleState ?? existingState;
-
-  let pendingStage =
-    cycleState?.status === CHANGES_REQUESTED_STATUS && currentStage
-      ? currentStage
-      : nextPendingStage(input.policy, cycleState);
+  const resubmission = !freshCycleState && existingState?.status === CHANGES_REQUESTED_STATUS && currentStage
+    ? resolveReviewResubmission(input.policy, existingState, currentStage)
+    : null;
+  const cycleState = freshCycleState ?? resubmission?.state ?? existingState;
+  let pendingStage = resubmission?.stage ?? nextPendingStage(input.policy, cycleState);
   if (!pendingStage) return { patch };
 
   // APP-3503: a missing return assignee falls back to the current assignee, then the actor.
@@ -1860,10 +1907,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   const skippedStageIds = [...(cycleState?.completedStageIds ?? [])];
   let participant = selectStageParticipant(pendingStage, {
     ...participantLoadOptions(input),
-    preferred:
-      cycleState?.status === CHANGES_REQUESTED_STATUS
-        ? explicitAssignee ?? cycleState.currentParticipant ?? null
-        : explicitAssignee,
+    preferred: explicitAssignee ?? (pendingStage === currentStage ? resubmission?.state.currentParticipant : null),
     exclude: returnAssignee,
   });
   while (!participant && canAutoSkipPendingStage({ stage: pendingStage, returnAssignee, requestedStatus, existingState: cycleState })) {
@@ -1886,10 +1930,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     }
     participant = selectStageParticipant(pendingStage, {
       ...participantLoadOptions(input),
-      preferred:
-        cycleState?.status === CHANGES_REQUESTED_STATUS
-          ? explicitAssignee ?? cycleState.currentParticipant ?? null
-          : explicitAssignee,
+      preferred: explicitAssignee,
       exclude: returnAssignee,
     });
   }
