@@ -519,6 +519,108 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     expect(await retryGate(replacement)).toMatchObject({ allowed: false, errorCode: "issue_dependencies_blocked" });
   });
 
+  it("admits a verified plugin comment wake while a blocker is unresolved and keeps the issue blocked", async () => {
+    // A plugin mirrored an external comment onto a dependency-blocked intake
+    // issue. The assignee gets a bounded turn to read it; the blockers stay.
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const blockerId = randomUUID();
+    const dependentId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId, name: "Paperclip", issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false, defaultResponsibleUserId: "responsible-user",
+    });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "member" });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "CodexCoder", role: "engineer", status: "active", adapterType: "codex_local",
+      adapterConfig: {}, runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } }, permissions: {},
+    });
+    await db.insert(issues).values([
+      { id: blockerId, companyId, title: "Child chain", status: "in_progress", priority: "high", responsibleUserId: "responsible-user" },
+      { id: dependentId, companyId, title: "Blocked intake", status: "blocked", priority: "medium", assigneeAgentId: agentId,
+        responsibleUserId: "responsible-user" },
+    ]);
+    await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: dependentId, type: "blocks" });
+    const [mirrored, selfComment] = await db.insert(issueComments).values([
+      { companyId, issueId: dependentId, authorType: "user", authorUserId: "responsible-user", body: "Mirrored GitHub comment" },
+      { companyId, issueId: dependentId, authorType: "agent", authorAgentId: agentId, body: "Assignee's own note" },
+    ]).returning({ id: issueComments.id });
+    const pluginContext = (commentId: string) => ({ issueId: dependentId, taskId: dependentId,
+      wakeReason: "plugin_issue_wakeup_requested", source: "plugin.issue.requestWakeup", pluginId: "plugin-record-id",
+      pluginKey: "paperclip.github-sync", commentId, wakeCommentId: commentId, wakeCommentIds: [commentId],
+      pluginCommentWake: true });
+    const pluginWake = (requestedByActorType: "system" | "agent", commentId: string) => heartbeat.wakeup(agentId, {
+      source: "assignment",
+      triggerDetail: "system",
+      reason: "plugin_issue_wakeup_requested",
+      payload: { issueId: dependentId, mutation: "plugin_wakeup", commentId, wakeCommentIds: [commentId] },
+      idempotencyKey: `plugin-comment:${commentId}:${requestedByActorType}`,
+      requestedByActorType,
+      requestedByActorId: requestedByActorType === "system" ? "plugin-record-id" : agentId,
+      contextSnapshot: pluginContext(commentId),
+    });
+
+    // The flag alone is not trusted: an agent cannot forge it, and the
+    // assignee's own comment does not qualify.
+    expect(await pluginWake("agent", mirrored!.id)).toBeNull();
+    expect(await pluginWake("system", selfComment!.id)).toBeNull();
+
+    const admitted = await pluginWake("system", mirrored!.id);
+    expect(admitted).not.toBeNull();
+    await heartbeat.drainActiveRunExecutions();
+    const [run] = await db.select({ status: heartbeatRuns.status, contextSnapshot: heartbeatRuns.contextSnapshot })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.id, admitted!.id));
+    expect(run?.status).toBe("succeeded");
+    expect(run?.contextSnapshot).toMatchObject({ dependencyBlockedInteraction: true, unresolvedBlockerIssueIds: [blockerId],
+      unresolvedBlockerCount: 1, wakeCommentIds: [mirrored!.id] });
+    expect((run?.contextSnapshot as Record<string, unknown>).paperclipWake).toMatchObject({
+      dependencyBlockedInteraction: true,
+      commentIds: [mirrored!.id],
+      comments: [expect.objectContaining({ id: mirrored!.id, body: "Mirrored GitHub comment" })],
+    });
+    const [issueAfter] = await db.select().from(issues).where(eq(issues.id, dependentId));
+    expect(issueAfter).toMatchObject({ status: "blocked", checkoutRunId: null });
+    expect(await db.select({ id: issueRelations.id }).from(issueRelations)
+      .where(eq(issueRelations.relatedIssueId, dependentId))).toHaveLength(1);
+
+    // A queued run is re-checked when claimed: forged by an agent, it is cancelled.
+    const forgedRequestId = randomUUID();
+    const forgedRunId = randomUUID();
+    await db.insert(agentWakeupRequests).values({ id: forgedRequestId, companyId, agentId, source: "assignment",
+      triggerDetail: "system", reason: "plugin_issue_wakeup_requested", payload: { issueId: dependentId },
+      status: "queued", requestedByActorType: "agent", requestedByActorId: agentId });
+    await db.insert(heartbeatRuns).values({ id: forgedRunId, companyId, agentId, invocationSource: "assignment",
+      triggerDetail: "system", status: "queued", wakeupRequestId: forgedRequestId, contextSnapshot: pluginContext(mirrored!.id) });
+    await db.update(agentWakeupRequests).set({ runId: forgedRunId }).where(eq(agentWakeupRequests.id, forgedRequestId));
+    await heartbeat.resumeQueuedRuns();
+    expect(await waitForCondition(async () => {
+      const [forged] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, forgedRunId));
+      return forged?.status === "cancelled";
+    }, 10_000)).toBe(true);
+    await heartbeat.drainActiveRunExecutions();
+    const [forged] = await db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(eq(heartbeatRuns.id, forgedRunId));
+    expect(forged?.errorCode).toBe("issue_dependencies_blocked");
+
+    // A resource wait replaces the run with a server-created retry that keeps
+    // the context but not the wake request. The retry gate still admits it
+    // while the comment verifies.
+    const retryGate = async (contextSnapshot: Record<string, unknown>) => {
+      const [retry] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "assignment",
+        status: "scheduled_retry", scheduledRetryAt: new Date(), scheduledRetryReason: "transient_failure",
+        retryOfRunId: admitted!.id, contextSnapshot }).returning();
+      return createPostgresRunDispatchAdapter(db).evaluateScheduledRetryGate({ companyId, runId: retry.id,
+        retryReasonOverride: "transient_failure", now: new Date() });
+    };
+    const replacement: Record<string, unknown> = { ...(run!.contextSnapshot as Record<string, unknown>),
+      wakeReason: "bounded_transient_heartbeat_retry", retryReason: "transient_failure", retryOfRunId: admitted!.id };
+    expect(await retryGate(replacement)).toMatchObject({ allowed: true });
+    const { pluginCommentWake: _flag, ...withoutFlag } = replacement;
+    expect(await retryGate(withoutFlag)).toMatchObject({ allowed: false, errorCode: "issue_dependencies_blocked" });
+    // Once the comment is deleted, the retry waits for the blocker like any other.
+    await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, mirrored!.id));
+    expect(await retryGate(replacement)).toMatchObject({ allowed: false, errorCode: "issue_dependencies_blocked" });
+  }, 40_000);
+
   it("defers issue_blockers_resolved as a follow-up when the same issue is already running", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();

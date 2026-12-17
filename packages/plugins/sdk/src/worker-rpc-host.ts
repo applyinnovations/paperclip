@@ -1013,6 +1013,8 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
             reason: options?.reason,
             contextSource: options?.contextSource,
             idempotencyKey: options?.idempotencyKey,
+            commentId: options?.commentId,
+            commentIds: options?.commentIds,
             actorAgentId: options?.actorAgentId,
             actorUserId: options?.actorUserId,
             actorRunId: options?.actorRunId,

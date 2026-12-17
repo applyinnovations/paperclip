@@ -2211,6 +2211,14 @@ export interface WorkerToHostMethods {
       reason?: string;
       contextSource?: string;
       idempotencyKey?: string | null;
+      /**
+       * Comment(s) on this issue that caused the wake. When at least one is a
+       * live comment on the issue not written by its assignee, the host may
+       * wake the assignee for a bounded turn even while the issue has
+       * unresolved blockers. Unverified ids are ignored.
+       */
+      commentId?: string | null;
+      commentIds?: string[];
       actorAgentId?: string | null;
       actorUserId?: string | null;
       actorRunId?: string | null;

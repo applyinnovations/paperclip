@@ -35,6 +35,7 @@ import { agents, agentWakeupRequests, executionWorkspaces, heartbeatRuns, issueR
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON, readRemoteWorkspaceAuthority, type IssueBlockerStalledWakeContext,
   type IssueBlockerStallRelation } from "@paperclipai/shared";
 import { failedStallDeliveries, parentCoversStall } from "./stall-wake-parent-coverage.js";
+import { PLUGIN_COMMENT_WAKE_KEY, verifyPluginCommentWake } from "../plugin-comment-wake.js";
 import { logActivity } from "../activity-log.js";
 import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
 import { authorizationService } from "../authorization.js";
@@ -467,7 +468,8 @@ export async function verifyBlockerStallWake(db: Db, input: {
 /**
  * Whether a wake may run past its issue's unresolved blockers because the
  * server verified its cause: a stalled child or blocker
- * (`issue_blocker_stalled`) or a cancelled blocker (`issue_blocker_cancelled`).
+ * (`issue_blocker_stalled`), a cancelled blocker (`issue_blocker_cancelled`)
+ * or a comment a plugin mirrored onto the issue (`pluginCommentWake`).
  * Each owner must be able to re-delegate, re-point, clear or close while the
  * dependency is stuck; a wake that reports a blocker must not be held by it.
  */
@@ -478,5 +480,6 @@ export async function verifyDependencyBlockedExceptionWake(db: Db, input: {
   requestedByActorType: string | null | undefined;
 }): Promise<boolean> {
   if (input.contextSnapshot?.blockerCancelled) return verifyBlockerCancelledWake(db, input);
+  if (input.contextSnapshot?.[PLUGIN_COMMENT_WAKE_KEY] === true) return verifyPluginCommentWake(db, input);
   return verifyBlockerStallWake(db, input);
 }

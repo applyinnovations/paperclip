@@ -519,10 +519,12 @@ export function createPostgresRunDispatchAdapter(
 
     const dependencyReadiness = await issuesSvcForRead.listDependencyReadiness(input.companyId, [issueId]);
     const readiness = dependencyReadiness.get(issueId);
-    // A verified stall wake runs while its stalled dependency is unresolved,
-    // including after a resource wait replaced it with a scheduled retry.
+    // A verified stall, cancelled-blocker or plugin comment wake runs while
+    // its dependency is unresolved, including after a resource wait replaced
+    // it with a scheduled retry.
     const stallAdmitted = readiness && !readiness.isDependencyReady
-      && (input.contextSnapshot.blockerStall || input.contextSnapshot.blockerCancelled)
+      && (input.contextSnapshot.blockerStall || input.contextSnapshot.blockerCancelled
+        || input.contextSnapshot.pluginCommentWake === true)
       ? await verifyDependencyBlockedExceptionWake(db, { companyId: input.companyId, issueId, contextSnapshot: input.contextSnapshot,
           requestedByActorType: input.wakeupRequestId ? await db.select({ actor: agentWakeupRequests.requestedByActorType })
             .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId),
@@ -751,7 +753,7 @@ export function createPostgresRunDispatchAdapter(
       ? (await issueService(dbOrTx).listDependencyReadiness(input.companyId, [issueId])).get(issueId)
       : null;
     const readiness = replacementReadiness && !replacementReadiness.isDependencyReady && (
-      ((context.blockerStall || context.blockerCancelled)
+      ((context.blockerStall || context.blockerCancelled || context.pluginCommentWake === true)
         && await verifyDependencyBlockedExceptionWake(dbOrTx as unknown as Db, { companyId: input.companyId, issueId,
           contextSnapshot: context, requestedByActorType: null })) ||
       await verifyIssueMonitorWake(dbOrTx, { companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: context })

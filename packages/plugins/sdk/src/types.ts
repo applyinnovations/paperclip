@@ -1991,6 +1991,17 @@ export interface PluginIssuesClient {
     companyId: string,
     options?: PluginIssueSubtreeOptions,
   ): Promise<PluginIssueSubtree>;
+  /**
+   * Wake the issue's assignee. Requires `issues.wakeup`.
+   *
+   * Pass `commentId`/`commentIds` when a comment on the issue caused the
+   * wake (for example a mirrored external comment). If the issue has
+   * unresolved blockers, the host still wakes the assignee for a bounded
+   * turn when at least one of those comments exists on the issue, is not
+   * deleted and was not written by the assignee; the blockers stay in
+   * place. Without a verified comment the wake is refused with
+   * `blocked_by_unresolved_blockers`, as before.
+   */
   requestWakeup(
     issueId: string,
     companyId: string,
@@ -1998,6 +2009,8 @@ export interface PluginIssuesClient {
       reason?: string;
       contextSource?: string;
       idempotencyKey?: string | null;
+      commentId?: string | null;
+      commentIds?: string[];
     } & PluginIssueMutationActor,
   ): Promise<PluginIssueWakeupResult>;
   requestWakeups(
