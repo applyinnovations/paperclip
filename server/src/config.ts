@@ -113,6 +113,10 @@ export interface Config extends StorageConfig {
   nativeWorkspaceSyncRetentionDryRun: boolean;
   nativeWorkspaceSyncRetentionDays: number;
   /** Days after which eligible finished runs' non-essential `heartbeat_run_events` rows are pruned; 0 disables. */
+  runUsageReceiptRetentionEnabled: boolean;
+  runUsageReceiptRetentionDryRun: boolean;
+  runUsageReceiptRetentionTierADays: number;
+  runUsageReceiptRetentionTierBDays: number;
   heartbeatRunEventRetentionDays: number;
   /** Hours after which high-volume streaming/tool `heartbeat_run_events` rows are pruned early; 0 disables. */
   heartbeatRunEventVerboseRetentionHours: number;
@@ -365,6 +369,9 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
   // Finished runs keep non-essential `heartbeat_run_events` rows only this many
   // days (and high-volume streaming/tool rows for the shorter verbose window);
   // 0 disables event retention.
+  const runUsageReceiptRetentionTierADays = Math.max(3, nonNegativeIntegerEnv("PAPERCLIP_RUN_USAGE_RECEIPT_RETENTION_TIER_A_DAYS", 7));
+  const runUsageReceiptRetentionTierBDays = Math.max(30, runUsageReceiptRetentionTierADays,
+    nonNegativeIntegerEnv("PAPERCLIP_RUN_USAGE_RECEIPT_RETENTION_TIER_B_DAYS", 90));
   const heartbeatRunEventRetentionDays = nonNegativeIntegerEnv("PAPERCLIP_HEARTBEAT_RUN_EVENT_RETENTION_DAYS", 2);
   const heartbeatRunEventVerboseRetentionHours = nonNegativeIntegerEnv("PAPERCLIP_HEARTBEAT_RUN_EVENT_VERBOSE_RETENTION_HOURS", 12);
   const bindValidationErrors = validateConfiguredBindMode({
@@ -430,6 +437,10 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     nativeWorkspaceSyncRetentionEnabled: process.env.PAPERCLIP_NATIVE_WORKSPACE_SYNC_RETENTION_ENABLED !== "false",
     nativeWorkspaceSyncRetentionDryRun: process.env.PAPERCLIP_NATIVE_WORKSPACE_SYNC_RETENTION_DRY_RUN === "true",
     nativeWorkspaceSyncRetentionDays,
+    runUsageReceiptRetentionEnabled: process.env.PAPERCLIP_RUN_USAGE_RECEIPT_RETENTION_ENABLED !== "false",
+    runUsageReceiptRetentionDryRun: process.env.PAPERCLIP_RUN_USAGE_RECEIPT_RETENTION_DRY_RUN !== "false",
+    runUsageReceiptRetentionTierADays,
+    runUsageReceiptRetentionTierBDays,
     heartbeatRunEventRetentionDays,
     heartbeatRunEventVerboseRetentionHours,
     serveUi:

@@ -1119,7 +1119,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           }
           await recordWorkspaceFinalize("succeeded", { owningService: "native_workspace_finalizer", storage: "remote" },
             async () => { await saveRemoteWorkspace({ db, workspace: current, runId: run.id, lease,
-              target: executionTarget, assertOwned: ownership.assertHeld }); });
+              target: executionTarget, signal: ownership.signal, assertOwned: ownership.assertHeld }); });
         }
         if (nativeWorkspaceSync) {
           const exported = await db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
@@ -1132,7 +1132,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           else await recordWorkspaceFinalize(hasWorkspaceRestoreFailure(adapterResult.resultJson) ? "failed" : "succeeded", undefined,
             async () => { await measureRunPhase("execution.workspace_finalize", () => restoreNativeWorkspaceBestEffort({
               db, runId: run.id, assertOwnership: ownership?.assertHeld,
-              restore: () => nativeWorkspaceSync!.restoreWorkspace(ownership?.assertHeld),
+              restore: () => nativeWorkspaceSync!.restoreWorkspace(ownership?.assertHeld, ownership?.signal),
             })); });
         }
         await ownership?.assertHeld();

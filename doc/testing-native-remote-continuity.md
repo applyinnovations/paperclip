@@ -481,7 +481,14 @@ relative regression gate fails. Do not change pool limits to conceal a failure.
 
 Built-in native remote Runner execution accepts structured accounting before
 its PRP transport ACK. `usage.reported`, turn-start, and turn-terminal facts
-produce immutable `run_usage_receipts` rows. The receipt stores only structured
+produce `run_usage_receipts` rows. Each row is immutable while retained.
+Retention deletes whole rows and never edits them in place. Once accounting
+and finalization settle, Tier A (after 7 days by default) retains the latest
+row per source, exact source fences, referenced receipts and unfenced
+non-active sources such as independent late deltas. Tier B (after 90 days)
+removes the remainder. The ledger and run usage summary survive both tiers.
+
+The receipt stores only structured
 usage and turn identity. It does not depend on output logs or raw trace capture.
 The source UUID derives from the run and Runner identity. Provider-turn IDs and
 turn-start source facts preserve aggregation when several provider turns share
@@ -491,7 +498,7 @@ the saved fact and does not create another receipt for the same report.
 
 A failed receipt transaction rejects acceptance. The remote Runner keeps its
 outbox report and reconnects through its existing protocol lifecycle. A lost
-commit response can replay the same immutable receipt. A replacement receiver
+commit response can replay the same receipt during retention. A replacement receiver
 restores accepted per-turn aggregation from Postgres, then accepts pending
 reports from the same producer. The existing source fence prevents a retired
 producer from replacing the current source's usage. Missing or partial usage
@@ -553,7 +560,7 @@ release the matching Runner artifact before claiming this durability guarantee.
 Finish or explicitly reconcile older admitted Codex runs during cutover. Do not
 claim that an old producer's final-request delta is a whole-run receipt.
 
-Heartbeat completion reads the current immutable accepted receipt, including its
+Heartbeat completion reads the current retained accepted receipt, including its
 saved exact rate-card amount and provenance. It does not reprice with current
 rates or replace that accepted estimate with an absent provider dollar amount.
 The terminal UPDATE preserves the current producer-owned accounting projection

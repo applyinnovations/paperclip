@@ -1637,19 +1637,26 @@ describe("native workspace finalization recovery", () => {
 
     // 1) Directly verify withNativeWorkspaceFinalizationOwnership preserves hold_deadline cause
     //    even after closing the dedicated lock connection on expiry, and releases OWNER_KEY.
+    let interrupted = false;
     let directError: unknown;
     try {
       await withNativeWorkspaceFinalizationOwnership(
         { db, companyId, runId: seeded.runId, maxHoldMs: 50 },
         async (ownership) => {
-          await new Promise((resolve) => setTimeout(resolve, 150));
-          await ownership.assertHeld();
+          await new Promise<void>(resolve => {
+            ownership.signal.addEventListener("abort", () => {
+              interrupted = true;
+              resolve();
+            }, { once: true });
+          });
+          ownership.signal.throwIfAborted();
           return "unreachable";
         },
       );
     } catch (error) {
       directError = error;
     }
+    expect(interrupted).toBe(true);
     expect(directError).toBeInstanceOf(NativeWorkspaceFinalizationOwnershipLostError);
     expect(isWorkspaceFinalizationHoldDeadlineError(directError)).toBe(true);
     const [runAfterDirect] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));

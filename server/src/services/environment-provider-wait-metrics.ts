@@ -12,6 +12,8 @@
  * (an outage outlasted the lane) or on a sustained `requeued` rate (an outage
  * is still going on).
  */
+import { logger } from "../middleware/logger.js";
+
 export type EnvironmentProviderWaitOutcome = "requeued" | "exhausted";
 
 const counts = new Map<string, { outcome: EnvironmentProviderWaitOutcome; reason: string; count: number }>();
@@ -26,6 +28,51 @@ export function recordEnvironmentProviderWait(outcome: EnvironmentProviderWaitOu
   const entry = counts.get(key);
   if (entry) entry.count += 1;
   else counts.set(key, { outcome, reason, count: 1 });
+}
+
+function readProviderRefusal(resultJson: unknown): { httpStatus: number | null; errorCode: string | null } {
+  const result = resultJson && typeof resultJson === "object" && !Array.isArray(resultJson)
+    ? resultJson as Record<string, unknown> : null;
+  const failure = result?.providerFailure && typeof result.providerFailure === "object" && !Array.isArray(result.providerFailure)
+    ? result.providerFailure as Record<string, unknown> : null;
+  const httpStatus = typeof failure?.httpStatus === "number" && Number.isInteger(failure.httpStatus)
+    && failure.httpStatus >= 100 && failure.httpStatus <= 599
+    ? failure.httpStatus : null;
+  const errorCode = typeof failure?.providerCode === "string" ? failure.providerCode : null;
+  return { httpStatus, errorCode };
+}
+
+/**
+ * Counts one `environment_provider_wait` lane decision on `/metrics` and emits
+ * a structured warning log line. Never throws.
+ */
+export function recordEnvironmentProviderWaitDecision(
+  outcome: EnvironmentProviderWaitOutcome,
+  run: { id: string; resultJson?: Record<string, unknown> | null },
+  details?: { retryRunId?: string; attempt?: number; maxAttempts?: number; delayMs?: number },
+): string {
+  const reason = environmentProviderWaitReason(readProviderRefusal(run.resultJson));
+  try {
+    recordEnvironmentProviderWait(outcome, reason);
+    logger.warn(
+      {
+        event: "environment_provider_wait",
+        outcome,
+        reason,
+        runId: run.id,
+        ...(details?.retryRunId ? { retryRunId: details.retryRunId } : {}),
+        ...(details?.attempt !== undefined ? { attempt: details.attempt } : {}),
+        ...(details?.maxAttempts !== undefined ? { maxAttempts: details.maxAttempts } : {}),
+        ...(details?.delayMs !== undefined ? { delayMs: details.delayMs } : {}),
+      },
+      outcome === "exhausted"
+        ? "environment_provider_wait exhausted; no further automatic retry will be queued"
+        : "environment_provider_wait requeued run after environment provider refusal",
+    );
+  } catch {
+    // Diagnostics must never change retry scheduling.
+  }
+  return reason;
 }
 
 export function environmentProviderWaitCounts(): ReadonlyArray<{ outcome: EnvironmentProviderWaitOutcome; reason: string; count: number }> {

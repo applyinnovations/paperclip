@@ -582,10 +582,12 @@ export type RemoteWorkspaceSavePhaseTiming = {
 const elapsedSince = (started: number) => Math.max(0, Math.round(performance.now() - started));
 
 export async function captureRemoteWorkspaceArchive(input: {
-  target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
+  target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; signal?: AbortSignal; timing?: RemoteWorkspaceSavePhaseTiming;
 }) {
+  input.signal?.throwIfAborted();
   try { return await captureSandboxWorkspaceArchive(input); }
   catch (error) {
+    input.signal?.throwIfAborted();
     if (!(error instanceof Error) || error.message !== REMOTE_WORKSPACE_SANDBOX_DISK_FULL) throw error;
     // Disk exhaustion cannot be repaired by writing another archive to the
     // same sandbox. Transfer a verified standalone source without writing to
@@ -617,10 +619,11 @@ export function isReadOnlyCaptureTimeout(error: unknown) {
 /** Captures a sandbox directory without writing to the sandbox. The copy is
  * verified against an inventory taken before and after the transfer. */
 export async function captureReadOnlyWorkspaceArchive(input: {
-  target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string;
+  target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; signal?: AbortSignal;
 }) {
   if (!/^[a-f0-9-]{36}$/.test(input.operationId)) throw new Error("remote_workspace_operation_identity_invalid");
   const inspect = async (timeoutMs = WORKSPACE_COMMAND_TIMEOUT_MS) => {
+    input.signal?.throwIfAborted();
     const value = JSON.parse(await command(input.target, "capture", ["-e", readonlyWorkspaceInventoryScript(), input.remoteCwd], undefined, timeoutMs)) as Awaited<ReturnType<typeof readWorkspaceInventory>>;
     if (!/^[a-f0-9]{64}$/.test(value.sha256) || !Number.isSafeInteger(value.byteSize) || value.byteSize < 0
       || !Number.isSafeInteger(value.entries) || value.entries < 0 || !Array.isArray(value.exclude)
@@ -630,6 +633,10 @@ export async function captureReadOnlyWorkspaceArchive(input: {
       || !value.exclude.includes(".paperclip-runtime")) throw new Error("remote_workspace_readonly_capture_unsafe");
     return value;
   };
+  const phaseSignal = () => {
+    const timeout = AbortSignal.timeout(WORKSPACE_COMMAND_TIMEOUT_MS);
+    return input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
+  };
   let root: string | undefined;
   let stage: "inspect" | "transfer" | "verify" | "archive" = "inspect";
   try {
@@ -638,17 +645,18 @@ export async function captureReadOnlyWorkspaceArchive(input: {
     root = await realpath(root);
     const copy = path.join(root, "source"), archivePath = path.join(root, "workspace.pcws");
     stage = "transfer";
+    input.signal?.throwIfAborted();
     await transferArchive(input.target, "syncOut", [{ operationId: input.operationId,
       files: [{ kind: "directory", sourcePath: input.remoteCwd, targetPath: copy,
         followSymlinks: false, preserveSourceEntries: true, exclude: before.exclude }] }], Math.max(1, before.byteSize));
     stage = "verify";
-    const copyVerificationSignal = AbortSignal.timeout(WORKSPACE_COMMAND_TIMEOUT_MS);
+    const copyVerificationSignal = phaseSignal();
     const received = await readWorkspaceInventory(copy, true, copyVerificationSignal);
     const same = (observed: typeof before) => observed.sha256 === before.sha256
       && observed.byteSize === before.byteSize && observed.entries === before.entries;
     if (!same(received) || !same(await inspect(WORKSPACE_COMMAND_TIMEOUT_MS))) throw new Error("remote_workspace_readonly_capture_changed");
     stage = "archive";
-    const captureSignal = AbortSignal.timeout(WORKSPACE_COMMAND_TIMEOUT_MS);
+    const captureSignal = phaseSignal();
     const receipt = await captureRemoteWorkspaceDirectory({ cwd: copy, archivePath, exclude: before.exclude, signal: captureSignal });
     captureSignal.throwIfAborted();
     stage = "verify";
@@ -673,7 +681,7 @@ export async function captureReadOnlyWorkspaceArchive(input: {
 }
 
 async function captureSandboxWorkspaceArchive(input: {
-  target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
+  target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; signal?: AbortSignal; timing?: RemoteWorkspaceSavePhaseTiming;
 }) {
   const timing = input.timing ?? {};
   const captureStarted = performance.now();
@@ -718,6 +726,7 @@ async function captureSandboxWorkspaceArchive(input: {
       +(own?' '+(helper?own.split(' ').map(field=>'helper_'+field).join(' '):own):'');
     })());process.exitCode=1;
   });`;
+  input.signal?.throwIfAborted();
   const { layout, availableBytes, ...receipt } = JSON.parse(await command(input.target, "capture", ["-e", capture, staged.helper, input.remoteCwd, staged.directory])) as {
     manifestDigest: string; sha256: string; byteSize: number; entries: number; layout: "legacy" | "captured"; availableBytes?: number;
   };
@@ -731,6 +740,7 @@ async function captureSandboxWorkspaceArchive(input: {
   const archivePath = path.join(root, "workspace.pcws");
   try {
     const transferStarted = performance.now();
+    input.signal?.throwIfAborted();
     await transferArchive(input.target, "syncOut", [{ operationId: input.operationId,
       files: [{ kind: "file", sourcePath: layout === "captured" ? path.posix.join(staged.directory, "captured", "workspace.pcws") : staged.archive, targetPath: archivePath }],
     }], receipt.byteSize);

@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { constants as fsConstants, promises as fs } from "node:fs";
@@ -381,12 +382,13 @@ export function describeWorkspaceRestoreFailure(code: WorkspaceRestoreFailureCod
   }
 }
 
-async function acquireDirectoryMergeLock(lockDir: string, operation?: DirectoryMergeLockOperation, waitMs: number = LOCK_WAIT_MS): Promise<() => Promise<void>> {
+async function acquireDirectoryMergeLock(lockDir: string, operation?: DirectoryMergeLockOperation, waitMs: number = LOCK_WAIT_MS, signal?: AbortSignal): Promise<() => Promise<void>> {
   const startedAt = performance.now();
   const deadline = Date.now() + waitMs;
   const databasePath = `${lockDir}.sqlite`;
   const ownerPath = `${lockDir}.owner.json`;
   async function waitForLock(diagnosticOwnerPath: string) {
+    signal?.throwIfAborted();
     if (Date.now() >= deadline) {
       const timeoutError: NodeJS.ErrnoException & { workspaceRestoreLock?: Record<string, string | number | boolean> } = new Error(
         `Timed out waiting for workspace restore lock at ${lockDir}`,
@@ -397,7 +399,10 @@ async function acquireDirectoryMergeLock(lockDir: string, operation?: DirectoryM
       if (operation && timeoutError.workspaceRestoreLock) timeoutError.workspaceRestoreLock.operation = operation;
       throw timeoutError;
     }
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await sleep(50, undefined, { signal }).catch(error => {
+      signal?.throwIfAborted();
+      throw error;
+    });
   }
 
   // SQLite's RESERVED file lock is the authority, including across processes
@@ -421,6 +426,7 @@ async function acquireDirectoryMergeLock(lockDir: string, operation?: DirectoryM
     // Never block the event loop while another async operation holds the lock.
     database.exec("PRAGMA busy_timeout=0;");
     while (true) {
+      signal?.throwIfAborted();
       try {
         database.exec("BEGIN IMMEDIATE;");
         break;
@@ -440,6 +446,7 @@ async function acquireDirectoryMergeLock(lockDir: string, operation?: DirectoryM
       throw error;
     })) await waitForLock(path.join(lockDir, "owner.json"));
 
+    signal?.throwIfAborted();
     const owner = await fs.open(ownerPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_NOFOLLOW, 0o600);
     try {
       await owner.writeFile(`${JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() })}\n`, "utf8");
@@ -540,11 +547,12 @@ export async function withDirectoryMergeLock<T>(
   // Test seam only: overrides how long acquisition waits before it reports a
   // timeout. Production callers must omit this and keep the real budget.
   waitMs: number = LOCK_WAIT_MS,
+  signal?: AbortSignal,
 ): Promise<T> {
   // Canonicalize before we hash or lock: a retargeted symlink must not let the
   // lock protect one directory while the caller mutates another.
   const canonicalTargetDir = await fs.realpath(targetDir);
-  return withCanonicalDirectoryMergeLock(canonicalTargetDir, fn, env, diagnosticOperation, waitMs);
+  return withCanonicalDirectoryMergeLock(canonicalTargetDir, fn, env, diagnosticOperation, waitMs, signal);
 }
 
 export async function withDirectoryPublicationLock<T>(
@@ -587,10 +595,12 @@ async function withCanonicalDirectoryMergeLock<T>(
   env: NodeJS.ProcessEnv,
   diagnosticOperation?: DirectoryMergeLockOperation,
   waitMs: number = LOCK_WAIT_MS,
+  signal?: AbortSignal,
 ): Promise<T> {
+  signal?.throwIfAborted();
   const lockRoot = await resolveDirectoryMergeLockRoot(env);
   const lockKey = createHash("sha256").update(canonicalTargetDir).digest("hex");
-  const releaseLock = await acquireDirectoryMergeLock(path.join(lockRoot, `${lockKey}.lock`), diagnosticOperation, waitMs);
+  const releaseLock = await acquireDirectoryMergeLock(path.join(lockRoot, `${lockKey}.lock`), diagnosticOperation, waitMs, signal);
   try {
     return await fn(canonicalTargetDir);
   } finally {
@@ -621,56 +631,120 @@ async function replacementWouldDiscardExcludedEntry(targetPath: string, relative
   return true;
 }
 
+// Probe once per source/target pair. Some filesystems report an unsupported
+// clone instead of falling back inside copyFile.
+function createMergeCopier(signal?: AbortSignal) {
+  let cloneSupported = true;
+  let probe: Promise<void> | undefined;
+  async function copy(source: string, temporary: string) {
+    signal?.throwIfAborted();
+    if (cloneSupported) {
+      try {
+        await fs.copyFile(source, temporary, fsConstants.COPYFILE_FICLONE);
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "EXDEV" || code === "ENOTSUP" || code === "EOPNOTSUPP") cloneSupported = false;
+        signal?.throwIfAborted();
+      }
+    }
+    await fs.copyFile(source, temporary);
+  }
+  return async (source: string, temporary: string) => {
+    if (!probe) {
+      probe = copy(source, temporary);
+      return probe;
+    }
+    // The initiating entry reports its own error through the batch barrier.
+    await probe.catch(() => undefined);
+    await copy(source, temporary);
+  };
+}
+
+// Stream manifests in bounded batches. Drain every started operation before
+// releasing the lock, even if a sibling fails or the owner is fenced.
+async function applyIndependentEntries(
+  entries: Iterable<[string, SnapshotEntry]>,
+  apply: (relative: string, entry: SnapshotEntry) => Promise<void>,
+  signal?: AbortSignal,
+) {
+  const batch: [string, SnapshotEntry][] = [];
+  async function flush() {
+    signal?.throwIfAborted();
+    const results = await Promise.allSettled(batch.map(([name, entry]) => apply(name, entry)));
+    signal?.throwIfAborted();
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+    batch.length = 0;
+  }
+  for (const item of entries) {
+    batch.push(item);
+    if (batch.length === 24) await flush();
+  }
+  if (batch.length) await flush();
+}
+
 async function copySnapshotEntry(
   sourceDir: string,
   targetDir: string,
   relative: string,
   entry: SnapshotEntry,
   exclude: readonly string[],
+  copy: ReturnType<typeof createMergeCopier>,
+  signal?: AbortSignal,
 ): Promise<void> {
   const sourcePath = path.join(sourceDir, relative);
   const targetPath = path.join(targetDir, relative);
 
+  signal?.throwIfAborted();
   if (entry.kind !== "dir" && await replacementWouldDiscardExcludedEntry(targetPath, relative, exclude)) return;
 
+  signal?.throwIfAborted();
   if (entry.kind === "dir") {
     const existing = await fs.lstat(targetPath).catch(() => null);
     if (existing?.isDirectory()) {
       return;
     }
+    signal?.throwIfAborted();
     if (existing) {
       await fs.rm(targetPath, { recursive: true, force: true }).catch(() => undefined);
     }
+    signal?.throwIfAborted();
     await fs.mkdir(targetPath, { recursive: true });
     return;
   }
 
   await fs.mkdir(path.dirname(targetPath), { recursive: true });
   if (entry.kind === "symlink") {
+    signal?.throwIfAborted();
     await fs.rm(targetPath, { recursive: true, force: true });
+    signal?.throwIfAborted();
     await fs.symlink(entry.target, targetPath);
     return;
   }
   // An interrupted restore must not leave a truncated current file. Keep the
   // incoming tree until its owner records success; exact retries deduplicate.
   const temporary = path.join(path.dirname(targetPath), `.paperclip-merge-${randomUUID()}`);
+  let renamed = false;
   try {
-    await fs.copyFile(sourcePath, temporary, fsConstants.COPYFILE_FICLONE).catch(async () => {
-      await fs.copyFile(sourcePath, temporary);
-    });
+    await copy(sourcePath, temporary);
+    signal?.throwIfAborted();
     await fs.chmod(temporary, entry.mode);
     const file = await fs.open(temporary, "r");
-    try { await file.sync(); } finally { await file.close(); }
+    try { signal?.throwIfAborted(); await file.sync(); } finally { await file.close(); }
     const existing = await fs.lstat(targetPath).catch(() => null);
+    signal?.throwIfAborted();
     if (existing?.isDirectory()) await fs.rm(targetPath, { recursive: true, force: true });
+    signal?.throwIfAborted();
     await fs.rename(temporary, targetPath);
-  } finally { await fs.rm(temporary, { force: true }); }
-
+    renamed = true;
+  } finally {
+    if (!renamed) await fs.rm(temporary, { force: true });
+  }
 }
 
 export async function captureDirectorySnapshot(
   rootDir: string,
-  options: { exclude?: string[]; ignoredPaths?: WorkspacePaths; diskBacked?: boolean } = {},
+  options: { exclude?: string[]; ignoredPaths?: WorkspacePaths; diskBacked?: boolean; signal?: AbortSignal } = {},
 ): Promise<DirectorySnapshot> {
   const exclude = [...new Set(options.exclude ?? [])];
   const ignored = workspacePathMatcher(options.ignoredPaths);
@@ -679,6 +753,7 @@ export async function captureDirectorySnapshot(
     writer = options.diskBacked ? await createWorkspaceManifest("paperclip-workspace-baseline-") : null;
     const memory = new Map<string, SnapshotEntry>();
     for await (const [relative, entry] of walkDirectory(rootDir, exclude, ignored)) {
+      options.signal?.throwIfAborted();
       if (writer) writer.add("baseline", relative, JSON.stringify(entry));
       else memory.set(relative, entry);
     }
@@ -699,10 +774,10 @@ export async function captureDirectorySnapshot(
 
 export async function captureDirectorySnapshotOffThread(
   rootDir: string,
-  options: { exclude?: string[]; ignoredPaths?: WorkspacePaths; diskBacked?: boolean } = {},
+  options: { exclude?: string[]; ignoredPaths?: WorkspacePaths; diskBacked?: boolean; signal?: AbortSignal } = {},
 ): Promise<DirectorySnapshot> {
   if (!options.diskBacked) return captureDirectorySnapshot(rootDir, options);
-  const result = await runSnapshotThread({ rootDir, exclude: options.exclude, ignoredPaths: options.ignoredPaths });
+  const result = await runSnapshotThread({ rootDir, exclude: options.exclude, ignoredPaths: options.ignoredPaths }, options.signal);
   try {
     const snapshot = openDirectorySnapshot(result.snapshot);
     ownedDirectorySnapshots.set(snapshot, result.directory);
@@ -788,6 +863,7 @@ export async function mergeDirectoryWithBaseline(input: {
   baseline: DirectorySnapshot;
   sourceDir: string;
   targetDir: string;
+  signal?: AbortSignal;
   conflictPolicy?: "reject";
   workspaceSnapshotIsolation?: "worker";
   beforeApply?: () => Promise<void>;
@@ -796,12 +872,16 @@ export async function mergeDirectoryWithBaseline(input: {
    * source. Unchanged entries need no payload and are never copied. */
   snapshots?: { source: DirectorySnapshot; current?: DirectorySnapshot };
 }): Promise<void> {
+  const { signal } = input;
+  signal?.throwIfAborted();
   const capture = input.workspaceSnapshotIsolation === "worker" ? captureDirectorySnapshotOffThread : captureDirectorySnapshot;
-  const options = { exclude: input.baseline.exclude, ignoredPaths: input.baseline.ignoredPaths, diskBacked: true };
+  const options = { exclude: input.baseline.exclude, ignoredPaths: input.baseline.ignoredPaths, diskBacked: true, signal };
   const source = input.snapshots?.source ?? await capture(input.sourceDir, options);
   try {
     await withDirectoryMergeLock(input.targetDir, async (canonicalTargetDir) => {
+      signal?.throwIfAborted();
       await input.beforeApply?.();
+      signal?.throwIfAborted();
       if (!input.snapshots?.current && directorySnapshotsMatch(input.baseline, source)) {
         await input.afterApply?.();
         return;
@@ -809,30 +889,48 @@ export async function mergeDirectoryWithBaseline(input: {
       // Strict preflight must see excluded children before a directory is
       // replaced. The merge still applies only the filtered source/baseline.
       const current = input.snapshots?.current ?? await capture(canonicalTargetDir,
-        input.conflictPolicy === "reject" ? { exclude: [], diskBacked: true } : options);
+        input.conflictPolicy === "reject" ? { exclude: [], diskBacked: true, signal } : options);
       try {
+        signal?.throwIfAborted();
         if (input.conflictPolicy === "reject") {
           const conflicts = directoryMergeConflicts(input.baseline, source, current);
           if (conflicts.length) throw new DirectoryMergeConflict(conflicts);
         }
-        for (const [relative, baselineEntry] of orderedEntries(input.baseline)) {
-          if (baselineEntry.kind === "dir" || source.entries.has(relative)) continue;
-          if (!entriesMatch(current.entries.get(relative), baselineEntry)) continue;
-          await fs.rm(path.join(canonicalTargetDir, relative), { recursive: true, force: true });
+        function* deletions() {
+          for (const item of orderedEntries(input.baseline)) {
+            const [relative, entry] = item;
+            if (entry.kind !== "dir" && !source.entries.has(relative) &&
+                entriesMatch(current.entries.get(relative), entry)) yield item;
+          }
         }
+        await applyIndependentEntries(deletions(), relative =>
+          fs.rm(path.join(canonicalTargetDir, relative), { recursive: true, force: true }), signal);
         // Reverse path order visits descendants before their parent directory.
         for (const [relative, entry] of orderedEntries(input.baseline, true)) {
+          signal?.throwIfAborted();
           if (entry.kind === "dir" && !source.entries.has(relative)) await fs.rmdir(path.join(canonicalTargetDir, relative)).catch((error: NodeJS.ErrnoException) => {
             if (error.code !== "ENOENT" && error.code !== "ENOTEMPTY" && error.code !== "ENOTDIR") throw error;
           });
         }
-        for (const [relative, entry] of orderedEntries(source)) {
-          if (!entriesMatch(input.baseline.entries.get(relative), entry) &&
-              !(input.conflictPolicy === "reject" && entriesMatch(current.entries.get(relative), entry))) await copySnapshotEntry(input.sourceDir, canonicalTargetDir, relative, entry, input.baseline.exclude);
+        function* changes(directories: boolean) {
+          for (const item of orderedEntries(source)) {
+            const [relative, entry] = item;
+            if ((entry.kind === "dir") !== directories) continue;
+            if (entriesMatch(input.baseline.entries.get(relative), entry)) continue;
+            if (!entriesMatch(current.entries.get(relative), entry)) yield item;
+          }
         }
+        const copy = createMergeCopier(signal);
+        const apply = (relative: string, entry: SnapshotEntry) =>
+          copySnapshotEntry(input.sourceDir, canonicalTargetDir, relative, entry, input.baseline.exclude, copy, signal);
+        // Parents precede children, including file-to-directory replacements.
+        // Source leaves cannot have children, and all deletions have settled.
+        for (const [relative, entry] of changes(true)) await apply(relative, entry);
+        await applyIndependentEntries(changes(false), apply, signal);
+        signal?.throwIfAborted();
         await input.afterApply?.();
       } finally { await disposeDirectorySnapshot(current); }
-    });
+    }, process.env, undefined, LOCK_WAIT_MS, signal);
   } finally { await disposeDirectorySnapshot(source); }
 }
 

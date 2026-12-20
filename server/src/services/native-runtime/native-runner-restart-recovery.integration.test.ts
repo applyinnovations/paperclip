@@ -34,10 +34,13 @@ import {
   heartbeatRuns,
   heartbeatRunEvents,
   issueRecoveryActions,
+  issueThreadInteractions,
   issues,
   nativeRunFinalizations,
   nativeRunResults,
   nativeRunnerCheckpoints,
+  statusDecisions,
+  workAssessments,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
 } from "@paperclipai/db";
 import { beforeAll, describe, expect, it, vi } from "vitest";
@@ -1544,6 +1547,75 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
       await authority.stop();
     }
   });
+
+  it.each(["pending", "superseded"] as const)(
+    "resumes a completion reviewer after graceful shutdown only for the current decision (%s)",
+    async state => {
+      const { db, issueId, runId, native } = await seedRun(`REVIEW-${state}`);
+      const assigneeAgentId = randomUUID(), sourceRunId = randomUUID(), resultId = randomUUID();
+      const assessmentId = randomUUID(), decisionId = randomUUID(), interactionId = randomUUID();
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      const contractId = run.completionContractId!;
+      await db.insert(agents).values({ id: assigneeAgentId, companyId, name: "Worker", adapterType: "paperclip_runner" });
+      await db.insert(heartbeatRuns).values({
+        id: sourceRunId, companyId, agentId: assigneeAgentId, nativeIssueId: issueId, runtimeMode: "native",
+        status: "succeeded", completionContractId: contractId, createdAt: new Date(run.createdAt.getTime() - 60_000),
+      });
+      const source = { companyId, issueId, runId: sourceRunId };
+      await db.insert(nativeRunResults).values({
+        ...source, id: resultId, completionContractId: contractId, serverFingerprint: resultId,
+        schemaStatus: "accepted", resultJson: {}, canonicalSha256: resultId,
+      });
+      await db.insert(workAssessments).values({
+        ...source, id: assessmentId, contractId, resultId, triggerKind: "native_result", triggerActorCompanyId: companyId,
+        priorIssueStatus: "in_progress", priorStatusVersion: 0, policyVersion: "fixture", assessmentJson: {}, inputDigest: assessmentId,
+      });
+      const [issue] = await db.update(issues).set({ status: "in_review", assigneeAgentId })
+        .where(eq(issues.id, issueId)).returning();
+      await db.insert(statusDecisions).values({
+        ...source, id: decisionId, assessmentId, decisionVersion: 1, policyVersion: "fixture",
+        fromStatus: "in_progress", toStatus: "in_review", reasonCode: "explicit_review",
+        decisionJson: { projectedStatusVersion: issue.statusVersion }, decisionDigest: decisionId, applicationState: "applied",
+      });
+      await db.update(issues).set({ lastStatusDecisionId: decisionId }).where(eq(issues.id, issueId));
+      await db.insert(issueThreadInteractions).values({
+        id: interactionId, companyId, issueId, kind: "request_confirmation", sourceRunId,
+        addresseeAgentId: agentId, createdByAgentId: assigneeAgentId, status: "pending",
+        payload: { version: 1, prompt: "Review the completed work.",
+          target: { type: "custom", key: "native_completion_review", revisionId: decisionId } },
+      });
+      await db.update(heartbeatRuns).set({
+        contextSnapshot: { issueId, sourceRunId, wakeReason: "native_completion_review",
+          nativeReviewInteractionId: interactionId, nativeReviewDecisionId: decisionId },
+        runnerProfileJson: {
+          nativeWorkspaceSync: remotePreparedWorkspace(),
+          sessionCheckpoint: {
+            identity: { companyId, issueId, runId, agentId, sessionId: native.normalizedSessionId },
+            providerSessionId: "review-session", activeTurnId: "review-turn",
+          },
+        },
+      }).where(eq(heartbeatRuns.id, runId));
+
+      const heartbeat = heartbeatService(db);
+      try {
+        await expect(heartbeat.drainRunningRunsForShutdown("SIGTERM", new Date(), [runId]))
+          .resolves.toMatchObject({ restartSuspendedRunIds: [runId] });
+      } finally { await heartbeat.drainActiveRunExecutions(); }
+      if (state === "superseded") {
+        await db.update(issues).set({ lastStatusDecisionId: null }).where(eq(issues.id, issueId));
+      }
+      const [claim] = await claimNativeRestartRecoveries({ db, controller: successor, restartKind: "graceful", runIds: [runId] });
+      if (state === "superseded") {
+        expect(claim).toMatchObject({ kind: "blocked", runId, reason: "task_ownership_or_status_changed" });
+        return;
+      }
+      expect(claim).toMatchObject({ kind: "reattach_remote_runner", runId });
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0])
+        .toMatchObject({ status: "running", agentId });
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0])
+        .toMatchObject({ status: "in_review", executionRunId: runId, assigneeAgentId });
+    },
+  );
 
   it.each([null, process.pid])("claims sandbox recovery without interpreting remote PID %s locally", async (remotePid) => {
     const fixture = await seedRun(`remote-${remotePid ?? "warm"}`);
