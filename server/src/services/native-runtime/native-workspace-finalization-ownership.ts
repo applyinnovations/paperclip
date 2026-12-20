@@ -5,6 +5,7 @@ import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
 import { notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
 import { beginRunPhase } from "../execution-preparation-timing.js";
 import { logActivity } from "../activity-log.js";
+import { logger } from "../../middleware/logger.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { nativeSha256 } from "./canonical.js";
 import { NATIVE_WORKSPACE_OWNER_UNVERIFIED, NATIVE_WORKSPACE_OWNER_WAIT_NEXT_ACTION } from "./native-workspace-finalization-recovery-state.js";
@@ -384,11 +385,30 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
           claimed = false;
           return { acquired: false, reason: "binding_changed" } as const;
         }
-        if (stopDetails && run.issueId) await logActivity(input.db, {
-          companyId: input.companyId, actorType: "system", actorId: "workspace-recovery",
-          action: "issue.workspace_owner_stop_verified", entityType: "issue", entityId: run.issueId,
-          runId: input.runId, details: stopDetails,
-        });
+        if (stopDetails && run.issueId) {
+          const reason = singleReplicaProof ? singleReplicaProof.reason
+            : platformProof ? "platform_worker_stop_proof"
+            : deploymentProof ? deploymentProof.reason
+            : localProof!.reason;
+          logger.info({
+            companyId: input.companyId,
+            issueId: run.issueId,
+            runId: input.runId,
+            priorOwner: prior ? {
+              hostname: prior.hostname,
+              controllerBootId: prior.controllerBootId ?? null,
+              pid: prior.pid,
+              serverBootEpoch: prior.serverBootEpoch ?? null,
+            } : null,
+            reason,
+            stopDetails,
+          }, "native workspace finalization auto-resumed after verifying prior owner stopped");
+          await logActivity(input.db, {
+            companyId: input.companyId, actorType: "system", actorId: "workspace-recovery",
+            action: "issue.workspace_owner_stop_verified", entityType: "issue", entityId: run.issueId,
+            runId: input.runId, details: stopDetails,
+          });
+        }
         if (prior) joinedOwnerTokens.delete(prior.token);
         const ownership: NativeWorkspaceFinalizationOwnership = {
           signal,
