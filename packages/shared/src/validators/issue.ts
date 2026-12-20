@@ -489,18 +489,34 @@ export const issueExecutionStageParticipantSchema =
       }
     });
 
+export const ISSUE_EXECUTION_STAGE_ADDED_BY_TYPES = ["agent", "user", "plugin"] as const;
+
+export const issueExecutionStageAddedBySchema = z.object({
+  type: z.enum(ISSUE_EXECUTION_STAGE_ADDED_BY_TYPES),
+  id: z.string().trim().min(1),
+});
+
 export const issueExecutionStageSchema = z.object({
   id: z.string().guid().optional(),
   type: z.enum(ISSUE_EXECUTION_STAGE_TYPES),
   approvalsNeeded: z.literal(1).optional().default(1),
   participants: z.array(issueExecutionStageParticipantSchema).default([]),
   requireReviewedSha: z.boolean().optional(),
+  addedBy: issueExecutionStageAddedBySchema.optional(),
+  boardDecisionRef: z.string().max(200).optional(),
 }).superRefine((value, ctx) => {
   if (value.requireReviewedSha && value.type !== "review") {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       message: "requireReviewedSha is only supported on review stages",
       path: ["requireReviewedSha"],
+    });
+  }
+  if (value.boardDecisionRef?.trim() && value.type !== "approval") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "boardDecisionRef is only supported on approval stages",
+      path: ["boardDecisionRef"],
     });
   }
 });

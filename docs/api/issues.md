@@ -197,6 +197,12 @@ When submitting a review or approval stage decision (`status: "done"` to approve
 - Sending `expectedExecutionStageAttemptId` without `expectedExecutionStageId` returns `422`.
 - Neither `expectedExecutionStageId` nor `expectedExecutionStageAttemptId` may be combined with `expectedStatusVersion`, which is restricted to status-only `backlog` → `todo` promotions (`422`).
 
+Execution-policy stage provenance, Board approval guard, and CTO stage removal:
+
+- **`addedBy` (server-recorded stage provenance)**: for every new stage in `executionPolicy.stages`, the server records `addedBy: { type: "agent" | "user" | "plugin", id }` from the acting principal. Existing preserved stages keep their stored `addedBy`, and client-supplied `addedBy` values are ignored. Project `defaultIssueExecutionPolicy` stages and stages written before provenance tracking have no `addedBy`.
+- **Agent Board approval stage guard**: when an agent creates or `PATCH`es an issue with a new `approval` stage that includes any `user` participant, the server rejects the request with `422` `board_approval_stage_not_allowed` unless the stage sets `boardDecisionRef` to the ID of an `approved` approval in the same company. Unknown, foreign-company, or unapproved `boardDecisionRef` values return `422` `invalid_board_decision_ref`. Board users, plugin actors (such as `paperclip-plugin-github` adding a stage for sensitive paths), and server-applied project `defaultIssueExecutionPolicy` stages are unaffected.
+- **CTO stage removal / waiver**: non-board actors cannot remove execution-policy stages (`403` `execution_stage_removal_locked`), except that when an agent removes only unsatisfied Board `approval` stages (with `user` participants), the company's CTO agent (`role: "cto"`) may send a `PATCH` with a non-empty `comment` to drop a stage where `addedBy.type === "agent"` and no `boardDecisionRef` is set, even when the issue has an attached pull request. Successful waivers record `issue.execution_policy_stage_waived` in activity with `stageIds`, `stages` (`id`, `type`, `addedBy`), `commentId`, and `reason`. Refusals for Board approval stage removal return `422` `execution_policy_stages_protected` with `details.reason`: `not_cto`, `reason_required`, or `stage_not_agent_added` (board-, plugin-, project-default-, unknown-provenance, or `boardDecisionRef`-carrying approval stages).
+
 ### Update Response
 
 Without a `Prefer` header, a successful update returns the full, updated issue row (including resolved `channelPath` and omitting `claimTokenHash`) with two additive fields:
