@@ -42,8 +42,10 @@ import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
 import { reserveAutomaticRunCreation } from "./recovery/automatic-run-brake.js";
 import { continuationDeliveryDue, deferForUnwakeableAssignee, recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
-import { continueFreshInTransaction, continueHeldExecutions, freshContinuationCheckDue, recordFreshContinuationCheck,
+import { continueFreshInTransaction, continueHeldExecutions, FRESH_CONTINUATION_CHECK_KEY, freshContinuationCheckDue, recordFreshContinuationCheck,
   settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
+import { repeatedFailureBrakeEvidence, repeatedFailureCheckMarker, repeatedFailureHaltNote,
+  type RepeatedFailureHalt } from "./recovery/repeated-failure-continuation-brake.js";
 import { continueNativeInterruption, nativeInterruptionHold } from "./native-interruption-continuation.js";
 import { alias } from "drizzle-orm/pg-core";
 import { RECOVERY_BACKLOG_AGE_MS, RECOVERY_WAKE_REASONS } from "./heartbeat/queued-run-dispatch-order.js";
@@ -1013,6 +1015,7 @@ export async function settleUnrecoverableExecutions(
         // waiting for a person.
         // A preparation that never started provider work keeps its own replay
         // lane, which takes over the settled hold; the held sweep follows it.
+        let repeatedFailureHalt: RepeatedFailureHalt | null = null;
         if (current && !isInterruptedNativePreparationCandidate(run)) {
           const fresh = await continueFreshInTransaction(tx as unknown as Db, { companyId: task.companyId, runId: run.id,
             trigger: "recovery_refused", now });
@@ -1021,9 +1024,12 @@ export async function settleUnrecoverableExecutions(
             await recordFreshContinuationCheck(tx as unknown as Db, { companyId: task.companyId, actionId: action.id }, fresh, now);
             return;
           }
+          if (fresh.kind === "repeated_failure_halted") repeatedFailureHalt = fresh;
         }
-        const note = executionRecoverySettlementNote({ current, cause: action.cause,
-          workspaceRestoreFailed: hasWorkspaceRestoreFailure(run.resultJson), trigger: action.evidence.trigger });
+        const note = repeatedFailureHalt
+          ? repeatedFailureHaltNote(repeatedFailureHalt)
+          : executionRecoverySettlementNote({ current, cause: action.cause,
+            workspaceRestoreFailed: hasWorkspaceRestoreFailure(run.resultJson), trigger: action.evidence.trigger });
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: task.companyId, issueId: task.id });
         let nativeFailureBlock = action.evidence.nativeFailureBlock;
         let nativeBootstrapFailureBlock = action.evidence.nativeBootstrapFailureBlock;
@@ -1072,6 +1078,10 @@ export async function settleUnrecoverableExecutions(
               ...(nativeFailureBlock ? { nativeFailureBlock } : {}),
               ...(nativeBootstrapFailureBlock ? { nativeBootstrapFailureBlock } : {}),
               ...(legacyCancellationBlock ? { legacyCancellationBlock } : {}),
+              ...(repeatedFailureHalt ? {
+                [FRESH_CONTINUATION_CHECK_KEY]: repeatedFailureCheckMarker(repeatedFailureHalt, now),
+                repeatedFailureBrake: repeatedFailureBrakeEvidence(repeatedFailureHalt, now),
+              } : {}),
               automaticRecovery: {
                 policy: "preserve_without_replay_v1",
                 runId: run.id,
@@ -1094,6 +1104,13 @@ export async function settleUnrecoverableExecutions(
             recoveryActionId: action.id,
             outcome: current ? "blocked" : "cancelled",
             replay: "not_authorized",
+            ...(repeatedFailureHalt ? {
+              repeatedFailureHalted: true,
+              failureSignature: repeatedFailureHalt.signature,
+              failureCode: repeatedFailureHalt.failureCode,
+              failureCause: repeatedFailureHalt.failureCause,
+              streakCount: repeatedFailureHalt.streakCount,
+            } : {}),
           },
         });
         await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
@@ -1114,6 +1131,13 @@ export async function settleUnrecoverableExecutions(
             cause: action.cause,
             automaticRecovery: "preserve_without_replay_v1",
             replay: "blocked",
+            ...(repeatedFailureHalt ? {
+              repeatedFailureHalted: true,
+              failureSignature: repeatedFailureHalt.signature,
+              failureCode: repeatedFailureHalt.failureCode,
+              failureCause: repeatedFailureHalt.failureCause,
+              streakCount: repeatedFailureHalt.streakCount,
+            } : {}),
           },
         });
         options.failpoint?.("persisted");

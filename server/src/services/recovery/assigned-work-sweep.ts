@@ -768,6 +768,14 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       await settleContinuationActivity(claimed, claimed.reason, "not_started", { waitingUntil: fresh.retryAt.toISOString() });
       return { verdict: claimed.verdict, outcome: fresh.kind === "backoff" ? "deferred_cap" : "waiting_on_recovery", retryAt: fresh.retryAt };
     }
+    if (fresh?.kind === "repeated_failure_halted") {
+      if (claimed.restoredTo) await revertRestoredBlock(issue, claimed);
+      await settleContinuationActivity(claimed, claimed.reason, "not_started", {
+        waitingFor: fresh.reason,
+        failureSignature: fresh.signature,
+      });
+      return { verdict: claimed.verdict, outcome: "enqueue_refused", retryAt: null };
+    }
     const slot = facts.latestRun
       ? await reserveAutomaticRunCreation(db, issue.companyId, { issueId: issue.id, sourceRunId: facts.latestRun.id }) : null;
     if (slot?.heldUntil) {
