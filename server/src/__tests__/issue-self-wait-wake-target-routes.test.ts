@@ -137,6 +137,16 @@ describeEmbeddedPostgres("agent self-wait wake target guard", () => {
     return db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]?.status);
   }
 
+  it.each(["board", { userId: "board-user" }])("rejects an unsupported human wait for %j", async (owner) => {
+    const { companyId, agentId, runId, issueId } = await seed();
+    const res = await request(createApp(agentActor(companyId, agentId, runId)))
+      .patch(`/api/issues/${issueId}`)
+      .send({ status: "blocked", unblockDescriptor: { owner, action: "Review the blocker" } });
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.error).toContain("request_human_input");
+    expect(await issueStatus(issueId)).toBe("in_progress");
+  });
+
   it.each(["sweep follow-ups", "check on next sweep", "waiting for CI evidence"])(
     "rejects an agent blocking itself on prose-only %j",
     async (action) => {

@@ -241,7 +241,7 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     });
   });
 
-  it("classifies a blocked parent whose children are all done as covered while its own children-completed run is queued", async () => {
+  it("classifies a blocked parent whose children are all done as needing attention until its queued run starts", async () => {
     const { companyId, agentId } = await createCompany("PBS");
     const parentId = await insertIssue({
       companyId,
@@ -266,12 +266,12 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
 
     expect(parent?.blockerAttention).toMatchObject({
-      state: "covered",
-      reason: null,
+      state: "needs_attention",
+      reason: "attention_required",
       unresolvedBlockerCount: 0,
       attentionBlockerCount: 0,
-      blockingTreeLive: true,
-      terminalBlockerIssueId: null,
+      blockingTreeLive: false,
+      terminalBlockerIssueId: parentId,
     });
   });
 

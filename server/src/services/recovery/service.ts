@@ -250,7 +250,8 @@ import { getExecutionBlocker } from "../execution-blocker.js";
 import { readWorkspaceProviderFailure, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
-import { autoHealResolvedDependencyBlockedIssue } from "./resolved-dependency-auto-heal.js";
+import { blockedRootReconciler } from "./blocked-roots.js";
+import { autoHealResolvedDependencyBlockedIssue, unblockUserDependency } from "./resolved-dependency-auto-heal.js";
 import {
   buildUnavailableOwnerNoticeSeed,
   resolveUnavailableOwnerDelegate,
@@ -348,6 +349,7 @@ type RecoveryWakeupOptions = {
   issueStateGuard?: {
     statuses: string[];
     assigneeAgentId: string;
+    statusVersion?: number;
     oncePerIdempotencyKey?: boolean;
     withoutSuccessorOfRunId?: string;
   };
@@ -5401,6 +5403,8 @@ export function recoveryService(
     return handled;
   }
 
+  const reconcileBlockedRoots = blockedRootReconciler(db, deps.enqueueWakeup);
+
   async function reconcileStrandedAssignedIssues(opts?: {
     companyId?: string;
     issueId?: string;
@@ -7154,6 +7158,11 @@ export function recoveryService(
       }
     }
 
+    const roots = await reconcileBlockedRoots(opts);
+    result.escalated += roots.escalated.length;
+    result.dispositionRepairRequeued += roots.woken.length;
+    result.issueIds.push(...roots.escalated, ...roots.woken);
+
     if (!opts?.skipRelatedRecovery) {
       const orphanBlockerRecovery = await reconcileUnassignedBlockingIssues(opts);
       result.orphanBlockersAssigned = orphanBlockerRecovery.assigned;
@@ -7210,7 +7219,7 @@ export function recoveryService(
         eq(issues.status, "blocked"),
         isNull(issues.conversationAgentId),
         visibleIssueCondition(),
-        sql`${issues.assigneeAgentId} is not null`,
+        sql`(${issues.assigneeAgentId} is not null or ${issues.assigneeUserId} is not null)`,
       ];
       if (opts?.companyId) filters.push(eq(issues.companyId, opts.companyId));
       if (opts?.issueId) filters.push(eq(issues.id, opts.issueId));
@@ -7318,7 +7327,6 @@ export function recoveryService(
 
       for (const candidate of companyCandidates) {
         const agentId = candidate.assigneeAgentId;
-        if (!agentId) continue;
 
         const readiness = readinessMap.get(candidate.id);
         const resolvedBlockerIssueId = readiness?.blockerIssueIds[0] ?? null;
@@ -7329,6 +7337,14 @@ export function recoveryService(
           !resolvedBlockerIssueId
         ) {
           result.notReadySkipped += 1;
+          continue;
+        }
+
+        if (!agentId) {
+          if (await unblockUserDependency(db, companyId, candidate.id, source)) {
+            result.autoHealed++;
+            result.autoHealedIssueIds.push(candidate.id);
+          }
           continue;
         }
 

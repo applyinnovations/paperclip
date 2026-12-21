@@ -533,7 +533,7 @@ describe("issue comment reopen routes", () => {
         };
         return query;
       } };
-      if (name === "heartbeat_runs") return { where: vi.fn(() => {
+      if (name === "heartbeat_runs" || name === "issue_thread_interactions") return { where: vi.fn(() => {
         const query = mockDbSelectWhere();
         return { ...query, limit: vi.fn((count: number) => Promise.resolve(query).then(rows => rows.slice(0, count))) };
       }) };
@@ -4512,7 +4512,9 @@ describe("issue comment reopen routes", () => {
     expect(mockHeartbeatService.wakeup).not.toHaveBeenCalledWith(executorAgentId, expect.anything());
   });
 
-  it("still rejects an agent naming a human unblock owner itself", async () => {
+  it("still rejects an agent naming a human unblock owner even with a blocker", async () => {
+    mockIssueService.getDependencyReadiness.mockResolvedValue({ unresolvedBlockerCount: 1 });
+
     const agentId = "22222222-2222-4222-8222-222222222222";
     mockIssueService.getById.mockResolvedValue(makeIssue("in_progress"));
 

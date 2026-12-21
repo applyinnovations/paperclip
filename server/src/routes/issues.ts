@@ -16843,16 +16843,10 @@ export function issueRoutes(
       const workflowDescriptor =
         transition.workflowBlocked === true &&
         descriptor === transition.patch.unblockDescriptor;
-      if (descriptor && typeof descriptor === "object" && !workflowDescriptor) {
+      const humanOwner = descriptor?.owner === "board" || (descriptor && "userId" in descriptor.owner);
+      const agentHumanBlock = req.actor.type === "agent" && !workflowDescriptor && humanOwner;
+      if (descriptor && typeof descriptor === "object" && !workflowDescriptor && !agentHumanBlock) {
         const owner = descriptor.owner;
-        if (
-          req.actor.type === "agent" &&
-          (owner === "board" || "userId" in owner)
-        ) {
-          throw forbidden(
-            "Agents may only name themselves as an unblock owner",
-          );
-        }
         if (owner !== "board" && "agentId" in owner) {
           const target = await db
             .select({ id: agents.id })
@@ -16901,14 +16895,14 @@ export function issueRoutes(
         existing.status !== "blocked" && updateFields.status === "blocked";
       // An agent that blocks itself (or rewrites its own block) must name what
       // will wake it, so a self-owned prose-only wait cannot age silently.
-      const agentSelfBlockWrite =
+      const agentBlockWrite =
         req.actor.type === "agent" &&
         nextStatus === "blocked" &&
         !workflowDescriptor &&
         (enteringBlocked || updateFields.unblockDescriptor !== undefined);
       // The workflow-built descriptor is itself the unblock path; only a
       // caller-requested block needs evidence that it can be unblocked.
-      if ((enteringBlocked && !workflowDescriptor) || agentSelfBlockWrite) {
+      if ((enteringBlocked && !workflowDescriptor) || agentBlockWrite) {
         const requestedBlockerIds = Array.isArray(req.body.blockedByIssueIds)
           ? [...new Set(req.body.blockedByIssueIds as string[])]
           : null;
@@ -16938,11 +16932,16 @@ export function issueRoutes(
                 eq(issueThreadInteractions.issueId, existing.id),
                 eq(issueThreadInteractions.status, "pending"),
                 activeIssueInteractionCondition(),
+                agentHumanBlock ? and(
+                  isNull(issueThreadInteractions.addresseeAgentId),
+                  inArray(issueThreadInteractions.kind, ["ask_user_questions", "request_confirmation",
+                    "request_checkbox_confirmation", "request_item_verdicts"]),
+                ) : undefined,
               ),
             )
             .limit(1)
             .then((rows) => rows[0] ?? null),
-          db
+          agentHumanBlock ? null : db
             .select({ id: approvals.id })
             .from(issueApprovals)
             .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
@@ -16956,6 +16955,13 @@ export function issueRoutes(
             .limit(1)
             .then((rows) => rows[0] ?? null),
         ]);
+        if (agentHumanBlock) {
+          if (!hasUnresolvedBlocker && !pendingInteraction) {
+            throw unprocessable("A human wait requires a pending request_human_input interaction or unresolved blockedByIssueIds.");
+          }
+          // Evidence validates the wait but does not confer authority to assign a human.
+          throw forbidden("Agents may only name themselves as an unblock owner");
+        }
         if (
           enteringBlocked &&
           !workflowDescriptor &&
@@ -16971,7 +16977,7 @@ export function issueRoutes(
           return;
         }
         if (
-          agentSelfBlockWrite &&
+          agentBlockWrite &&
           !hasUnresolvedBlocker &&
           !pendingInteraction &&
           !pendingApproval &&

@@ -383,7 +383,7 @@ export const ISSUE_BLOCKED_ATTENTION_QUERY = sql`
  * with no unresolved Paperclip blocker (dependents of another blocked issue
  * are excluded, so each dead chain counts once at its root), no live tree
  * (no active/queued/retry run on the root, no active child), no pending
- * interaction, approval, or execution stage, no active board-owned recovery
+ * interaction, approval, or execution stage, no active recovery
  * action, no future issue monitor, a human-free unblock owner, and no
  * recognized `unblock_descriptor` wake target (a valid structured
  * `wakeTarget`, with routines confirmed active, or a GitHub issue/PR named in
@@ -474,7 +474,6 @@ export const BLOCKED_ROOTS_WITHOUT_WAKE_TARGET_QUERY = sql`
         WHERE ra.company_id = c.company_id
           AND ra.source_issue_id = c.id
           AND ra.status IN ('active', 'escalated')
-          AND ra.owner_type = 'board'
       )
       AND NOT (
         (
