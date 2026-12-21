@@ -1,0 +1,23 @@
+# Bounded transient_infra_wait lane and auto-resume of stranded holds on agent recovery
+
+- Branch: `APP-7448-build-bounded-transient_infra_wait-backoff-lane-and-rate-limited-auto-resume-of-stranded_assigned_issue-holds-o`
+- Upstream status: Not yet offered; generic, upstream candidate together with `app-2070-stranded-runtime-recovery-routing-and-auto-clear.md`
+- Disposition: `keep-minimal` — the behaviour lives in a new seam module (`transient-infra-wait.ts`); `service.ts` only gains call sites in the stranded escalation and the active-recovery-action pass
+- Review-by: 2027-03-17
+- Why-not-Layer-0: Where a stranded task's recovery hold goes (owner, retry schedule, escalation) and when it is released are decided inside the server's recovery lifecycle (`applyStrandedAssignedIssueEscalation`, `reconcileActiveRecoveryActions`). No plugin, deployment or config hook can intercept those decisions, and the existing APP-2070 record covers routing, not a retry lane.
+
+A transient infrastructure failure (`setup_failed`, `adapter_failed`, `provider_transient`, or any `transient_infra` continuation failure) used to park the agent's task on a permanent Board-owned `stranded_assigned_issue` hold (or, for setup failures, an immediate manager recovery issue). Nothing released those holds when the agent came back from `error` or `paused`, so the Board Inbox filled with tasks that would have succeeded on a later retry.
+
+## What this patch changes
+
+- **`server/src/services/recovery/transient-infra-wait.ts`** (new):
+  - `classifyTransientInfraWaitFailure` enrolls only agent-owned `stranded_assigned_issue` escalations with a transient failure. It never enrolls reconciliation-required causes (`requiresExecutionReconciliation`, `provider_failure_meaning_unverified`), `ai_authentication_blocked`, `configuration_incomplete`, person-owned failures, provider quota, workspace-writer holds or low-trust refusals.
+  - `planTransientInfraWait` keeps an active wait's schedule, and otherwise carries the attempt count from the latest wait of the same chain (closed by a retry or an agent-recovery resume within 24h, with no succeeded run since). Four spent attempts mean exhaustion.
+  - The wait is a system-owned action: `wakePolicy.type: "transient_infra_wait"`, `maxAttempts: 4`, `attemptCount`, `timeoutAt` on the 5m, 15m, 1h, 4h backoff, and `evidence.transientInfraWait`. No schema change.
+  - `reconcileWait` retries a due wait: it restores the task to `todo` (or `in_review` for a pending agent stage), resolves the wait with `transient_infra_wait_retry:<n>` and queues an `issue_continuation_needed` wake. It skips tasks with open blockers, a pause hold, a person's block or a live run. If the assignee cannot take the retry, the slot is spent and rescheduled, so a task whose agent never comes back still escalates.
+  - On exhaustion, the hold is routed to the first reachable manager up the assignee's `reportsTo` chain (then Platform Reliability, through APP-2070's debounced `runtime_outage:transient_infra` recovery issue). It goes to the Board only when no agent owner is reachable. `preservesSourceAssignee: true`.
+  - Auto-resume: each hold keeps the assignee's last observed status in `evidence.assigneeAgentHealth`. When it moves from `error`/`paused` to `idle`/`running`, active non-reconciliation `stranded_assigned_issue` holds (Board escalations and runtime-recovery routes) and waits resume with `resolutionNote: "agent_health_recovered_auto_resume"`. Each pass resumes at most 5; the rest follow 30s later through the pass's retry deadline. The same exclusions apply.
+- **`server/src/services/recovery/service.ts`**: `applyStrandedAssignedIssueEscalation` plans the wait (or the exhausted manager route); `ensureSourceScopedStrandedRecoveryAction` writes the wait fields; `reconcileActiveRecoveryActions` runs `reconcileWait`/`reconcileStrandedHold` and folds their deadlines into its retry time. Enrollment and exhaustion are logged (`transient_infra_wait.enrolled` / `.exhausted`) and recorded on the `issue.updated` activity.
+- **`server/src/services/recovery/stranded-runtime-routing.ts`**: adds the `transient_infra` runtime outage group.
+- **`server/src/services/recovery/stranded-notice.ts`**: optional `recoveryOwnerLabel` so the wait notice says "Automatic retry" instead of "Waiting for you".
+- **Tests**: `server/src/__tests__/transient-infra-wait.test.ts` (enrollment per code, full backoff and manager escalation, Board fallback, protected causes, rate-limited auto-resume from `error` and `paused`, exclusions). `issue-recovery-actions.test.ts` and `stranded-runtime-routing-and-auto-clear.test.ts` now use non-transient codes where they assert the Board or immediate manager route.

@@ -634,8 +634,9 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       id: randomUUID(),
       agentId: coderId,
       status: "failed",
-      error: "adapter failed",
-      errorCode: "adapter_failed",
+      // adapter_failed enters the transient_infra_wait lane (APP-7448).
+      error: "run failed",
+      errorCode: "unclassified_run_failure",
       contextSnapshot: { retryReason: "issue_continuation_needed" },
       livenessState: "needs_followup",
       ...LATEST_RUN_TIMES,
@@ -1065,6 +1066,17 @@ describeEmbeddedPostgres("issue recovery actions", () => {
         });
         expect(action?.recoveryIssueId).toBeTruthy();
         expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+      } else if (errorCode === "adapter_failed" && !explicitCause) {
+        // APP-7448: a transient adapter failure waits on the system-owned retry lane.
+        expect(action).toMatchObject({
+          ownerType: "system",
+          ownerAgentId: null,
+          returnOwnerAgentId: coderId,
+          attemptCount: 0,
+          maxAttempts: 4,
+          wakePolicy: expect.objectContaining({ type: "transient_infra_wait", preservesSourceAssignee: true }),
+        });
+        expect(enqueueWakeup).not.toHaveBeenCalled();
       } else {
         expect(action).toMatchObject({
           ownerType: "board",
@@ -1830,8 +1842,9 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       id: randomUUID(),
       agentId: coderId,
       status: "failed",
-      error: "adapter failed",
-      errorCode: "adapter_failed",
+      // adapter_failed enters the transient_infra_wait lane (APP-7448).
+      error: "run failed",
+      errorCode: "unclassified_run_failure",
       contextSnapshot: { retryReason: "issue_continuation_needed" },
       livenessState: "needs_followup",
       ...LATEST_RUN_TIMES,
@@ -2001,8 +2014,9 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       id: randomUUID(),
       agentId: coderId,
       status: "failed",
-      error: "adapter failed",
-      errorCode: "adapter_failed",
+      // adapter_failed enters the transient_infra_wait lane (APP-7448).
+      error: "run failed",
+      errorCode: "unclassified_run_failure",
       contextSnapshot: { retryReason: "issue_continuation_needed" },
       livenessState: "needs_followup",
       ...LATEST_RUN_TIMES,
