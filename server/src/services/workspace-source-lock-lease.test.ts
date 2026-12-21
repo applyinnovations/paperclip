@@ -4,13 +4,15 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { createDb } from "@paperclipai/db";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { closeSingleReplicaLeaseDb, createDb } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
-import { currentProcessStartedAtMs } from "./controller-process-identity.js";
+import { logger } from "../middleware/logger.js";
+import * as writerLease from "./single-replica-lease.js";
+import { currentControllerBootId, currentProcessStartedAtMs } from "./controller-process-identity.js";
 import { registerControllerInstanceDb, resetControllerInstanceLeaseForTests } from "./controller-instance-lease.js";
 import { currentLocalOwnerStamp, proveOwnerGone } from "./owner-proof.js";
-import { readWorkspaceSourceHold, releaseWorkspaceSourceHolds, workspaceSourceHoldsDirectory } from "./workspace-source-holds.js";
+import { beginWorkspaceSourceHolder, endWorkspaceSourceHolder, readWorkspaceSourceHold, releaseWorkspaceSourceHolds, workspaceSourceHoldsDirectory } from "./workspace-source-holds.js";
 import {
   assertCurrentWorkspaceSourceHeld, currentWorkspaceSourceSignal, IsolatedRepositorySourceBusy, WorkspaceLockLeaseLost,
   WorkspaceSourceQuarantined, withIsolatedRepositorySourceLock, withWorkspaceSourceLocks,
@@ -298,6 +300,124 @@ describePostgres("workspace source lock holder lifetime", () => {
       await writer;
       await fs.rm(root, { recursive: true, force: true });
     }
+  });
+
+  describe("single-replica workspace recovery", () => {
+    const companyId = randomUUID(), issueId = randomUUID(), holderId = randomUUID();
+    const key = sourceKey(companyId, issueId);
+    const file = path.join(workspaceSourceHoldsDirectory(), `${createHash("sha256").update(key).digest("hex")}.json`);
+    const owner = { ...currentLocalOwnerStamp("workspace_source_hold"), host: "previous-pod",
+      processSpace: "previous-space", bootId: randomUUID(), processStartedAt: null };
+    const onLost = vi.fn();
+    let lease: NonNullable<Awaited<ReturnType<typeof writerLease.acquireSingleReplicaLease>>>;
+
+    beforeAll(async () => {
+      await fs.mkdir(workspaceSourceHoldsDirectory(), { recursive: true });
+      await db.execute(sql`insert into controller_instances (boot_id, process_space, pid, lease_expires_at)
+        values (${owner.bootId}, ${owner.processSpace}, ${owner.pid}, now())`);
+    });
+
+    beforeEach(async () => {
+      vi.stubEnv("PAPERCLIP_SINGLE_REPLICA", "true");
+      onLost.mockClear();
+      lease = (await writerLease.acquireSingleReplicaLease(db, { onLost }))!;
+    });
+
+    afterEach(async () => {
+      vi.unstubAllEnvs();
+      await closeSingleReplicaLeaseDb(db, 1);
+      await db.execute(sql`delete from controller_instances where boot_id = ${currentControllerBootId()}`);
+      await fs.rm(file, { force: true });
+    });
+
+    const seed = (serverBootEpoch?: number, stamp: Record<string, unknown> = owner) =>
+      fs.writeFile(file, JSON.stringify({ version: 1, key, holderId, owner: stamp, serverBootEpoch,
+        acquiredAt: new Date().toISOString() }));
+
+    async function expectQuarantine(reason?: string, client = db) {
+      const before = await fs.readFile(file, "utf8");
+      const work = vi.fn(async () => "unexpected");
+      const result = await outcome(withIsolatedRepositorySourceLock(client, companyId, issueId, work));
+      expect(result).toEqual({ error: expect.any(WorkspaceSourceQuarantined) });
+      if (reason) expect(result).toMatchObject({ error: { reason } });
+      expect(work).not.toHaveBeenCalled();
+      expect(await fs.readFile(file, "utf8")).toBe(before);
+    }
+
+    it.each(["legacy", "prior epoch"])("recovers a %s hold from a replaced pod", async kind => {
+      const epoch = kind === "legacy" ? undefined : lease.epoch - 1;
+      await seed(epoch);
+      const warn = vi.spyOn(logger, "warn");
+      try {
+        await withIsolatedRepositorySourceLock(db, companyId, issueId, async () => {
+          expect(await readWorkspaceSourceHold(key)).toMatchObject({
+            version: 1, owner: { bootId: lease.bootId }, serverBootEpoch: lease.epoch,
+          });
+        });
+        expect(warn).toHaveBeenCalledWith(expect.objectContaining({ key, proof: {
+          reason: "single_replica_lease", ...lease, priorBootId: owner.bootId,
+          priorHostname: owner.host, priorServerBootEpoch: epoch ?? null,
+        } }), "workspace source hold taken over from a holder proven stopped");
+        await expect(fs.stat(file)).rejects.toMatchObject({ code: "ENOENT" });
+      } finally { warn.mockRestore(); }
+    });
+
+    it("uses cached identity only for stamping and requires live proof for takeover", async () => {
+      const verify = vi.spyOn(writerLease, "verifySingleReplicaLeaseHeld").mockResolvedValue({ held: false });
+      try {
+        await withIsolatedRepositorySourceLock(db, companyId, issueId, async () => {
+          expect(await readWorkspaceSourceHold(key)).toMatchObject({ serverBootEpoch: lease.epoch });
+        });
+        expect(verify).not.toHaveBeenCalled();
+        await seed();
+        await expectQuarantine("different_host");
+        expect(verify).toHaveBeenCalledWith(db);
+      } finally { verify.mockRestore(); }
+    });
+
+    it("refuses takeover with single-replica mode disabled", async () => {
+      await seed();
+      vi.stubEnv("PAPERCLIP_SINGLE_REPLICA", "false");
+      await expectQuarantine("different_host");
+    });
+
+    it("refuses equal, future and invalid epochs", async () => {
+      for (const epoch of [lease.epoch, lease.epoch + 1, 0, -1, 1.5]) {
+        await seed(epoch);
+        await expectQuarantine();
+      }
+    });
+
+    it("requires an identifiable prior boot", async () => {
+      for (const bootId of [undefined, ""]) {
+        await seed(undefined, { ...owner, bootId });
+        await expectQuarantine();
+      }
+    });
+
+    it("cannot use another database client's writer lease", async () => {
+      await seed();
+      await expectQuarantine("different_host", other);
+    });
+
+    it("keeps a running holder from this boot quarantined", async () => {
+      await seed(undefined, currentLocalOwnerStamp("workspace_source_hold"));
+      beginWorkspaceSourceHolder(holderId);
+      try { await expectQuarantine("holder_running"); } finally { endWorkspaceSourceHolder(holderId); }
+    });
+
+    it("refuses takeover after the writer session terminates and self-fences", async () => {
+      await seed();
+      await db.execute(sql`select pg_terminate_backend(pid) from pg_stat_activity
+        where datname = current_database() and application_name = 'paperclip-single-replica'`);
+      await vi.waitFor(() => expect(onLost).toHaveBeenCalledOnce());
+      await expectQuarantine("different_host");
+    });
+
+    it("keeps corrupt records quarantined", async () => {
+      await fs.writeFile(file, "{");
+      await expectQuarantine("hold_record_unreadable");
+    });
   });
 
   it("judges a hold left by another server process by proof of that process, not by age", async () => {

@@ -102,7 +102,7 @@ async function claimHold(scope: SourceLockScope, key: string) {
   // The advisory lock is ours; an earlier holder that lost it may still be
   // running, and then the source is not.
   assertActive(scope);
-  const claim = await claimWorkspaceSourceHold(key, scope.holderId, scope.writes);
+  const claim = await claimWorkspaceSourceHold(key, scope.holderId, scope.writes, scope.db);
   assertActive(scope);
   if (!claim.claimed) {
     logger.warn({ key, reason: claim.reason, previous: claim.previous }, "workspace source is quarantined: an earlier holder lost its lock and has not stopped");
