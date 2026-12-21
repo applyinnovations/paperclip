@@ -1,4 +1,5 @@
 import { SERVER_RESTART_RETRY_MAX_ATTEMPTS, SERVER_RESTART_RETRY_WINDOW_MS } from "../execution-recovery-attempt.js";
+import { REPEATED_RECOVERY_FAILURE_CAUSE } from "./deterministic-recovery-loop-breaker.js";
 
 /**
  * The assigned-work invariant. Every open task assigned to an agent (`todo`,
@@ -98,6 +99,7 @@ const PERSON_ACTIONS: Readonly<Record<string, WaitingReason>> = {
 const WAITING_RECOVERY_CAUSES: Readonly<Record<string, WaitingReason>> = {
   configuration_incomplete: "credential",
   ownership_owner_unprovable: "board_confirmation",
+  [REPEATED_RECOVERY_FAILURE_CAUSE]: "board_confirmation",
 };
 /** Provider usage limits are a wait only while a resume time is known. */
 const PROVIDER_LIMIT_CAUSES = new Set(["provider_quota", "native_provider_usage_limit"]);
