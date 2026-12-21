@@ -19,6 +19,7 @@ import { managedProjectCheckoutName } from "./managed-project-checkout-name.js";
 import { nestedRepositoryBaseCandidates } from "./nested-repository-worktrees.js";
 import type { GitRemoteAuthProvider } from "./git-credentials.js";
 import { workspaceExportCauses } from "./workspace-recovery-source.js";
+import { notifyArchivedWorkspaceDependencyRecovery } from "./issue-recovery-notifications.js";
 import { assertReproducibleGitFiles, assertReproducibleBaseGitStorage, assertReproducibleManagedCheckout, provenManagedCheckoutHistory, inspectGitCacheRecipe, inspectGitCacheRecipeForRestorePoint, readGitCacheRestoration, GIT_CACHE_RESTORATION_SCHEMA_V2,
   verifyRemoteGitCommit, gitCacheExpirationLockLocations, recoverGitCacheExpirationLocks, GitCacheRestorationFailure, type ManagedCheckoutProver, gitCacheCommand, readGitCacheExpiration, finishGitCacheTrash, type GitCacheExpiration, type GitCacheRestoration, GIT_CACHE_RESTORATION_KEY, GIT_CACHE_EXPIRATION_REASON } from "./git-workspace-restoration.js";
 
@@ -696,6 +697,11 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
             metadata: { ...workspace.metadata, lifecycleGeneration: generation, [GIT_CACHE_RESTORATION_KEY]: recipe, [EXPIRATION_KEY]: state },
           };
           [workspace] = await db.transaction(async (archiveTx) => {
+            await notifyArchivedWorkspaceDependencyRecovery(archiveTx, {
+              companyId: workspace!.companyId,
+              workspaceId: workspace!.id,
+              sourceIssueId: workspace!.sourceIssueId,
+            });
             const rows = await archiveTx.update(executionWorkspaces).set(archive).where(eq(executionWorkspaces.id, workspace!.id)).returning();
             await activateGitRestorePoints(archiveTx, { ledgerIds: pendingRestorePoints, workspaceId: workspace!.id, at: options.now });
             return rows;

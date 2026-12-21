@@ -1,4 +1,5 @@
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { notifyArchivedWorkspaceDependencyRecovery } from "./issue-recovery-notifications.js";
 import { effectiveProjectWorkspacePolicy } from "./project-workspace-provider.js";
 import {
   deriveProjectDefaultWorkspaceBinding,
@@ -4481,6 +4482,11 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
         // status, the terminal predicates, and the reopen-pending flag under the
         // lock, so it never archives a workspace that a reopen just restored.
         const archived = await withExecutionWorkspaceLifecycleLock(db, workspace.id, async (tx) => {
+          await notifyArchivedWorkspaceDependencyRecovery(tx, {
+            companyId: workspace.companyId,
+            workspaceId: workspace.id,
+            sourceIssueId: workspace.sourceIssueId,
+          });
           return tx
             .update(executionWorkspaces)
             .set({
@@ -5532,6 +5538,11 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
           bumpExecutionWorkspaceLifecycleGeneration(baseMetadata),
         );
         await measureRunPhase("workspace.notification", () => notifyTerminalWorkspaceWork(tx, `workspace:${input.id}`));
+        await notifyArchivedWorkspaceDependencyRecovery(tx, {
+          companyId: fresh.companyId,
+          workspaceId: input.id,
+          sourceIssueId: fresh.sourceIssueId,
+        });
         const archived = await tx
           .update(executionWorkspaces)
           .set({
