@@ -280,7 +280,7 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
 
   new Counter({
     name: "paperclip_environment_provider_unavailable_total",
-    help: "Environment provider refusals before any agent work started, by retry outcome and errno or HTTP status.",
+    help: "Environment provider and database unavailability refusals before any agent work started, by retry outcome and closed reason.",
     labelNames: ["outcome", "reason"],
     registers: [registry],
     collect() {

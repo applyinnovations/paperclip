@@ -37,6 +37,7 @@ export function IssueScheduledRetryCard({
   // The composer strip and properties row carry the quiet status instead.
   if (scheduledRetry.scheduledRetryReason === "workspace_busy"
     || scheduledRetry.scheduledRetryReason === "environment_provider_wait"
+    || scheduledRetry.scheduledRetryReason === "database_unavailable_wait"
     || scheduledRetry.scheduledRetryReason === "runtime_update_wait"
     || scheduledRetry.scheduledRetryReason === "provider_artifact_wait"
     || scheduledRetry.scheduledRetryReason === "runner_revision_wait") return null;

@@ -47,6 +47,7 @@ import { findRunMcpUnavailableError, RUN_MCP_UNAVAILABLE_CODE } from "../run-mcp
 import { recordSandboxEndpointUnreachableIfApplicable } from "../sandbox-endpoint-unreachable.js";
 import { scheduleKubernetesApiUnavailableRetry } from "./kubernetes-api-retry-guard.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailableError } from "../environment-provider-unavailable-error.js";
+import { classifyDatabaseUnavailableError, DATABASE_UNAVAILABLE_CODE } from "../database-unavailable-wait.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { findPermanentWorkspaceProviderFailureCode, findRetryableWorkspaceStorageSetupCode, findWorkspaceProviderFailure,
   findWorkspaceProviderFailureSummary, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY,
@@ -1785,6 +1786,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const providerFailure = providerFailureFromError(outerErr);
     const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const storageUnavailable = isStorageUnavailableError(outerErr);
+    const databaseUnavailable = !providerDispatchStarted ? classifyDatabaseUnavailableError(outerErr) : null;
     // Bounded code from the error or its first three causes; never message text.
     const thrownFailureCause = failureCauseFromError(outerErr, providerFailure);
     // A lost controller lease takes the code below and its own retry, so only a
@@ -1883,6 +1885,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (isCloudTrialWorkRequiresModelError(outerErr) ? CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE : null) ??
       (controllerLeaseLost && !ownedAiSelectionRejection ? CONTROLLER_LEASE_LOST_FAILURE_CODE : null) ??
       (storageUnavailable ? STORAGE_UNAVAILABLE_CODE : null) ??
+      (databaseUnavailable ? DATABASE_UNAVAILABLE_CODE : null) ??
       remoteWorkspacePreparationTimeout?.code ??
       reusableSandboxResumeFailure?.code ??
       remoteWorkspaceRestoreFailure?.code ??
@@ -1986,6 +1989,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(environmentProviderUnavailable?.environmentId ? { environmentProvider: {
         environmentId: environmentProviderUnavailable.environmentId,
         environmentName: environmentProviderUnavailable.environmentName } } : {}),
+      ...(databaseUnavailable ? { databaseUnavailable } : {}),
       ...(workspaceProviderFailure ? { workspaceProviderFailure } : {}),
       // Names the configured setup command that exited non-zero, for the task page.
       ...setupCommandFailureResultJson(outerErr, readFailureReportSecrets()),
@@ -2047,6 +2051,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     }
     const failedRun = await getRun(runId).catch(() => null);
     let updateWaitScheduled = false;
+    let databaseWaitScheduled = false;
     if (setupFailureWrite.updated && failedRun) {
       // Emit a run-log event so the failure is visible in the run timeline,
       // consistent with what the inner catch block does for adapter failures.
@@ -2139,6 +2144,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           updateWaitScheduled = setupRetryScheduled
             && (livenessRun.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
               || livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE);
+          databaseWaitScheduled = setupRetryScheduled
+            && livenessRun.errorCode === DATABASE_UNAVAILABLE_CODE;
           storageWait = retry;
           storageWaitScheduled = livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE
             && (retry?.outcome === "scheduled" || retry?.outcome === "retry_exhausted");
@@ -2147,7 +2154,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       }
       await settleStorageWaitMessage(livenessRun, storageWait, outerErr);
       await releaseIssueExecutionAndPromote(livenessRun, {
-        suppressImmediateRecovery: storageWaitScheduled || nativePreDispatchRetryScheduled ||
+        suppressImmediateRecovery: databaseWaitScheduled || storageWaitScheduled || nativePreDispatchRetryScheduled ||
           readNonEmptyString(
             parseObject(livenessRun.contextSnapshot).goalControlRequestId,
           ) !== null ||
@@ -2185,7 +2192,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // path owned the terminal transition. If another path already finalized
     // the run, keep that terminal outcome authoritative.
     if (setupFailureWrite.updated) {
-      await finalizeAgentStatus(run.agentId, "failed", message, {
+      await finalizeAgentStatus(run.agentId, databaseWaitScheduled ? "interrupted" : "failed", message, {
         wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
         // Low-trust admission failures are task/principal preconditions,
         // not evidence that the immutable endpoint agent is unhealthy.

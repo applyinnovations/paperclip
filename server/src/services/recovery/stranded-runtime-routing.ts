@@ -8,6 +8,7 @@ import {
 } from "../attention-source-eligibility.js";
 import { isPersonOwnedFailureCode } from "../continuation-cause.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import { DATABASE_UNAVAILABLE_CODE } from "../database-unavailable-wait.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../heartbeat-policy.js";
 import { issueService } from "../issues.js";
 import {
@@ -70,6 +71,7 @@ const RUNTIME_SETUP_ERROR_CODES = new Set<string>([
   WORKSPACE_PROVIDER_FAILED_CODE,
   WORKSPACE_RUNTIME_UPDATING_CODE,
   ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
+  DATABASE_UNAVAILABLE_CODE,
   STORAGE_UNAVAILABLE_CODE,
   PLUGIN_WORKER_UNAVAILABLE_CODE,
   RUN_MCP_UNAVAILABLE_CODE,
