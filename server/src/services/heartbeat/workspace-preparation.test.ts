@@ -31,6 +31,7 @@ import { issueService } from "../issues.js";
 import { RetryWorkspaceRefused, prepareHeartbeatWorkspace, type HeartbeatWorkspacePreparationInput } from "./workspace-preparation.js";
 import { buildNativeExecutionInput } from "../native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../native-runtime/runtime-context.test-fixture.js";
+import * as githubFetch from "../github-fetch.js";
 import * as managedRepositoryCheckout from "../managed-repository-checkout.js";
 import * as freshWorkspaceSeed from "../fresh-workspace-seed.js";
 import { requestTaskRetry } from "../task-retry.js";
@@ -2788,6 +2789,10 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     await writeFile(join(first.executionWorkspace.cwd, ".git", "info", "exclude"), "/.paperclip-repositories/\n");
     await writeFile(join(first.executionWorkspace.cwd, "original-context.txt"), "Preserve the original task bytes\n");
     await db.update(issues).set({ executionRunId: input.run.id }).where(eq(issues.id, issue.id));
+    // The local source below stands in for a public GitHub repository.
+    vi.spyOn(githubFetch, "ghFetch").mockResolvedValueOnce(new Response(null, {
+      headers: { "content-type": "application/x-git-upload-pack-advertisement" },
+    }));
     const taskRepositories = executionWorkspaceService(db);
     const receipt = await taskRepositories.requestTaskRepository({ companyId: issue.companyId, issueId: issue.id,
       actor: { type: "board", source: "local_implicit", userId: "local-board" },
