@@ -5,23 +5,50 @@ import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { infrastructureRetryDelayMs, PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import { isProviderQuotaActionRequired, parseProviderQuotaClockReset } from "../provider-quota-reset.js";
+import { antigravityResetReader, needsAntigravityReset, recordedConnectionId } from "../antigravity-quota-reset.js";
 import { ANTIGRAVITY_CLI_QUOTA_SCOPE } from "../antigravity-swarm-refusal.js";
 
 /** Categories that report an exhausted account or request allowance. */
 export const PROVIDER_LIMIT_CATEGORIES = ["rate_limit", "quota_exhausted"];
 /** Run errors that record an exhausted allowance without a typed provider failure. */
 export const PROVIDER_LIMIT_ERROR_CODES = ["native_provider_usage_limit", "provider_quota"];
-/** Limit evidence older than this is ignored, and no limit holds a retry longer. */
+/** Default horizon. Antigravity can report a full weekly window. */
 export const NATIVE_PROVIDER_LIMIT_WINDOW_MS = 24 * 60 * 60_000;
+const WEEK_MS = 7 * NATIVE_PROVIDER_LIMIT_WINDOW_MS;
+
+export function recentProviderLimitEvidence(now: number) {
+  // Retain intervening successes too, so extending the lookback cannot revive a cleared limit.
+  return or(
+    gte(heartbeatRuns.startedAt, new Date(now - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
+    and(
+      gte(heartbeatRuns.startedAt, new Date(now - WEEK_MS)),
+      or(eq(heartbeatRuns.status, "succeeded"),
+        sql`${heartbeatRuns.resultJson} #>> '{providerFailure,provider}' = 'antigravity'`),
+    ),
+  );
+}
+
 const LIMIT_EVIDENCE_ROWS = 20;
 
-type ProviderLimitEvidence = { resetAt: number; resetReported: boolean; category: string; sourceRunId: string | null; grantId?: string | null };
+type ProviderLimitEvidence = { resetAt: number; resetReported: boolean; category: string; sourceRunId: string | null; grantId?: string | null; weekly?: boolean };
 
-function limitEvidence(failure: ProviderFailure | null, observedAt: Date, sourceRunId: string | null): ProviderLimitEvidence | null {
+type ResetReader = ReturnType<typeof antigravityResetReader>;
+
+async function limitEvidence(
+  failure: ProviderFailure | null, observedAt: Date, sourceRunId: string | null,
+  connectionId: string | null, readReset: ResetReader,
+): Promise<ProviderLimitEvidence | null> {
   if (!failure || !PROVIDER_LIMIT_CATEGORIES.includes(failure.category)) return null;
-  if (isProviderQuotaActionRequired({ resultJson: { providerFailure: failure } }, observedAt)) return null;
+  const weekly = failure.provider === "antigravity" && Boolean(connectionId);
+  if (isProviderQuotaActionRequired({ resultJson: { providerFailure: failure } }, observedAt)) {
+    if (!connectionId || !needsAntigravityReset(failure)) return null;
+    const reset = await readReset(connectionId);
+    // Unknown reset: rate-limit sibling admission, never retry the billing refusal itself.
+    return { resetAt: reset ?? observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS,
+      resetReported: reset !== null, category: failure.category, sourceRunId, weekly };
+  }
   const retryAt = failure.retryAt ? Date.parse(failure.retryAt) : Number.NaN;
-  if (Number.isFinite(retryAt)) return { resetAt: retryAt, resetReported: true, category: failure.category, sourceRunId };
+  if (Number.isFinite(retryAt)) return { resetAt: retryAt, resetReported: true, category: failure.category, sourceRunId, weekly };
   // ACP harnesses report the reset only in the provider's own wording.
   const clockReset = parseProviderQuotaClockReset(failure.message, observedAt);
   return clockReset
@@ -128,7 +155,7 @@ export async function agentHasProviderLimitEvidence(db: Db, input: {
         sql`${heartbeatRuns.contextSnapshot} -> 'aiConnection' ->> 'connectionId' = ${input.connectionId}`,
       )
       : eq(heartbeatRuns.agentId, input.agentId),
-    gte(heartbeatRuns.startedAt, new Date(input.now.getTime() - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
+    recentProviderLimitEvidence(input.now.getTime()),
     ...(input.runId ? [ne(heartbeatRuns.id, input.runId)] : []),
     or(
       inArray(heartbeatRuns.errorCode, PROVIDER_LIMIT_ERROR_CODES),
@@ -178,10 +205,14 @@ export async function agentProviderLimitCooldown(db: Db, input: {
   quotaScope?: string | null;
   now: Date;
 }): Promise<AgentProviderLimitCooldown | null> {
-  if (isProviderQuotaActionRequired({ resultJson: { providerFailure: input.failure } }, input.now)) return null;
   if (!input.agentId && !input.connectionId) return null;
   const now = input.now.getTime();
-  const latest = limitEvidence(input.failure ?? null, input.now, input.runId ?? null);
+  const readReset = antigravityResetReader(db, input.companyId, input.now);
+  const latest = await limitEvidence(input.failure ?? null, input.now, input.runId ?? null, input.connectionId ?? null, readReset);
+  const grantId = input.credential?.kind === "grants" && input.credential.grantIds.length === 1 ? input.credential.grantIds[0] : null;
+  if (isProviderQuotaActionRequired({ resultJson: { providerFailure: input.failure } }, input.now)) {
+    return activeCooldown(latest, now, grantId);
+  }
   const rows = await db
     .select({
       id: heartbeatRuns.id,
@@ -207,7 +238,7 @@ export async function agentProviderLimitCooldown(db: Db, input: {
           ) : undefined,
         )
         : eq(heartbeatRuns.agentId, input.agentId ?? ""),
-      gte(heartbeatRuns.startedAt, new Date(now - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
+      recentProviderLimitEvidence(now),
       ...(input.runId ? [ne(heartbeatRuns.id, input.runId)] : []),
       ...(input.credential ? credentialEvidenceFilter(input.credential) : []),
       // Another quota's limits, and its successes, say nothing about this one.
@@ -239,69 +270,58 @@ export async function agentProviderLimitCooldown(db: Db, input: {
     const parsed = grant.paidCreditsEnabledAt ? Date.parse(grant.paidCreditsEnabledAt) : Number.NaN;
     if (Number.isFinite(parsed)) paidCreditsEnabledAtByGrant.set(grant.id, parsed);
   }
-  let effectiveLatest = latest;
+  const applicable: ProviderLimitEvidenceRow[] = [];
   for (const row of rows) {
     const grantId = recordedGrantId(row.contextSnapshot);
     // Another credential's outcome says nothing about this one.
     if (input.credential && !evidenceApplies(grantId, input.credential, activeGrantIds)) continue;
-    // The provider accepted work after this point, so its allowance was restored.
-    if (row.status === "succeeded") break;
     // Enabling paid credits on the connection supersedes earlier quota-exhaustion evidence.
     const enabledAt = grantId ? paidCreditsEnabledAtByGrant.get(grantId) : undefined;
     if (enabledAt !== undefined && row.observedAt.getTime() < enabledAt) break;
-    const failure = readProviderFailure(row.providerFailure);
-    // A newer billing refusal supersedes an older estimate or reported reset.
-    if (isProviderQuotaActionRequired({ resultJson: { providerFailure: failure } }, row.observedAt)) break;
-    let recorded = limitEvidence(failure, row.observedAt, row.id);
-    if (recorded === null && PROVIDER_LIMIT_ERROR_CODES.includes(row.errorCode ?? "")) {
-      const reset = row.retryNotBefore ? Date.parse(row.retryNotBefore) : Number.NaN;
-      recorded = Number.isFinite(reset)
-        ? { resetAt: reset, resetReported: true, category: "quota_exhausted", sourceRunId: row.id }
-        : { resetAt: row.observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS, resetReported: false, category: "quota_exhausted", sourceRunId: row.id };
-    }
-    if (recorded) recorded.grantId = grantId;
-    if (recorded && (!effectiveLatest || recorded.resetAt > effectiveLatest.resetAt)) effectiveLatest = recorded;
+    applicable.push({ ...row, grantId, connectionId: recordedConnectionId(row.contextSnapshot) });
   }
-  if (!effectiveLatest || effectiveLatest.resetAt <= now) return null;
-  return {
-    resetAt: new Date(Math.min(effectiveLatest.resetAt, now + NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
-    resetReported: effectiveLatest.resetReported,
-    category: effectiveLatest.category,
-    sourceRunId: effectiveLatest.sourceRunId,
-    grantId: effectiveLatest.grantId !== undefined ? effectiveLatest.grantId
-      : input.credential?.kind === "grants" && input.credential.grantIds.length === 1 ? input.credential.grantIds[0] : null,
-  };
+  return reduceProviderLimitEvidence(applicable, latest, now, readReset, grantId);
 }
 
 type ProviderLimitEvidenceRow = {
   id: string; status: string; errorCode: string | null; observedAt: Date; providerFailure: unknown; retryNotBefore: string | null;
+  connectionId: string | null; grantId?: string | null;
 };
 
+function activeCooldown(latest: ProviderLimitEvidence | null, now: number, grantId: string | null): AgentProviderLimitCooldown | null {
+  if (!latest || latest.resetAt <= now) return null;
+  return {
+    resetAt: new Date(Math.min(latest.resetAt, now + (latest.weekly ? WEEK_MS : NATIVE_PROVIDER_LIMIT_WINDOW_MS))),
+    resetReported: latest.resetReported,
+    category: latest.category,
+    sourceRunId: latest.sourceRunId,
+    grantId: latest.grantId === undefined ? grantId : latest.grantId,
+  };
+}
+
 /** Newest-first evidence rows to the active limit; a success ends the scan. */
-function reduceProviderLimitEvidence(rows: ProviderLimitEvidenceRow[], initial: ProviderLimitEvidence | null, now: number): AgentProviderLimitCooldown | null {
+async function reduceProviderLimitEvidence(
+  rows: ProviderLimitEvidenceRow[], initial: ProviderLimitEvidence | null, now: number, readReset: ResetReader, grantId: string | null = null,
+): Promise<AgentProviderLimitCooldown | null> {
   let latest = initial;
   for (const row of rows) {
     // The provider accepted work after this point, so its allowance was restored.
     if (row.status === "succeeded") break;
     const failure = readProviderFailure(row.providerFailure);
-    if (isProviderQuotaActionRequired({ resultJson: { providerFailure: failure } }, row.observedAt)) break;
-    let recorded = limitEvidence(failure, row.observedAt, row.id);
+    let recorded = await limitEvidence(failure, row.observedAt, row.id, row.connectionId, readReset);
+    if (isProviderQuotaActionRequired({ resultJson: { providerFailure: failure } }, row.observedAt)) {
+      if (!latest && recorded) latest = { ...recorded, grantId: row.grantId };
+      break;
+    }
     if (recorded === null && PROVIDER_LIMIT_ERROR_CODES.includes(row.errorCode ?? "")) {
       const reset = row.retryNotBefore ? Date.parse(row.retryNotBefore) : Number.NaN;
       recorded = Number.isFinite(reset)
         ? { resetAt: reset, resetReported: true, category: "quota_exhausted", sourceRunId: row.id }
         : { resetAt: row.observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS, resetReported: false, category: "quota_exhausted", sourceRunId: row.id };
     }
-    if (recorded && (!latest || recorded.resetAt > latest.resetAt)) latest = recorded;
+    if (recorded && (!latest || recorded.resetAt > latest.resetAt)) latest = { ...recorded, grantId: row.grantId };
   }
-  if (!latest || latest.resetAt <= now) return null;
-  return {
-    resetAt: new Date(Math.min(latest.resetAt, now + NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
-    resetReported: latest.resetReported,
-    category: latest.category,
-    sourceRunId: latest.sourceRunId,
-    grantId: latest.grantId ?? null,
-  };
+  return activeCooldown(latest, now, grantId);
 }
 
 /**
@@ -330,7 +350,7 @@ export async function connectionProviderLimitCooldowns(db: Db, input: {
   }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId),
     inArray(connection, connectionIds),
-    gte(heartbeatRuns.startedAt, new Date(now - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
+    recentProviderLimitEvidence(now),
     or(
       eq(heartbeatRuns.status, "succeeded"),
       inArray(heartbeatRuns.errorCode, PROVIDER_LIMIT_ERROR_CODES),
@@ -344,8 +364,9 @@ export async function connectionProviderLimitCooldowns(db: Db, input: {
     list.push({ ...row, observedAt: new Date(row.observedAt) });
     byConnection.set(row.connectionId, list);
   }
+  const readReset = antigravityResetReader(db, input.companyId, input.now);
   for (const [connectionId, evidence] of byConnection) {
-    const cooldown = reduceProviderLimitEvidence(evidence, null, now);
+    const cooldown = await reduceProviderLimitEvidence(evidence, null, now, readReset);
     if (cooldown) result.set(connectionId, cooldown);
   }
   return result;

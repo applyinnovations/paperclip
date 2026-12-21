@@ -302,7 +302,7 @@ export interface AntigravityRefusal {
   message: string;
 }
 
-const MAX_REFUSAL_RETRY_AFTER_SECONDS = 7 * 24 * 60 * 60;
+export const MAX_REFUSAL_RETRY_AFTER_SECONDS = 7 * 24 * 60 * 60;
 const MAX_WARNING_LINE_CHARS = 1_000;
 const RESET_IN_DURATION_RE = /\b(?:resets?|retry)\s+in\s+((?:\d+(?:\.\d+)?\s*(?:ms|d|h|m|s)\s*)+)/i;
 const DURATION_PART_RE = /(\d+(?:\.\d+)?)\s*(ms|d|h|m|s)/gi;
@@ -326,7 +326,7 @@ function parseAntigravityResetInSeconds(text: string): { seconds: number; displa
   };
 }
 
-function trailingAntigravityWarning(text: string): string | null {
+export function trailingAntigravityWarning(text: string): string | null {
   const trimmed = text.trimEnd();
   if (!trimmed) return null;
   const lastLine = trimmed.slice(trimmed.lastIndexOf("\n") + 1).trim();
@@ -343,13 +343,14 @@ export function classifyAntigravityRefusalText(text: string): AntigravityRefusal
   const warning = trailingAntigravityWarning(text);
   if (!warning) return null;
   const reset = parseAntigravityResetInSeconds(warning);
-  if (/prepayment credits are depleted|\bError 402\b|\bcode 402\b/i.test(warning)) {
+  const paymentRequired = /prepayment credits are depleted|\b(?:Error|code) 402\b/i.test(warning);
+  if (paymentRequired || /\bcredits?\s+(?:balance\s+)?(?:is|are)\s+(?:too\s+low|depleted|insufficient|exhausted)\b/i.test(warning)
+    || /\b(?:insufficient|out\s+of)\s+(?:ai\s+)?credits?\b/i.test(warning)) {
     return {
       kind: "quota_exhausted",
-      httpStatus: 402,
-      status: "RESOURCE_EXHAUSTED",
+      ...(paymentRequired ? { httpStatus: 402, status: "RESOURCE_EXHAUSTED" } : {}),
       ...(reset ? { retryAfterSeconds: reset.seconds } : {}),
-      message: "Google refused the swarm: this account has no credits left.",
+      message: "This Google account has insufficient credits for Antigravity.",
     };
   }
   if (/⚠\s*RESOURCE_EXHAUSTED|\bcode 429\b|\bError 429\b/i.test(warning)) {
@@ -360,7 +361,7 @@ export function classifyAntigravityRefusalText(text: string): AntigravityRefusal
       ...(reset ? { retryAfterSeconds: reset.seconds } : {}),
       message: reset
         ? `Google Antigravity is out of quota for now. Resets in ${reset.display}.`
-        : "Google refused the swarm: this account is out of quota for now. Try again later.",
+        : "Google Antigravity is out of quota for now. Try again later.",
     };
   }
   if (/(?:individual\s+)?quota\s+(?:reached|exceeded|exhausted)/i.test(warning)) {

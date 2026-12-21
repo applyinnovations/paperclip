@@ -3,6 +3,7 @@ import { artifactWaitDecision, PreTurnArtifactError, PROVIDER_ARTIFACT_INCOMPATI
 import { executionRetryAttemptCount } from "../execution-recovery-attempt.js";
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
 import { isContextCompactionRun } from "../context-compaction.js";
+import { withAntigravityReset } from "../antigravity-quota-reset.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD, failureCauseFromAdapterResult, failureCauseFromError,
   isNativePreDispatchTransientFailure } from "./run-failure-cause.js";
@@ -743,7 +744,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             ...(adapterResult.nativeFinalization || outcome === "cancelled"
               ? parseObject(latestRun?.resultJson)
               : {}),
-            ...parseObject(adapterResult.resultJson),
+            ...await withAntigravityReset(db, run.companyId, (latestRun ?? run).contextSnapshot, parseObject(adapterResult.resultJson)),
             ...(adapterResult.executionRecovery
               ? { executionRecovery: adapterResult.executionRecovery }
               : {}),

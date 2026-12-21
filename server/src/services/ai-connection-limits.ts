@@ -3,7 +3,7 @@ import { connectionGrants, heartbeatRuns, toolConnections, type Db } from "@pape
 import { aiConnectionMetadataSchema, type AiConnectionBinding } from "@paperclipai/shared";
 import { aiConnectionService } from "./ai-connections.js";
 import {
-  agentProviderLimitCooldown, connectionProviderLimitCooldowns, NATIVE_PROVIDER_LIMIT_WINDOW_MS, PROVIDER_LIMIT_CATEGORIES, PROVIDER_LIMIT_ERROR_CODES,
+  agentProviderLimitCooldown, connectionProviderLimitCooldowns, recentProviderLimitEvidence, NATIVE_PROVIDER_LIMIT_WINDOW_MS, PROVIDER_LIMIT_CATEGORIES, PROVIDER_LIMIT_ERROR_CODES,
   type AgentProviderLimitCooldown,
 } from "./native-runtime/native-startup-retry.js";
 import { logger } from "../middleware/logger.js";
@@ -57,7 +57,7 @@ export async function listActiveAiConnectionLimits(db: Db, companyId: string, no
   const connectionId = sql<string>`${heartbeatRuns.contextSnapshot} -> 'aiConnection' ->> 'connectionId'`;
   const recent = await db.selectDistinct({ connectionId }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId),
-    gte(heartbeatRuns.startedAt, new Date(now.getTime() - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
+    recentProviderLimitEvidence(now.getTime()),
     isNotNull(connectionId),
     or(
       inArray(heartbeatRuns.errorCode, PROVIDER_LIMIT_ERROR_CODES),
