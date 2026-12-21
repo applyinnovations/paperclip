@@ -3,6 +3,7 @@ import { artifactWaitDecision, PreTurnArtifactError, PROVIDER_ARTIFACT_INCOMPATI
 import { executionRetryAttemptCount } from "../execution-recovery-attempt.js";
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
 import { isContextCompactionRun } from "../context-compaction.js";
+import { withAntigravityReset } from "../antigravity-quota-reset.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD, failureCauseFromAdapterResult, failureCauseFromError,
   isNativePreDispatchTransientFailure } from "./run-failure-cause.js";
@@ -51,6 +52,7 @@ import { findKubernetesApiUnavailableError, KUBERNETES_API_UNAVAILABLE_CODE } fr
 import { findRunMcpUnavailableError, RUN_MCP_UNAVAILABLE_CODE } from "../run-mcp-availability.js";
 import { recordSandboxEndpointUnreachableIfApplicable } from "../sandbox-endpoint-unreachable.js";
 import { scheduleKubernetesApiUnavailableRetry } from "./kubernetes-api-retry-guard.js";
+import { classifyDatabaseUnavailableError, DATABASE_UNAVAILABLE_CODE } from "../database-unavailable-wait.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { ManagedProjectAuthCheckUnavailableError } from "../managed-project-auth-check-unavailable-error.js";
 import { findPermanentWorkspaceProviderFailureCode, findRetryableWorkspaceStorageSetupCode, findWorkspaceProviderFailure,
@@ -817,7 +819,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             ...(adapterResult.nativeFinalization || outcome === "cancelled"
               ? parseObject(latestRun?.resultJson)
               : {}),
-            ...parseObject(adapterResult.resultJson),
+            ...await withAntigravityReset(db, run.companyId, (latestRun ?? run).contextSnapshot, parseObject(adapterResult.resultJson)),
             ...(adapterResult.executionRecovery
               ? { executionRecovery: adapterResult.executionRecovery }
               : {}),
@@ -1964,6 +1966,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const providerFailure = providerFailureFromError(outerErr);
     const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const storageUnavailable = isStorageUnavailableError(outerErr);
+    const databaseUnavailable = !providerDispatchStarted ? classifyDatabaseUnavailableError(outerErr) : null;
     // Bounded code from the error or its first three causes; never message text.
     const thrownFailureCause = failureCauseFromError(outerErr, providerFailure);
     // A lost controller lease takes the code below and its own retry, so only a
@@ -2093,6 +2096,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (isCloudTrialWorkRequiresModelError(outerErr) ? CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE : null) ??
       (controllerLeaseLost && !ownedAiSelectionRejection ? CONTROLLER_LEASE_LOST_FAILURE_CODE : null) ??
       (storageUnavailable ? STORAGE_UNAVAILABLE_CODE : null) ??
+      (databaseUnavailable ? DATABASE_UNAVAILABLE_CODE : null) ??
       remoteWorkspacePreparationTimeout?.code ??
       reusableSandboxResumeFailure?.code ??
       remoteWorkspaceRestoreFailure?.code ??
@@ -2215,6 +2219,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(resolvedEnvironmentProviderUnavailable?.environmentId ? { environmentProvider: {
         environmentId: resolvedEnvironmentProviderUnavailable.environmentId,
         environmentName: resolvedEnvironmentProviderUnavailable.environmentName } } : {}),
+      ...(databaseUnavailable ? { databaseUnavailable } : {}),
       ...(workspaceProviderFailure ? { workspaceProviderFailure } : {}),
       // Names the configured setup command that exited non-zero, for the task page.
       ...setupCommandFailureResultJson(outerErr, readFailureReportSecrets()),
@@ -2280,6 +2285,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     }
     const failedRun = await getRun(runId).catch(() => null);
     if (broadcastSetupRun && failedRun) broadcastSetupRun = failedRun;
+    let databaseWaitScheduled = false;
     if (setupFailureWrite.updated && failedRun) {
       // Emit a run-log event so the failure is visible in the run timeline,
       // consistent with what the inner catch block does for adapter failures.
@@ -2371,6 +2377,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             return null;
           });
           setupRetryScheduled = retry?.outcome === "scheduled";
+          databaseWaitScheduled = setupRetryScheduled
+            && livenessRun.errorCode === DATABASE_UNAVAILABLE_CODE;
           storageWait = retry;
           storageWaitScheduled = livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE
             && (retry?.outcome === "scheduled" || retry?.outcome === "retry_exhausted");
@@ -2382,7 +2390,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         broadcastSetupRun = (await getRun(livenessRun.id).catch(() => null)) ?? livenessRun;
       }
       await releaseIssueExecutionAndPromote(livenessRun, {
-        suppressImmediateRecovery: storageWaitScheduled || nativePreDispatchRetryScheduled ||
+        suppressImmediateRecovery: databaseWaitScheduled || storageWaitScheduled || nativePreDispatchRetryScheduled ||
           readNonEmptyString(
             parseObject(livenessRun.contextSnapshot).goalControlRequestId,
           ) !== null ||
@@ -2422,7 +2430,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // path owned the terminal transition. If another path already finalized
     // the run, keep that terminal outcome authoritative.
     if (setupFailureWrite.updated) {
-      await finalizeAgentStatus(run.agentId, "failed", message, {
+      await finalizeAgentStatus(run.agentId, databaseWaitScheduled ? "interrupted" : "failed", message, {
         wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
         // Low-trust admission failures are task/principal preconditions,
         // not evidence that the immutable endpoint agent is unhealthy.

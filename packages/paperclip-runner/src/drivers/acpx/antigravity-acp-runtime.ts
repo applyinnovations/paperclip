@@ -2,6 +2,7 @@ import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_pr
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { AcpPermissionRequest, AcpRuntimeTurnResult } from "acpx/runtime";
+import { redactPaperclipSemanticValue } from "../../semantic-tools/redaction.js";
 import { createProviderFailure } from "../provider-failure.js";
 import { acpRuntimeEventFromValidatedSessionUpdate } from "./acp-session-update-event.js";
 import {
@@ -11,10 +12,10 @@ import {
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
 import { neutralizeAntigravityNativeCommands } from "./antigravity-native-commands.js";
 import { ANTIGRAVITY_PAPERCLIP_MCP_SERVER, antigravityPlanModeAllows } from "./antigravity-plan-mode.js";
-import { createAntigravityQuotaReader } from "./antigravity-quota.js";
+import { createAntigravityQuotaReader, geminiRefusalRetrySeconds } from "./antigravity-quota.js";
 import { retireAntigravityProcess } from "./antigravity-process.js";
 import { trackAntigravityProcessLineage, type ProcessTableRead } from "./antigravity-process-lineage.js";
-import { ANTIGRAVITY_CLI_AGENT_NAME, antigravitySelections, classifyAntigravityRefusalText } from "./antigravity-swarm-guard.js";
+import { ANTIGRAVITY_CLI_AGENT_NAME, antigravitySelections, classifyAntigravityRefusalText, trailingAntigravityWarning } from "./antigravity-swarm-guard.js";
 import { ANTIGRAVITY_RUNTIME_VERSION } from "./generated-profiles.js";
 import { awaitVerifiedAcpxProviderOwnership } from "./installation-integrity.js";
 import type { AcpxModelStatus } from "./model-verification.js";
@@ -460,15 +461,23 @@ export async function openAntigravityAcpRuntime(
   const runTurn = async (input: AcpxRuntimeTurnInput, events: AntigravityAcpEventQueue, started: () => void): Promise<AcpRuntimeTurnResult> => {
     let cancelled = false;
     let wake: (() => void) | null = null;
-    active!.cancel = async () => { cancelled = true; connection.notify("session/cancel", { sessionId }); wake?.(); };
+    const quotaAbort = new AbortController();
+    active!.cancel = async () => {
+      cancelled = true;
+      quotaAbort.abort();
+      connection.notify("session/cancel", { sessionId });
+      wake?.();
+    };
     status.lastRequestId = input.requestId;
     let transcript = "";
+    let sawTool = false;
     let streamedUsage: Json | null = null;
     onModeDrift = () => { wake?.(); };
 
     updateListener = params => {
       if (params.sessionId !== sessionId) return;
       const update = jsonRecord(params.update);
+      if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") sawTool = true;
       const event = acpRuntimeEventFromValidatedSessionUpdate({ method: "session/update", params });
       if (!event) return;
       if (update.sessionUpdate === "usage_update") {
@@ -577,6 +586,12 @@ export async function openAntigravityAcpRuntime(
       if (cancelled || stopReason === "cancelled") return { status: "cancelled", stopReason: "cancelled" };
       const refusal = classifyAntigravityRefusalText(transcript);
       if (refusal) {
+        if (refusal.kind !== "authentication" && refusal.retryAfterSeconds === undefined) {
+          // Use the admitted session's bounded reader. Usage failures must preserve the original refusal.
+          const snapshot = await quota.read(quotaAbort.signal).catch(() => null);
+          if (cancelled) return { status: "cancelled", stopReason: "cancelled" };
+          refusal.retryAfterSeconds = geminiRefusalRetrySeconds(snapshot);
+        }
         input.onTerminalSessionFailure?.({
           category: refusal.kind === "authentication" ? "access" : "limit",
           title: refusal.message,
@@ -588,6 +603,12 @@ export async function openAntigravityAcpRuntime(
           },
         });
         return { status: "failed", error: { code: refusal.kind === "authentication" ? "ANTIGRAVITY_AUTH_REQUIRED" : "ANTIGRAVITY_PROVIDER_REFUSED", message: refusal.message, retryable: false } };
+      }
+      const warning = !sawTool && trailingAntigravityWarning(transcript);
+      if (warning) {
+        const safe = String(redactPaperclipSemanticValue(warning))
+          .replace(/\S+@\S+|https?:\/\/\S+|\b(?:token|password|secret|api[_-]?key)\s*[:=]\s*\S+/gi, "[REDACTED]");
+        events.push({ type: "status", tag: "antigravity_unknown_warning", text: safe });
       }
       return { status: "completed", stopReason };
     } catch (error) {

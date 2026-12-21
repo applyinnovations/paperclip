@@ -437,6 +437,7 @@ import {
   isCloudTrialWorkGateExemptOriginKind,
 } from "../services/cloud-trial-inference.js";
 import { shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
+import { agentCommentWakeHeldByIssueBlock } from "../services/issue-comment-wake-hold.js";
 import { agentTaskWorkspaceHoldRefusesStart } from "../services/remote-workspace-writer-hold.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import {
@@ -946,7 +947,9 @@ async function auditAgentIssueCommentAttributionSpoof(input: {
   });
 }
 
-async function sanitizeIssueCreateAttribution<T extends object>(
+async function sanitizeIssueCreateAttribution<T extends {
+  status?: string; unblockDescriptor?: IssueUnblockDescriptor | null; blockedByIssueIds?: string[];
+}>(
   db: Db,
   req: Request,
   res: Response,
@@ -992,6 +995,13 @@ async function sanitizeIssueCreateAttribution<T extends object>(
       requestedValue: readNonEmptyString(sanitized.createdByUserId),
     });
     delete sanitized.createdByUserId;
+  }
+
+  // All three creation routes validate the same wait fields. An issue that
+  // does not exist yet cannot already have a pending interaction.
+  if (input.status === "blocked" && humanUnblockOwner(input.unblockDescriptor) &&
+      !(await hasOpenRequestedBlocker(db, companyId, input.blockedByIssueIds ?? []))) {
+    throw unprocessable("Creating a human wait requires unresolved blockedByIssueIds. Otherwise create the task first and use request_human_input.");
   }
 
   delete sanitized.responsibleUserId;
@@ -1257,6 +1267,19 @@ function hasScheduledMonitor(input: {
     return true;
   const policy = normalizeIssueExecutionPolicy(input.executionPolicy ?? null);
   return Boolean(policy?.monitor?.nextCheckAt);
+}
+
+function humanUnblockOwner(descriptor?: IssueUnblockDescriptor | null) {
+  return Boolean(descriptor && (descriptor.owner === "board" || "userId" in descriptor.owner));
+}
+
+async function hasOpenRequestedBlocker(db: Db, companyId: string, ids: string[]) {
+  if (!ids.length) return false;
+  const [blocker] = await db.select({ id: issueRows.id }).from(issueRows).where(and(
+    eq(issueRows.companyId, companyId), inArray(issueRows.id, ids),
+    notInArray(issueRows.status, ["done", "cancelled"]),
+  )).limit(1);
+  return Boolean(blocker);
 }
 
 function isSelfOwnedUnblockDescriptor(
@@ -17542,16 +17565,9 @@ export function issueRoutes(
       const workflowDescriptor =
         transition.workflowBlocked === true &&
         descriptor === transition.patch.unblockDescriptor;
-      if (descriptor && typeof descriptor === "object" && !workflowDescriptor) {
+      const agentHumanBlock = req.actor.type === "agent" && !workflowDescriptor && humanUnblockOwner(descriptor);
+      if (descriptor && typeof descriptor === "object" && !workflowDescriptor && !agentHumanBlock) {
         const owner = descriptor.owner;
-        if (
-          req.actor.type === "agent" &&
-          (owner === "board" || "userId" in owner)
-        ) {
-          throw forbidden(
-            "Agents may only name themselves as an unblock owner",
-          );
-        }
         if (owner !== "board" && "agentId" in owner) {
           const target = await db
             .select({ id: agents.id })
@@ -17600,31 +17616,19 @@ export function issueRoutes(
         existing.status !== "blocked" && updateFields.status === "blocked";
       // An agent that blocks itself (or rewrites its own block) must name what
       // will wake it, so a self-owned prose-only wait cannot age silently.
-      const agentSelfBlockWrite =
+      const agentBlockWrite =
         req.actor.type === "agent" &&
         nextStatus === "blocked" &&
         !workflowDescriptor &&
         (enteringBlocked || updateFields.unblockDescriptor !== undefined);
       // The workflow-built descriptor is itself the unblock path; only a
       // caller-requested block needs evidence that it can be unblocked.
-      if ((enteringBlocked && !workflowDescriptor) || agentSelfBlockWrite) {
+      if ((enteringBlocked && !workflowDescriptor) || agentBlockWrite) {
         const requestedBlockerIds = Array.isArray(req.body.blockedByIssueIds)
           ? [...new Set(req.body.blockedByIssueIds as string[])]
           : null;
         const hasUnresolvedBlocker = requestedBlockerIds
-          ? requestedBlockerIds.length > 0 &&
-            (await db
-              .select({ id: issueRows.id })
-              .from(issueRows)
-              .where(
-                and(
-                  eq(issueRows.companyId, existing.companyId),
-                  inArray(issueRows.id, requestedBlockerIds),
-                  notInArray(issueRows.status, ["done", "cancelled"]),
-                ),
-              )
-              .limit(1)
-              .then((rows) => rows.length > 0))
+          ? await hasOpenRequestedBlocker(db, existing.companyId, requestedBlockerIds)
           : (await svc.getDependencyReadiness(existing.id))
               .unresolvedBlockerCount > 0;
         const [pendingInteraction, pendingApproval] = await Promise.all([
@@ -17637,11 +17641,16 @@ export function issueRoutes(
                 eq(issueThreadInteractions.issueId, existing.id),
                 eq(issueThreadInteractions.status, "pending"),
                 activeIssueInteractionCondition(),
+                agentHumanBlock ? and(
+                  isNull(issueThreadInteractions.addresseeAgentId),
+                  inArray(issueThreadInteractions.kind, ["ask_user_questions", "request_confirmation",
+                    "request_checkbox_confirmation", "request_item_verdicts"]),
+                ) : undefined,
               ),
             )
             .limit(1)
             .then((rows) => rows[0] ?? null),
-          db
+          agentHumanBlock ? null : db
             .select({ id: approvals.id })
             .from(issueApprovals)
             .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
@@ -17655,6 +17664,13 @@ export function issueRoutes(
             .limit(1)
             .then((rows) => rows[0] ?? null),
         ]);
+        if (agentHumanBlock) {
+          if (!hasUnresolvedBlocker && !pendingInteraction) {
+            throw unprocessable("A human wait requires a pending request_human_input interaction or unresolved blockedByIssueIds.");
+          }
+          // Evidence validates the wait but does not confer authority to assign a human.
+          throw forbidden("Agents may only name themselves as an unblock owner");
+        }
         if (
           enteringBlocked &&
           !workflowDescriptor &&
@@ -17670,7 +17686,7 @@ export function issueRoutes(
           return;
         }
         if (
-          agentSelfBlockWrite &&
+          agentBlockWrite &&
           !hasUnresolvedBlocker &&
           !pendingInteraction &&
           !pendingApproval &&
@@ -19589,7 +19605,9 @@ export function issueRoutes(
             !goalCommentSteered &&
             !claudeCodeBlocksCommentWake &&
             shouldWakeAssigneeForComment &&
-            !(await assigneeWakeHeldByWorkspace(assigneeId))
+            !(await assigneeWakeHeldByWorkspace(assigneeId)) &&
+            !(await agentCommentWakeHeldByIssueBlock({ actorType: actor.actorType, resumeRequested: resumeRequested === true,
+              issue, recoveryActions: recoveryActionsSvc, issues: svc }))
           ) {
             addWakeup(assigneeId, {
               source: "automation",
@@ -23601,7 +23619,9 @@ export function issueRoutes(
           !goalCommentSteered &&
           !claudeCodeBlocksCommentWake &&
           shouldWakeAssigneeForComment &&
-          !wakeHeldByWorkspace
+          !wakeHeldByWorkspace &&
+          !(await agentCommentWakeHeldByIssueBlock({ actorType: actor.actorType, resumeRequested: resumeRequested === true,
+            issue: wakeIssueSnapshot, recoveryActions: recoveryActionsSvc, issues: svc }))
         ) {
           if (reopened) {
             addWakeup(assigneeId, {

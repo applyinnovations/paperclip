@@ -1,6 +1,6 @@
 # Blocked roots name their wake target: `unblockDescriptor.wakeTarget`, prose-only self-wait guard, and dead-root metrics
 
-- Branch: `APP-6686-build-unblockdescriptor-wake-targets-prose-wait-guard-and-dead-root-metrics-paperclip`, `fix/qualification-f415a7f` ([#431](https://github.com/applyinnovations/paperclip/pull/431))
+- Branch: `APP-6686-build-unblockdescriptor-wake-targets-prose-wait-guard-and-dead-root-metrics-paperclip`, `fix/qualification-f415a7f` ([#431](https://github.com/applyinnovations/paperclip/pull/431)), `APP-8009-build-eliminate-orphaned-failed-run-blocked-roots-false-blockingtreelive-true-on-0-blocker-roots-stuck-user-ass` ([PR for APP-8009](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+head%3AAPP-8009-build-eliminate-orphaned-failed-run-blocked-roots-false-blockingtreelive-true-on-0-blocker-roots-stuck-user-ass))
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: upstream-pr — generic blocked-issue liveness behaviour with no deployment knowledge; additive optional field in an existing jsonb column
 
@@ -26,7 +26,7 @@ ever wake it, and the issue aged silently.
   or wake target, and a routine target that is not active in the company.
   Board/user writes and system paths are unchanged.
 - `blockerAttention` gains `hasWakeTarget` and `wakeTargetKind`;
-  `blockingTreeLive` is unchanged.
+  A root with no open edges requires running work, a scheduled retry or a future monitor for live coverage.
 - New gauges `paperclip_blocked_roots_without_wake_target` and
   `paperclip_blocked_roots_without_wake_target_oldest_seconds`
   (`company_id`, `company`) from one extra query in the cached snapshot, plus a
@@ -39,6 +39,20 @@ discovery and API search now render the input schema so that this transform
 cannot break the tool catalog. The issue detail fixture includes both
 `hasWakeTarget` and `wakeTargetKind`. The CI test map covers the catalog
 and the exact response when the corresponding sources change.
+
+## Blocked roots without a recovery path
+
+The stranded assignment worker also checks blocked agent tasks. It records a
+source-scoped recovery action for an orphaned failed run and requests one
+repair from the assignee for a week-old wait without a target. The existing
+graph worker returns user-assigned dependents to todo after the last blocker
+finishes and its workspace is ready. Both paths recheck holds under lock.
+
+An agent create or PATCH naming a human without a pending human request
+or open dependency gets 422. Evidence does not grant permission to name another unblock owner.
+The wake-less gauge excludes active and escalated holds for every owner.
+These checks need the server's transaction, admission and attention queries.
+No plugin hook controls them. No migration is required.
 
 ## Footprint
 

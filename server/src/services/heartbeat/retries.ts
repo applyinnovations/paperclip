@@ -51,6 +51,7 @@ import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY } fro
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitFor, environmentProviderWaitRetry } from "../environment-provider-wait.js";
 import { recordEnvironmentProviderWaitDecision } from "../environment-provider-wait-metrics.js";
+import { DATABASE_UNAVAILABLE_WAIT_KEY, DATABASE_UNAVAILABLE_WAIT_RETRY_REASON, databaseUnavailableExhaustedEventMessage, databaseUnavailableRetryBudgetSpent, databaseUnavailableWaitFor, recordDatabaseUnavailableWaitDecision, withDatabaseUnavailableWaitRetry } from "../database-unavailable-wait.js";
 import { sandboxLostRetryBudgetSpent, withSandboxLostRetry } from "./sandbox-lost-retry.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -206,7 +207,7 @@ export function failedRunRetryBudgetSpent(run: Parameters<typeof executionFailur
   // A restart or replacement is not a failure: only its own bound applies
   // (the same lane choice as scheduleBoundedRetryForRun).
   if (usesServerRestartLane(run)) return serverRestartBudgetSpent(run, now);
-  return sandboxLostRetryBudgetSpent(run) ?? (run.errorCode === RUNNER_REVISION_MISMATCH_CODE
+  return databaseUnavailableRetryBudgetSpent(run, now) ?? sandboxLostRetryBudgetSpent(run) ?? (run.errorCode === RUNNER_REVISION_MISMATCH_CODE
     ? executionRetryAttemptCount(run, RUNNER_REVISION_WAIT_RETRY_REASON) >= RUNNER_REVISION_MISMATCH_RETRY.maxAttempts
     : run.errorCode === STORAGE_UNAVAILABLE_CODE
       ? executionRetryAttemptCount(run, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON) >= STORAGE_UNAVAILABLE_RETRY.maxAttempts
@@ -556,6 +557,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       if (providerWait) opts = { ...providerWait, ...opts };
     }
     opts = withSandboxLostRetry(run, opts);
+    opts = withDatabaseUnavailableWaitRetry(run, opts);
     if (await failedRunWorkspaceHoldRefusesStart(db, run, (opts?.now ?? new Date()).getTime())) {
       return { outcome: "not_scheduled" as const, reason: REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
         errorCode: REMOTE_WORKSPACE_WRITER_PENDING_CODE, issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
@@ -679,16 +681,22 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         eventType: "lifecycle",
         stream: "system",
         level: "warn",
-        message: `Bounded retry exhausted after ${consumedAttempts} scheduled attempts; no further automatic retry will be queued`,
+        message: retryReason === DATABASE_UNAVAILABLE_WAIT_RETRY_REASON
+          ? databaseUnavailableExhaustedEventMessage(consumedAttempts)
+          : `Bounded retry exhausted after ${consumedAttempts} scheduled attempts; no further automatic retry will be queued`,
         payload: exhaustion,
         retryExhaustion: exhaustion,
       });
       if (retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) {
         recordEnvironmentProviderWaitDecision("exhausted", run, { attempt: consumedAttempts, maxAttempts });
       }
+      if (retryReason === DATABASE_UNAVAILABLE_WAIT_RETRY_REASON) {
+        recordDatabaseUnavailableWaitDecision("exhausted", run, { attempt: consumedAttempts, maxAttempts });
+      }
       // An answered interaction whose preparation wait ran out gets the same handoff as an exhausted interaction retry.
       if (retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON || ((retryReason === STORAGE_UNAVAILABLE_WAIT_RETRY_REASON
-          || retryReason === WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason)
+          || retryReason === WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason
+          || retryReason === DATABASE_UNAVAILABLE_WAIT_RETRY_REASON)
           && isResolvedInteractionContinuationWakeContext(run.contextSnapshot))) {
         await escalatePlanApprovalResumeFailureNeedsAttention({
           run,
@@ -841,6 +849,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         ...(retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
           ? { [ENVIRONMENT_PROVIDER_WAIT_KEY]: environmentProviderWaitFor(run, now) }
           : {}),
+        ...(retryReason === DATABASE_UNAVAILABLE_WAIT_RETRY_REASON
+          ? { [DATABASE_UNAVAILABLE_WAIT_KEY]: databaseUnavailableWaitFor(run, now) }
+          : {}),
         ...(retryReason === WORKSPACE_BUSY_RETRY_REASON
           ? {
               failureRetriesBeforeWorkspaceWait:
@@ -892,6 +903,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     delete retryContextSnapshot.shadowedSkills;
     delete retryContextSnapshot.retryWorkspaceRefusal;
     if (retryReason !== ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) delete retryContextSnapshot[ENVIRONMENT_PROVIDER_WAIT_KEY];
+    if (retryReason !== DATABASE_UNAVAILABLE_WAIT_RETRY_REASON) delete retryContextSnapshot[DATABASE_UNAVAILABLE_WAIT_KEY];
     const responsibleUserId = await resolveResponsibleUserIdForRunContext(
       run,
       retryContextSnapshot,
@@ -1514,12 +1526,22 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         delayMs: schedule.delayMs,
       });
     }
+    if (retryReason === DATABASE_UNAVAILABLE_WAIT_RETRY_REASON) {
+      recordDatabaseUnavailableWaitDecision("requeued", run, {
+        retryRunId: retryRun.id,
+        attempt: schedule.attempt,
+        maxAttempts: schedule.maxAttempts,
+        delayMs: schedule.delayMs,
+      });
+    }
 
     await appendRunEvent(run, {
       eventType: "lifecycle",
       stream: "system",
       level: "warn",
-      message: `Scheduled bounded retry ${schedule.attempt}/${schedule.maxAttempts} for ${schedule.dueAt.toISOString()}`,
+      message: retryReason === DATABASE_UNAVAILABLE_WAIT_RETRY_REASON
+        ? `Scheduled database-unavailable wait retry ${schedule.attempt}/${schedule.maxAttempts} for ${schedule.dueAt.toISOString()}`
+        : `Scheduled bounded retry ${schedule.attempt}/${schedule.maxAttempts} for ${schedule.dueAt.toISOString()}`,
       payload: {
         retryRunId: retryRun.id,
         retryReason,

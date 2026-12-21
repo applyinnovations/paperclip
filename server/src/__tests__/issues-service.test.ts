@@ -26,6 +26,7 @@ import {
   issueThreadInteractions,
   issueWorkProducts,
   issues,
+  nativeRunFinalizations,
   projectWorkspaces,
   projectAccessMembers,
   projects,
@@ -4620,6 +4621,8 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(nativeRunFinalizations);
+    await db.delete(issueRecoveryActions);
     await db.delete(issueComments);
     await db.delete(issueRelations);
     await db.delete(issueInboxArchives);
@@ -5235,9 +5238,9 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
 
   it.each([
     ["covered", "succeeded", true],
-    ["foreign-run", "succeeded", false],
+    ["foreign-run", "running", false],
     ["unfinished", "succeeded", false],
-    ["failed-finalize", "succeeded", false],
+    ["failed-finalize", "running", false],
     ["late-finish", "running", false],
     ["later-operation", "running", false],
     ["late-finish", "succeeded", true],
@@ -5248,7 +5251,7 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
       const runId = randomUUID(), foreignRunId = randomUUID();
       await db.insert(heartbeatRuns).values([
         { id: runId, companyId: f.companyId, agentId: f.assigneeAgentId, status: runStatus },
-        { id: foreignRunId, companyId: f.companyId, agentId: f.assigneeAgentId, status: "succeeded" },
+        { id: foreignRunId, companyId: f.companyId, agentId: f.assigneeAgentId, status: kind === "foreign-run" ? runStatus : "succeeded" },
       ]);
       const started = new Date("2026-05-23T22:00:00.000Z");
       const finished = new Date("2026-05-23T22:00:02.000Z");
@@ -5342,6 +5345,226 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
       createdAt: new Date("2026-05-23T22:00:00.002Z") });
     await expect(runWorkspaceIsFinalized(db, f.companyId, f.executionWorkspaceId, runId)).resolves.toBe(false);
   });
+
+  it("keeps pending_finalize while a done blocker has an active non-terminal run", async () => {
+    const liveFixture = await seedSharedWorkspaceDependency();
+    const liveRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: liveRunId,
+      companyId: liveFixture.companyId,
+      agentId: liveFixture.assigneeAgentId,
+      issueId: liveFixture.blockerId,
+      status: "running",
+    });
+    await db.insert(workspaceOperations).values({
+      companyId: liveFixture.companyId,
+      executionWorkspaceId: liveFixture.executionWorkspaceId,
+      issueId: liveFixture.blockerId,
+      heartbeatRunId: liveRunId,
+      phase: "worktree_prepare",
+      status: "succeeded",
+      startedAt: new Date("2026-12-08T10:00:00.000Z"),
+      finishedAt: new Date("2026-12-08T10:00:05.000Z"),
+    });
+    // Non-mutating workspace_config_freshness after worktree_prepare must not mask the active barrier.
+    await db.insert(workspaceOperations).values({
+      companyId: liveFixture.companyId,
+      executionWorkspaceId: liveFixture.executionWorkspaceId,
+      issueId: liveFixture.blockerId,
+      heartbeatRunId: liveRunId,
+      phase: "workspace_config_freshness",
+      status: "succeeded",
+      startedAt: new Date("2026-12-08T10:00:10.000Z"),
+      finishedAt: new Date("2026-12-08T10:00:11.000Z"),
+    });
+    await expect(svc.getDependencyReadiness(liveFixture.dependentId)).resolves.toMatchObject({
+      isDependencyReady: false,
+      pendingFinalizeBlockerIssueIds: [liveFixture.blockerId],
+    });
+    await expect(
+      listUnfinalizedExecutionWorkspaceIds(db, liveFixture.companyId, [liveFixture.executionWorkspaceId]),
+    ).resolves.toEqual(new Set([liveFixture.executionWorkspaceId]));
+  });
+
+  it("keeps pending_finalize while a done blocker has an active native_run_finalizations obligation", async () => {
+    const nativeFixture = await seedSharedWorkspaceDependency();
+    const nativeRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: nativeRunId,
+      companyId: nativeFixture.companyId,
+      agentId: nativeFixture.assigneeAgentId,
+      issueId: nativeFixture.blockerId,
+      nativeIssueId: nativeFixture.blockerId,
+      runtimeMode: "native",
+      status: "succeeded",
+    });
+    await db.insert(nativeRunFinalizations).values({
+      runId: nativeRunId,
+      companyId: nativeFixture.companyId,
+      issueId: nativeFixture.blockerId,
+      phase: "workspace_finalizing",
+    });
+    await db.insert(workspaceOperations).values({
+      companyId: nativeFixture.companyId,
+      executionWorkspaceId: nativeFixture.executionWorkspaceId,
+      issueId: nativeFixture.blockerId,
+      heartbeatRunId: nativeRunId,
+      phase: "workspace_finalize",
+      status: "failed",
+      startedAt: new Date("2026-12-08T10:00:00.000Z"),
+      finishedAt: new Date("2026-12-08T10:00:05.000Z"),
+    });
+    await expect(svc.getDependencyReadiness(nativeFixture.dependentId)).resolves.toMatchObject({
+      isDependencyReady: false,
+      pendingFinalizeBlockerIssueIds: [nativeFixture.blockerId],
+    });
+    await expect(
+      listUnfinalizedExecutionWorkspaceIds(db, nativeFixture.companyId, [nativeFixture.executionWorkspaceId]),
+    ).resolves.toEqual(new Set([nativeFixture.executionWorkspaceId]));
+
+    // Once native finalization reaches terminal_failure, the barrier clears.
+    await db.update(nativeRunFinalizations)
+      .set({ phase: "terminal_failure" })
+      .where(eq(nativeRunFinalizations.runId, nativeRunId));
+    await expect(svc.getDependencyReadiness(nativeFixture.dependentId)).resolves.toMatchObject({
+      isDependencyReady: true,
+      pendingFinalizeBlockerIssueIds: [],
+    });
+  });
+
+  it("keeps pending_finalize while a done blocker has an active workspace recovery action and clears when exhausted", async () => {
+    const recoveryFixture = await seedSharedWorkspaceDependency();
+    const recoveryRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: recoveryRunId,
+      companyId: recoveryFixture.companyId,
+      agentId: recoveryFixture.assigneeAgentId,
+      issueId: recoveryFixture.blockerId,
+      status: "failed",
+    });
+    await db.insert(workspaceOperations).values({
+      companyId: recoveryFixture.companyId,
+      executionWorkspaceId: recoveryFixture.executionWorkspaceId,
+      issueId: recoveryFixture.blockerId,
+      heartbeatRunId: recoveryRunId,
+      phase: "workspace_finalize",
+      status: "failed",
+      startedAt: new Date("2026-12-08T10:00:00.000Z"),
+      finishedAt: new Date("2026-12-08T10:00:05.000Z"),
+    });
+    const [recoveryAction] = await db.insert(issueRecoveryActions).values({
+      companyId: recoveryFixture.companyId,
+      sourceIssueId: recoveryFixture.blockerId,
+      kind: "workspace_recovery",
+      status: "active",
+      ownerType: "system",
+      cause: "native_workspace_sync_out_retry_exhausted",
+      fingerprint: `ws-recovery:${recoveryRunId}`,
+      nextAction: "Recover saved files",
+      evidence: {
+        runId: recoveryRunId,
+        systemRecovery: {
+          schema: "paperclip.system-recovery.v1",
+          policyVersion: 1,
+          sourceRunId: recoveryRunId,
+          state: "scheduled",
+        },
+        workspaceRecovery: {
+          schema: "paperclip.workspace-recovery.v1",
+          runId: recoveryRunId,
+          status: "queued",
+        },
+      },
+    }).returning();
+    await expect(svc.getDependencyReadiness(recoveryFixture.dependentId)).resolves.toMatchObject({
+      isDependencyReady: false,
+      pendingFinalizeBlockerIssueIds: [recoveryFixture.blockerId],
+    });
+    await expect(
+      listUnfinalizedExecutionWorkspaceIds(db, recoveryFixture.companyId, [recoveryFixture.executionWorkspaceId]),
+    ).resolves.toEqual(new Set([recoveryFixture.executionWorkspaceId]));
+
+    // Once workspace recovery exhausts, dependents are no longer trapped forever.
+    await db.update(issueRecoveryActions).set({
+      evidence: {
+        runId: recoveryRunId,
+        systemRecovery: {
+          schema: "paperclip.system-recovery.v1",
+          policyVersion: 1,
+          sourceRunId: recoveryRunId,
+          state: "exhausted",
+        },
+        workspaceRecovery: {
+          schema: "paperclip.workspace-recovery.v1",
+          runId: recoveryRunId,
+          status: "blocked",
+        },
+      },
+    }).where(eq(issueRecoveryActions.id, recoveryAction.id));
+    await expect(svc.getDependencyReadiness(recoveryFixture.dependentId)).resolves.toMatchObject({
+      isDependencyReady: true,
+      pendingFinalizeBlockerIssueIds: [],
+    });
+  });
+
+  it.each([
+    ["archived workspace after failed finalize", "archived", "running", "workspace_finalize", "failed"],
+    ["cleanup_failed workspace after worktree_prepare", "cleanup_failed", "running", "worktree_prepare", "succeeded"],
+    ["failed finalize on terminal run with no active recovery", "active", "succeeded", "workspace_finalize", "failed"],
+    ["skipped finalize on terminal run with no active recovery", "active", "failed", "workspace_finalize", "skipped"],
+    ["stale running finalize on terminal run with no active recovery", "active", "succeeded", "workspace_finalize", "running"],
+    ["worktree_prepare on terminal run that never reached finalize", "active", "succeeded", "worktree_prepare", "succeeded"],
+    ["non-mutating workspace_config_freshness on terminal run", "active", "succeeded", "workspace_config_freshness", "succeeded"],
+    ["non-mutating workspace_config_freshness on live run", "active", "running", "workspace_config_freshness", "succeeded"],
+  ] as const)(
+    "clears pending_finalize barrier when unfinalizable or non-mutating: %s",
+    async (_label, workspaceStatus, runStatus, phase, opStatus) => {
+      const f = await seedSharedWorkspaceDependency();
+      const runId = randomUUID();
+      await db.update(executionWorkspaces)
+        .set({
+          status: workspaceStatus,
+          closedAt: workspaceStatus === "active" ? null : new Date("2026-12-08T12:00:00.000Z"),
+        })
+        .where(eq(executionWorkspaces.id, f.executionWorkspaceId));
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId: f.companyId,
+        agentId: f.assigneeAgentId,
+        issueId: f.blockerId,
+        status: runStatus,
+      });
+      await db.insert(workspaceOperations).values({
+        companyId: f.companyId,
+        executionWorkspaceId: f.executionWorkspaceId,
+        issueId: f.blockerId,
+        heartbeatRunId: runId,
+        phase,
+        status: opStatus,
+        startedAt: new Date("2026-12-08T11:00:00.000Z"),
+        finishedAt: opStatus === "running" ? null : new Date("2026-12-08T11:00:05.000Z"),
+      });
+
+      await expect(svc.getDependencyReadiness(f.dependentId)).resolves.toMatchObject({
+        isDependencyReady: true,
+        allBlockersDone: true,
+        pendingFinalizeBlockerIssueIds: [],
+        unresolvedBlockerIssueIds: [],
+      });
+      await expect(svc.listWakeableBlockedDependents(f.blockerId)).resolves.toEqual([
+        expect.objectContaining({
+          id: f.dependentId,
+          blockerIssueIds: [f.blockerId],
+        }),
+      ]);
+      await expect(
+        listUnfinalizedExecutionWorkspaceIds(db, f.companyId, [f.executionWorkspaceId]),
+      ).resolves.toEqual(new Set());
+      const listed = (await svc.list(f.companyId, { status: "blocked" }) as IssueListRow[])
+        .find((issue) => issue.id === f.dependentId);
+      expect(listed?.blockerAttention?.pendingFinalizeBlockerIssueIds ?? []).toEqual([]);
+    },
+  );
 
   it("reports dependency readiness for blocked issue chains", async () => {
     const companyId = randomUUID();

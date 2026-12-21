@@ -3,6 +3,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { Registry } from "@prometheus-io/client";
 import { eq } from "drizzle-orm";
 import {
+  activityLog,
+  agentWakeupRequests,
   agents,
   companies,
   createDb,
@@ -24,6 +26,7 @@ import {
   collectDispositionRepairSourceState,
   readDispositionRepairDurableWaitingState,
 } from "../services/recovery/disposition-repair.js";
+import { recoveryService } from "../services/recovery/service.js";
 import { issueService } from "../services/issues.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -99,6 +102,8 @@ describeEmbeddedPostgres("blocked root wake targets", () => {
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(activityLog);
+    await db.delete(agentWakeupRequests);
     await db.delete(issueThreadInteractions);
     await db.delete(issueRecoveryActions);
     await db.delete(issueRelations);
@@ -162,6 +167,101 @@ describeEmbeddedPostgres("blocked root wake targets", () => {
     return rows.find((row) => row.company_id === companyId)!;
   }
 
+  it("tracks a failed blocked root once and leaves real waits alone", async () => {
+    const { companyId, agentId, blockedRoot } = await seedCompany();
+    const orphan = await blockedRoot({ descriptor: null });
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", status: "queued",
+      payload: { issueId: orphan.id }, requestedAt: hoursAgo(4) });
+    const external = await blockedRoot({ descriptor: { owner: { agentId }, action: "Wait on org/repo#21" } });
+    const monitored = await blockedRoot({ monitorNextCheckAt: hoursAgo(-1) });
+    const dependent = await blockedRoot();
+    const retrying = await blockedRoot();
+    await db.insert(issueRelations).values({ companyId, issueId: external.id, relatedIssueId: dependent.id, type: "blocks" });
+    for (const root of [orphan, external, monitored, dependent, retrying]) {
+      await db.insert(heartbeatRuns).values({
+        companyId, agentId, issueId: root.id, status: "failed", createdAt: hoursAgo(3), finishedAt: hoursAgo(2),
+      });
+    }
+    await db.insert(heartbeatRuns).values({
+      companyId, agentId, issueId: retrying.id, status: "scheduled_retry", scheduledRetryAt: hoursAgo(-1),
+    });
+    const recovery = recoveryService(db, { enqueueWakeup: vi.fn() });
+    await Promise.all([1, 2].map(() => recovery.reconcileStrandedAssignedIssues({ companyId, skipRelatedRecovery: true })));
+    await recovery.reconcileActiveRecoveryActions({ companyId });
+    expect(await db.select().from(issueRecoveryActions)).toMatchObject([
+      { sourceIssueId: orphan.id, status: "active", kind: "stranded_assigned_issue" },
+    ]);
+  });
+
+  it("requests one repair for a week-old prose wait and skips fresh waits", async () => {
+    const { companyId, agentId, blockedRoot } = await seedCompany();
+    const legacy = await blockedRoot({ blockedHoursAgo: 170, descriptor: { owner: "board", action: "Decide" } });
+    await blockedRoot({ blockedHoursAgo: 167 });
+    const enqueueWakeup = vi.fn(async () => {
+      const [run] = await db.insert(heartbeatRuns).values({
+        companyId, agentId, issueId: legacy.id, status: "succeeded",
+      }).returning();
+      return run!;
+    });
+    const recovery = recoveryService(db, { enqueueWakeup });
+    for (let i = 0; i < 2; i++) await recovery.reconcileStrandedAssignedIssues({ companyId, skipRelatedRecovery: true });
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+    expect(enqueueWakeup).toHaveBeenCalledWith(agentId, expect.objectContaining({
+      payload: expect.objectContaining({ issueId: legacy.id }),
+    }));
+  });
+
+  it("returns user work to todo only after the final dependency finishes, except during recovery", async () => {
+    const { companyId, blockedRoot } = await seedCompany();
+    const user = { assigneeAgentId: null, assigneeUserId: "board-user", descriptor: null };
+    const ready = await blockedRoot(user);
+    const held = await blockedRoot(user);
+    const first = await blockedRoot({ status: "done" });
+    const last = await blockedRoot({ status: "todo" });
+    for (const root of [ready, held]) {
+      for (const blocker of [first, last]) {
+        await db.insert(issueRelations).values({ companyId, issueId: blocker.id, relatedIssueId: root.id, type: "blocks" });
+      }
+    }
+    await db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId: held.id, kind: "stranded_assigned_issue", status: "active",
+      ownerType: "agent", cause: "stranded_assigned_issue", fingerprint: "held", nextAction: "Repair",
+    });
+    const enqueueWakeup = vi.fn();
+    const recovery = recoveryService(db, { enqueueWakeup });
+    const status = async (id: string) => (await db.select().from(issues).where(eq(issues.id, id)))[0]?.status;
+    await recovery.reconcileResolvedDependencyWakeBackstop({ companyId, blockerIssueId: first.id });
+    expect(await status(ready.id)).toBe("blocked");
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, last.id));
+    for (let i = 0; i < 2; i++) await recovery.reconcileResolvedDependencyWakeBackstop({ companyId, blockerIssueId: last.id });
+    expect(await status(ready.id)).toBe("todo");
+    expect(await status(held.id)).toBe("blocked");
+    expect(enqueueWakeup).not.toHaveBeenCalled();
+    expect(await db.select().from(activityLog).where(eq(activityLog.entityId, ready.id))).toMatchObject([
+      { action: "issue.updated", details: { status: "todo" } },
+    ]);
+  });
+
+  it("requires running work, a retry or a monitor for zero-edge coverage", async () => {
+    const { companyId, agentId, blockedRoot } = await seedCompany();
+    const stale = await blockedRoot();
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", status: "queued",
+      payload: { issueId: stale.id }, requestedAt: hoursAgo(5) });
+    const monitored = await blockedRoot({ monitorNextCheckAt: hoursAgo(-1) });
+    const running = await blockedRoot();
+    const retry = await blockedRoot();
+    await db.insert(heartbeatRuns).values([
+      { companyId, agentId, issueId: running.id, status: "running" },
+      { companyId, agentId, issueId: retry.id, status: "scheduled_retry", scheduledRetryAt: hoursAgo(-1) },
+    ]);
+    const rows = await db.select().from(issues).where(eq(issues.companyId, companyId));
+    const { attention } = await issueService(db).listBlockerAttentionBatch(companyId, rows);
+    expect(attention.get(stale.id)).toMatchObject({ blockingTreeLive: false, state: "needs_attention" });
+    for (const root of [running, monitored, retry]) {
+      expect(attention.get(root.id)).toMatchObject({ blockingTreeLive: true, state: "covered" });
+    }
+  });
+
   it("counts only agent-owned prose-only roots blocked over 4h with nothing that will wake them", async () => {
     const { companyId, agentId, blockedRoot, routine } = await seedCompany();
     const own = { agentId };
@@ -203,6 +303,13 @@ describeEmbeddedPostgres("blocked root wake targets", () => {
       companyId, sourceIssueId: boardHeld.id, kind: "deliberate_wait_without_target", status: "active",
       ownerType: "board", cause: "deliberate_wait_without_target", fingerprint: "held", nextAction: "Decide",
     });
+    for (const ownerType of ["agent", "system"]) {
+      await db.insert(issueRecoveryActions).values({
+        companyId, sourceIssueId: (await blockedRoot()).id, kind: "stranded_assigned_issue",
+        status: ownerType === "agent" ? "active" : "escalated", ownerType,
+        cause: "stranded_assigned_issue", fingerprint: ownerType, nextAction: "Repair",
+      });
+    }
     const asking = await blockedRoot();
     await db.insert(issueThreadInteractions).values({
       companyId, issueId: asking.id, kind: "ask_user_questions", status: "pending",

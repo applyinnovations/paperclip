@@ -45,6 +45,19 @@ import fs from "node:fs/promises";
 import { detachNativeSessionsForRestart } from "../services/native-runtime/native-session-executor.js";
 
 import { createNativeRestartSuspensionHarness, deadController } from "./helpers/heartbeat-native-restart-suspension-harness.js";
+// Nix shells can supply getconf only on PATH. Keep the real /proc reads for
+// both the fixture and the live lease probes, using the same host tick rate.
+vi.mock("../vendor/paperclip-runner/live/linux-process-start.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../vendor/paperclip-runner/live/linux-process-start.js")>();
+  const { existsSync } = await import("node:fs");
+  if (process.platform !== "linux" || existsSync("/usr/bin/getconf") || existsSync("/bin/getconf")) return actual;
+  const { execFileSync } = await import("node:child_process");
+  const clockTicksPerSecond = Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" }));
+  return {
+    readLinuxProcessStartedAt: (pid: number, options?: Parameters<typeof actual.readLinuxProcessStartedAt>[1]) =>
+      actual.readLinuxProcessStartedAt(pid, { clockTicksPerSecond, ...options }),
+  };
+});
 
 const preparationFault = vi.hoisted(() => ({
   current: null as null | { runId: string; phase: string; act: () => Promise<void> },

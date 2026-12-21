@@ -1835,16 +1835,22 @@ The queue and HTTP/2 callback bridges admit company skill detail and file reads,
 `GET /api/assets/{assetId}/content`, `GET /api/issues/{id}/diagnostics/wakes`,
 the read-only blocker views `GET /api/issues/{id}/diagnostics/blockers`,
 `GET /api/issues/{id}/diagnostics/subtree` and `GET /api/issues/{id}/dependencies`,
-`POST /api/issues/{id}/monitor/check-now`, and Record Databases routes
+`POST /api/issues/{id}/monitor/check-now`,
+`POST /api/issues/{id}/recovery-actions/resolve`, and Record Databases routes
 (`/api/companies/{companyId}/record-databases*`, `/api/companies/{companyId}/records*`,
 and `GET /api/issues/{id}/records`). Use the asset URL embedded in the
 task or record to read its file content. Use the skill files route with a `path` query
 parameter to read a referenced script or instruction file.
 
 Bridge admission does not grant resource access. The controller rechecks company,
-task and skill visibility, and monitor-management permission. Asset mutations,
-skill-file mutations, dependency writes (`POST /api/issues/{id}/dependencies`),
-approval decisions, the company attention queue and recovery-action resolution remain restricted.
+task and skill visibility, monitor-management permission, and recovery-resolution
+authority (`issue:mutate`, run ID, cross-issue influence cap, and board-only rules
+for `false_positive`, `cancelled`, workspace repair/base-ref, and controller-stop
+reconciliation). Asset mutations, skill-file mutations, dependency writes
+(`POST /api/issues/{id}/dependencies`), approval decisions, the company attention
+queue, and board-only recovery endpoints (`confirm-owner-gone`, `confirm-run-stopped`,
+`confirm-controller-stopped`, `resume-workspace-finalization`, `retry-workspace-export`,
+`recover-workspace`, `reconstruct-workspace`) remain restricted.
 
 **Record Databases.**
 

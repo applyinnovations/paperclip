@@ -9,7 +9,7 @@ vi.mock("./antigravity-installation.js", () => ({
   antigravityNativeDistributionSpec: () => ({ fixedArguments: ["acp"], expectedClosureSha256: "pinned" }),
 }));
 vi.mock("./installation-integrity.js", () => ({ verifyNativeAcpxInstallation: native.verify }));
-import { antigravityQuotaSnapshot, createAntigravityQuotaReader } from "./antigravity-quota.js";
+import { antigravityQuotaSnapshot, createAntigravityQuotaReader, geminiRefusalRetrySeconds } from "./antigravity-quota.js";
 
 const observed = "2026-12-14T06:00:00.000Z";
 const result = (...buckets: unknown[]) => ({
@@ -21,6 +21,19 @@ const weekly = { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.75
 const report = result(weekly);
 
 describe("Antigravity usage JSON", () => {
+  it("uses the earliest future exhausted Gemini reset and caps it at one week", () => {
+    const now = Date.parse(observed);
+    const snapshot = antigravityQuotaSnapshot(result(
+      { ...weekly, remaining_fraction: 0.001, reset_time: "2027-01-01T00:00:00Z" },
+      { id: "gemini-5h", window: "5h", reset_in_seconds: 120 },
+    ), observed)!;
+    expect(geminiRefusalRetrySeconds(snapshot, now)).toBe(7 * 86400);
+    snapshot.limitReached = { windowId: "google.gemini-5h", reason: "exhausted", resetsAt: null };
+    expect(geminiRefusalRetrySeconds(snapshot, now)).toBe(120);
+    expect(geminiRefusalRetrySeconds(snapshot, now + 120_000)).toBe(7 * 86400);
+    expect(geminiRefusalRetrySeconds(snapshot, Date.parse("2027-01-01T00:00:00Z"))).toBeUndefined();
+  });
+
   it("keeps both groups and periods separate, preserving true zero and missing resets", () => {
     const value = result({ ...weekly, reset_time: "2026-12-17T06:00:00Z" },
       { id: "gemini-5h", window: "5h", remaining_fraction: 0, reset_in_seconds: 120 });

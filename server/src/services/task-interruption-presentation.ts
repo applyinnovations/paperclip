@@ -1,5 +1,6 @@
 import { PROVIDER_ARTIFACT_WAIT_RETRY_REASON } from "./provider-artifact-wait.js";
 import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitMessage } from "./environment-provider-wait.js";
+import { DATABASE_UNAVAILABLE_WAIT_RETRY_REASON, databaseUnavailableWaitMessage } from "./database-unavailable-wait.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "./antigravity-swarm-refusal.js";
 import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavailable.js";
 import { AGENT_DIRECTORY_WAIT_RETRY_REASON, INTERRUPTED_PREPARATION_RETRY_REASON } from "./execution-recovery-attempt.js";
@@ -428,6 +429,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (run.status === "scheduled_retry" && run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON && !system)
     return { ...base, state: "working", canRetry: false, retryWait: { reason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
       message: environmentProviderWaitMessage(run.environmentProviderWaitName ?? null) } };
+  if (run.status === "scheduled_retry" && run.scheduledRetryReason === DATABASE_UNAVAILABLE_WAIT_RETRY_REASON && !system)
+    return { ...base, state: "working", canRetry: false, retryWait: { reason: DATABASE_UNAVAILABLE_WAIT_RETRY_REASON,
+      message: databaseUnavailableWaitMessage() } };
   if (run.status === "scheduled_retry" && resourceWaitRetryReasons.has(run.scheduledRetryReason ?? "") && !system)
     return { ...base, state: "working" };
   if (run.status === "scheduled_retry" && run.scheduledRetryReason === INTERRUPTED_PREPARATION_RETRY_REASON && !system

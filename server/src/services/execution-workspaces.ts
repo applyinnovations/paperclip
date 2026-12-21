@@ -3,6 +3,7 @@ import { ownTaskRepository, prepareTaskRepository } from "./task-repository-prep
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { PENDING_FOLDER_NOTICE_KEY } from "./heartbeat/unused-saved-settings.js";
 import { permittedHostFolder } from "./managed-sandbox-host-floor.js";
+import { notifyArchivedWorkspaceDependencyRecovery } from "./issue-recovery-notifications.js";
 import { effectiveProjectWorkspacePolicy } from "./project-workspace-provider.js";
 import {
   deriveProjectDefaultWorkspaceBinding,
@@ -49,6 +50,7 @@ import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { taskWorkspaceSelectionSchema, type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
 import { authorizationService, executionWorkspaceReadSqlCondition, projectReadSqlCondition, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import type { SQL } from "drizzle-orm";
+import { activeWorkspaceRecoveryActionSql } from "./workspace-recovery-obligation.js";
 import { nativeSessionProviderEvidence } from "./native-runtime/native-session-resume.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { notifyTerminalWorkspaceWork, TERMINAL_WORKSPACE_PLUGIN_HINT, TERMINAL_WORKSPACE_RETRY_MS, type TerminalWorkspaceTargets } from "./terminal-workspace-work.js";
@@ -1548,14 +1550,21 @@ async function inspectPendingTaskWorkspaceRecovery(
   input: { companyId: string; issueId: string; excludeRunId?: string },
   options?: { allowSupersededBootstrapRetry?: boolean },
 ): Promise<{ blocked: boolean; retireableBootstrapRunIds: string[] }> {
-  const rows = await tx.select({ finalization: nativeRunFinalizations, run: heartbeatRuns })
+  const rows = await tx.select({
+    finalization: nativeRunFinalizations, run: heartbeatRuns,
+    // APP-8128: an active workspace recovery action for the run still owns the workspace.
+    recoveryActive: sql<boolean>`${activeWorkspaceRecoveryActionSql(
+      sql`${nativeRunFinalizations.companyId}`, sql`${nativeRunFinalizations.issueId}`, sql`${nativeRunFinalizations.runId}`,
+    )}`,
+  })
     .from(nativeRunFinalizations).innerJoin(heartbeatRuns, and(
       eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId), eq(heartbeatRuns.id, nativeRunFinalizations.runId),
     )).where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.issueId),
-      input.excludeRunId ? ne(nativeRunFinalizations.runId, input.excludeRunId) : undefined));
+      input.excludeRunId ? ne(nativeRunFinalizations.runId, input.excludeRunId) : undefined))
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
   if (rows.length === 0) return { blocked: false, retireableBootstrapRunIds: [] };
   const allowSupersededBootstrapRetry = options?.allowSupersededBootstrapRetry === true;
-  if (rows.some(({ finalization, run }) => finalization.leaseOwner ||
+  if (rows.some(({ finalization, run, recoveryActive }) => finalization.leaseOwner || recoveryActive ||
       !["succeeded", "interrupted", "failed", "cancelled", "timed_out"].includes(run.status) ||
       (!["committed", "terminal_failure"].includes(finalization.phase)
         && !(allowSupersededBootstrapRetry
@@ -1563,10 +1572,16 @@ async function inspectPendingTaskWorkspaceRecovery(
           && hasSettledBootstrapNoWorkReceipt(finalization, run))))) {
     return { blocked: true, retireableBootstrapRunIds: [] };
   }
-  const runIds = rows.map(({ run }) => run.id);
+  // APP-8128: once nothing owns the workspace, only the task's latest settled
+  // finalization decides; a superseded run's lease or failed finalize never
+  // blocks. Superseded bootstrap retries stay so they can be retired.
+  const latestRunId = rows[0]!.run.id;
+  const decisive = rows.filter(({ finalization, run }) => run.id === latestRunId || finalization.phase === "retryable_failure");
+  const runIds = decisive.map(({ run }) => run.id);
   const [pendingLease] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
-    eq(environmentLeases.companyId, input.companyId), inArray(environmentLeases.heartbeatRunId, runIds),
+    eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, latestRunId),
     or(and(isNull(environmentLeases.releasedAt),
+        sql`${environmentLeases.status} not in ('released', 'expired', 'failed')`,
         sql`not coalesce(${environmentLeases.status} = 'retained'
           and ${environmentLeases.leasePolicy} = 'reuse_by_environment'
           and ${environmentLeases.cleanupStatus} = 'success', false)`),
@@ -1583,7 +1598,7 @@ async function inspectPendingTaskWorkspaceRecovery(
   for (const operation of operations) {
     if (operation.runId && !latest.has(operation.runId)) latest.set(operation.runId, operation.status);
   }
-  const bootstrapRunIds = rows.filter(({ finalization, run }) => {
+  const bootstrapRunIds = decisive.filter(({ finalization, run }) => {
     if (!hasSettledBootstrapNoWorkReceipt(finalization, run)) return false;
     const status = latest.get(run.id);
     if (finalization.phase === "terminal_failure") return status === "failed";
@@ -1591,14 +1606,14 @@ async function inspectPendingTaskWorkspaceRecovery(
   }).map(({ run }) => run.id);
   const providerEvidence = await nativeSessionProviderEvidence(tx, bootstrapRunIds);
   const noWorkFailures = new Set(bootstrapRunIds.filter(id => !providerEvidence.has(id)));
-  const blocked = rows.some(({ finalization, run }) => {
+  const blocked = decisive.some(({ finalization, run }) => {
     if (finalization.phase === "retryable_failure") return !noWorkFailures.has(run.id);
     const status = latest.get(run.id);
     if (status !== undefined) return status !== "succeeded" && !noWorkFailures.has(run.id);
     return finalization.phase === "terminal_failure" && finalization.resultId !== null;
   });
   if (blocked) return { blocked: true, retireableBootstrapRunIds: [] };
-  const retireableBootstrapRunIds = rows
+  const retireableBootstrapRunIds = decisive
     .filter(({ finalization, run }) => finalization.phase === "retryable_failure" && noWorkFailures.has(run.id))
     .map(({ run }) => run.id);
   return { blocked: false, retireableBootstrapRunIds };
@@ -4645,6 +4660,11 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
         // status, the terminal predicates, and the reopen-pending flag under the
         // lock, so it never archives a workspace that a reopen just restored.
         const archived = await withExecutionWorkspaceLifecycleLock(db, workspace.id, async (tx) => {
+          await notifyArchivedWorkspaceDependencyRecovery(tx, {
+            companyId: workspace.companyId,
+            workspaceId: workspace.id,
+            sourceIssueId: workspace.sourceIssueId,
+          });
           return tx
             .update(executionWorkspaces)
             .set({
@@ -5707,6 +5727,11 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
           bumpExecutionWorkspaceLifecycleGeneration(baseMetadata),
         );
         await measureRunPhase("workspace.notification", () => notifyTerminalWorkspaceWork(tx, `workspace:${input.id}`));
+        await notifyArchivedWorkspaceDependencyRecovery(tx, {
+          companyId: fresh.companyId,
+          workspaceId: input.id,
+          sourceIssueId: fresh.sourceIssueId,
+        });
         const archived = await tx
           .update(executionWorkspaces)
           .set({

@@ -3,6 +3,7 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { canonicalProviderEventsFromAcpxRuntimeEvent } from "../../provider-events.js";
 import { normalizeAcpxPermission } from "./acp-permission-adapter.js";
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
 import * as quotaReader from "./antigravity-quota.js";
@@ -182,6 +183,15 @@ rl.on('line', line => {
     if (scenario === 'cancel-hang') {
       process.on('SIGTERM', () => {});
       setInterval(() => {}, 1000);
+      return;
+    }
+    if (scenario === 'credits' || scenario.startsWith('warning')) {
+      if (scenario === 'warning-tool') {
+        write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'tool_call', title: 'Read', toolCallId: 'tc1', kind: 'read', status: 'completed' } } });
+      }
+      const warning = scenario === 'credits' ? '\\n⚠ Your AI credits balance is too low to continue.\\n' : 'prior text\\n⚠ New limit for user@example.test Bearer abcdefghijkl\\n';
+      write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: warning } } } });
+      write({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
       return;
     }
     if (scenario === 'quota') {
@@ -395,6 +405,65 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.30 ordinary turns)", ()
       expect(chunks.join("")).toBe("plan-checked:deny");
       const rpc = (await readFile(logFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
       expect(rpc.some(m => m.method === "session/set_mode" && m.params.modeId === "plan")).toBe(true);
+    } finally {
+      await runtime.close({ reason: "test" });
+    }
+  });
+
+  it.each(["exhausted", "missing", "error"])("fails the first low-credit turn with %s quota evidence", async scenario => {
+    const fx = await makeFixture("credits");
+    const read = vi.fn(async () => {
+      if (scenario === "error") throw new Error("usage unavailable");
+      if (scenario === "missing") return null;
+      return quotaReader.antigravityQuotaSnapshot({
+        status: "SUCCESS", num_turns: 0, command: { name: "usage", data: { groups: [{ buckets: [
+          { id: "3p-5h", window: "5h", remaining_fraction: 0, reset_in_seconds: 1 },
+          { id: "gemini-5h", window: "5h", remaining_fraction: 0.5, reset_in_seconds: 2 },
+          { id: "gemini-weekly", window: "weekly", remaining_fraction: 0, reset_in_seconds: 7200 },
+        ] }] } },
+      }, new Date().toISOString());
+    });
+    const reader = vi.spyOn(quotaReader, "createAntigravityQuotaReader").mockReturnValue({ read, close: async () => {} });
+    const runtime = await openAntigravityAcpRuntime(fx.openOptions(), { awaitProviderOwnership: async () => undefined });
+    try {
+      const onTerminalSessionFailure = vi.fn();
+      const turn = runtime.startTurn({ requestId: "credits", text: "hi", onTerminalSessionFailure });
+      for await (const _ of turn.events) { /* drain */ }
+      const result = await turn.result;
+      expect(result).toMatchObject({ status: "failed", error: { retryable: false } });
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(onTerminalSessionFailure).toHaveBeenCalledTimes(1);
+      const failure = onTerminalSessionFailure.mock.calls[0]![0];
+      expect(failure).toMatchObject({ category: "limit", provider: { kind: "quota_exhausted" } });
+      expect(failure.provider.retryAfterSeconds).toBe(scenario === "exhausted" ? 7200 : undefined);
+      const terminal = acpxTerminalResult(result, "antigravity", {}, failure);
+      expect(terminal.error).toMatchObject({ providerFailure: {
+        category: "quota_exhausted", ...(scenario === "exhausted" ? { retryAt: expect.any(String) } : {}),
+      } });
+    } finally {
+      reader.mockRestore();
+      await runtime.close({ reason: "test" });
+    }
+  });
+
+  it.each(["warning", "warning-tool"])("reports a redacted warning only on a tool-free turn (%s)", async scenario => {
+    const fx = await makeFixture(scenario);
+    const runtime = await openAntigravityAcpRuntime(fx.openOptions(), { awaitProviderOwnership: async () => undefined });
+    try {
+      const turn = runtime.startTurn({ requestId: "warning", text: "hi" });
+      const events = [];
+      for await (const event of turn.events) events.push(event);
+      expect(await turn.result).toMatchObject({ status: "completed" });
+      const diagnostic = events.find(event => event.type === "status" && event.tag === "antigravity_unknown_warning");
+      if (scenario === "warning-tool") {
+        expect(diagnostic).toBeUndefined();
+        return;
+      }
+      expect(diagnostic).toMatchObject({ text: expect.stringContaining("New limit") });
+      expect(canonicalProviderEventsFromAcpxRuntimeEvent(diagnostic!, "warning")).toMatchObject([
+        { eventType: "provider.notice.recorded", payload: { severity: "warning", category: "acp_antigravity_unknown_warning" } },
+      ]);
+      expect(JSON.stringify(diagnostic)).not.toMatch(/prior text|example.test|abcdefghijkl/);
     } finally {
       await runtime.close({ reason: "test" });
     }

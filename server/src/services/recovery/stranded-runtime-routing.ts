@@ -8,6 +8,7 @@ import {
 } from "../attention-source-eligibility.js";
 import { isPersonOwnedFailureCode } from "../continuation-cause.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import { DATABASE_UNAVAILABLE_CODE } from "../database-unavailable-wait.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../heartbeat-policy.js";
 import { issueService } from "../issues.js";
 import {
@@ -27,6 +28,10 @@ import {
   WORKSPACE_RUNTIME_UPDATING_CODE,
 } from "../workspace-provider-failure.js";
 import { RECOVERY_ORIGIN_KINDS } from "./origins.js";
+import {
+  readTransientWorkspaceSourceFailure,
+  recordRecoveryGroupCyclePrevented,
+} from "./workspace-source-transient.js";
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type DbOrTransaction = Db | DbTransaction;
@@ -66,6 +71,7 @@ const RUNTIME_SETUP_ERROR_CODES = new Set<string>([
   WORKSPACE_PROVIDER_FAILED_CODE,
   WORKSPACE_RUNTIME_UPDATING_CODE,
   ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
+  DATABASE_UNAVAILABLE_CODE,
   STORAGE_UNAVAILABLE_CODE,
   PLUGIN_WORKER_UNAVAILABLE_CODE,
   RUN_MCP_UNAVAILABLE_CODE,
@@ -88,7 +94,8 @@ const RUNTIME_PROCESS_LOST_ERROR_CODES = new Set<string>([
 export type RuntimeOutageGroup =
   | "disk_full"
   | "runtime_setup"
-  | "runtime_process_lost";
+  | "runtime_process_lost"
+  | "workspace_source";
 
 export type StrandedRuntimeFailureClassification = {
   group: RuntimeOutageGroup;
@@ -171,10 +178,14 @@ export function classifyStrandedRuntimeFailure(input: {
     status: string;
     errorCode: string | null;
     error: string | null;
+    resultJson?: unknown;
   } | null;
 }): StrandedRuntimeFailureClassification | null {
   if (!input.issue.assigneeAgentId || input.issue.assigneeUserId) return null;
   if (input.hasUnavailableOwner) return null;
+  if (input.recoveryKind === "workspace_validation") {
+    return classifyTransientWorkspaceSourceFailure(input.latestRun);
+  }
   if (input.recoveryKind !== "stranded_assigned_issue") return null;
   if (
     input.recoveryCause === "provider_quota" ||
@@ -235,6 +246,36 @@ export function classifyStrandedRuntimeFailure(input: {
   }
 
   return null;
+}
+
+/**
+ * A workspace validation failure caused only by a held, quarantined or
+ * reentrant repository source (or a full disk) is a runtime condition, not a
+ * repository-access problem the board must repair: it joins the runtime
+ * recovery lane and resumes once the source is usable again.
+ */
+export function classifyTransientWorkspaceSourceFailure(
+  run: { status: string; errorCode: string | null; resultJson?: unknown } | null,
+): StrandedRuntimeFailureClassification | null {
+  if (!run || run.status === "succeeded") return null;
+  const failure = readTransientWorkspaceSourceFailure(run.resultJson);
+  if (!failure) return null;
+  if (failure.kind === "disk_full") {
+    return {
+      group: "disk_full",
+      originId: runtimeOutageOriginId("disk_full"),
+      title: "Runtime recovery: sandbox or workspace disk full",
+      summary: "sandbox or workspace disk full (ENOSPC)",
+      errorCode: "ENOSPC",
+    };
+  }
+  return {
+    group: "workspace_source",
+    originId: runtimeOutageOriginId("workspace_source"),
+    title: "Runtime recovery: workspace repository source unavailable",
+    summary: "workspace repository source held or quarantined",
+    errorCode: failure.reasons[0] ?? null,
+  };
 }
 
 type CandidateAgentRow = {
@@ -426,11 +467,40 @@ function appendAffectedTaskLine(
   };
 }
 
+const RECOVERY_BLOCKER_GRAPH_MAX_DEPTH = 64;
+
+/**
+ * Whether `sourceIssueId` is the recovery issue or one of the issues that
+ * transitively block it. Attaching such a task would make the recovery issue
+ * wait on a task that waits on the recovery issue.
+ */
+export async function recoveryIssueBlockedBySource(
+  tx: DbOrTransaction,
+  input: { companyId: string; recoveryIssueId: string; sourceIssueId: string },
+): Promise<boolean> {
+  if (input.sourceIssueId === input.recoveryIssueId) return true;
+  const rows = await tx.execute(sql`
+    with recursive ancestors(issue_id, depth) as (
+      select r.issue_id, 1 from issue_relations r
+      where r.company_id = ${input.companyId} and r.related_issue_id = ${input.recoveryIssueId} and r.type = 'blocks'
+      union
+      select r.issue_id, a.depth + 1 from issue_relations r
+      join ancestors a on r.related_issue_id = a.issue_id
+      where r.company_id = ${input.companyId} and r.type = 'blocks' and a.depth < ${RECOVERY_BLOCKER_GRAPH_MAX_DEPTH}
+    )
+    select 1 as hit from ancestors where issue_id = ${input.sourceIssueId} limit 1`);
+  return rows.length > 0;
+}
+
 /**
  * Collapse a burst of stranded agent-owned tasks sharing the same runtime
  * outage cause into one open recovery issue per `(companyId, runtimeGroup)`
  * assigned to the resolved agent owner. Serialized with a transaction-scoped
  * advisory lock matching `issues_active_stranded_issue_recovery_uq`.
+ *
+ * Returns null when the source task blocks the open recovery issue (directly
+ * or transitively): grouping it there would deadlock both, so the caller keeps
+ * the task on its own, non-grouped recovery path.
  */
 export async function ensureDebouncedRuntimeRecoveryIssue(
   tx: DbTransaction,
@@ -446,7 +516,7 @@ export async function ensureDebouncedRuntimeRecoveryIssue(
       responsibleUserId?: string | null;
     };
   },
-): Promise<DebouncedRuntimeRecoveryIssueResult> {
+): Promise<DebouncedRuntimeRecoveryIssueResult | null> {
   const originId = input.failure.originId;
   const lockKey = `stranded-runtime-recovery:${input.companyId}:${originId}`;
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
@@ -477,6 +547,26 @@ export async function ensureDebouncedRuntimeRecoveryIssue(
     .limit(1);
 
   if (existing) {
+    if (await recoveryIssueBlockedBySource(tx, {
+      companyId: input.companyId,
+      recoveryIssueId: existing.id,
+      sourceIssueId: input.sourceIssue.id,
+    })) {
+      recordRecoveryGroupCyclePrevented(input.failure.group);
+      logger.warn(
+        {
+          event: "recovery_group_cycle_prevented",
+          companyId: input.companyId,
+          recoveryIssueId: existing.id,
+          recoveryIssueIdentifier: existing.identifier,
+          sourceIssueId: input.sourceIssue.id,
+          sourceIssueIdentifier: input.sourceIssue.identifier,
+          runtimeOutageGroup: input.failure.group,
+        },
+        "stranded task blocks its runtime recovery issue; not grouping it there",
+      );
+      return null;
+    }
     const merged = appendAffectedTaskLine(
       existing.description,
       input.sourceIssue.id,

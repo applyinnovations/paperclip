@@ -88,7 +88,11 @@ export async function rehomeStrandedLegacyWorkspaceTasks(db: Db, wake: RehomeWak
 }
 
 /** Which recovery pass owes a wake: the evidence key it records it under, and how the woken run starts. */
-export type PendingRecoveryWake = { key: string; actorId: string; forceFreshSession: boolean };
+export type PendingRecoveryWake = {
+  key: string; actorId: string; forceFreshSession: boolean;
+  /** Recovery action kinds whose settlements record this wake; stranded escalations by default. */
+  kinds?: readonly string[];
+};
 // A session saved in the shared workspace never resumes in the new one.
 export const REHOME_RECOVERY_WAKE: PendingRecoveryWake = { key: "legacyWorkspaceRehome", actorId: "legacy-workspace-rehome", forceFreshSession: true };
 const REHOME_WAKE = REHOME_RECOVERY_WAKE;
@@ -201,7 +205,7 @@ export async function deliverPendingRecoveryWakes(db: Db, wake: RehomeWakeup, sc
   const pendingIn = and(
     scope.companyId ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
     scope.issueId ? eq(issueRecoveryActions.sourceIssueId, scope.issueId) : undefined,
-    eq(issueRecoveryActions.kind, STRANDED_KIND), sql`${issueRecoveryActions.status} = 'resolved'`,
+    inArray(issueRecoveryActions.kind, [...(kind.kinds ?? [STRANDED_KIND])]), sql`${issueRecoveryActions.status} = 'resolved'`,
     pendingWakePredicate(kind.key));
   const nowMs = Date.now();
   // Read pending rows ordered by retry time without filtering `wakeRetryAt <= now`

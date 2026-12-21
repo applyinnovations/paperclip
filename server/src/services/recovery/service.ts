@@ -27,6 +27,7 @@ import { RUN_MCP_UNAVAILABLE_CODE } from "../run-mcp-availability.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE } from "../repository-busy-error.js";
 import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE } from "../managed-project-auth-check-unavailable-error.js";
+import { DATABASE_UNAVAILABLE_CODE } from "../database-unavailable-wait.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
 import { SANDBOX_LOST_CODE } from "../sandbox-lost.js";
@@ -118,6 +119,7 @@ import {
   chatConversations,
   companies,
   budgetPolicies,
+  executionWorkspaces,
   heartbeatRunWatchdogDecisions,
   heartbeatRuns,
   issueAttachments,
@@ -157,6 +159,13 @@ import {
   type StrandedRuntimeFailureClassification,
   type StrandedRuntimeRecoveryWakeInput,
 } from "./stranded-runtime-routing.js";
+import {
+  buildTransientWorkspaceSourceNoticeSeed,
+  WORKSPACE_SOURCE_RECOVERY_WAIT_NEXT_ACTION,
+  WORKSPACE_SOURCE_RECOVERY_WAIT_POLICY,
+  WORKSPACE_SOURCE_RECOVERY_WAIT_WAKE_POLICY_TYPE,
+} from "./workspace-source-transient.js";
+import { continueTasksAfterWorkspaceSourceRecovered } from "./workspace-source-resume.js";
 import { runningProcesses } from "../../adapters/index.js";
 import {
   isNativeRunnerOwnershipHeld,
@@ -248,7 +257,8 @@ import { getExecutionBlocker } from "../execution-blocker.js";
 import { readWorkspaceProviderFailure, WORKSPACE_RUNTIME_UNAVAILABLE_CODE, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
-import { autoHealResolvedDependencyBlockedIssue } from "./resolved-dependency-auto-heal.js";
+import { blockedRootReconciler } from "./blocked-roots.js";
+import { autoHealResolvedDependencyBlockedIssue, unblockUserDependency } from "./resolved-dependency-auto-heal.js";
 import {
   buildUnavailableOwnerNoticeSeed,
   resolveUnavailableOwnerDelegate,
@@ -600,6 +610,7 @@ type RecoveryWakeupOptions = {
   issueStateGuard?: {
     statuses: string[];
     assigneeAgentId: string;
+    statusVersion?: number;
     oncePerIdempotencyKey?: boolean;
     withoutSuccessorOfRunId?: string;
   };
@@ -983,6 +994,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   WORKSPACE_RUNTIME_UPDATING_CODE,
   WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
   ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
+  DATABASE_UNAVAILABLE_CODE,
   RUNNER_REVISION_MISMATCH_CODE,
   MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE,
   REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE,
@@ -1855,7 +1867,9 @@ export function recoveryService(
         eq(issues.companyId, companyId),
         inArray(issues.id, blockerIssueIds),
         eq(workspaceOperations.phase, "workspace_finalize"),
-        eq(workspaceOperations.status, "succeeded"),
+        // APP-5932: a failed or skipped finalize of the blocker's own workspace
+        // settles it as well.
+        inArray(workspaceOperations.status, ["succeeded", "failed", "skipped"]),
         gt(workspaceOperations.finishedAt, blockedTransitionAt),
       ))
       .limit(1);
@@ -1871,7 +1885,28 @@ export function recoveryService(
         sql`${workspaceOperations.metadata}->>'owningService' = 'workspace_recovery'`,
       ))
       .limit(1);
-    return newlyRecoveredBlocker.length === 0;
+    if (newlyRecoveredBlocker.length > 0) return false;
+    const newlyArchivedUnfinalizedBlocker = await db.select({ id: executionWorkspaces.id }).from(executionWorkspaces)
+      .innerJoin(issues, and(
+        eq(issues.companyId, companyId),
+        inArray(issues.id, blockerIssueIds),
+        eq(issues.executionWorkspaceId, executionWorkspaces.id),
+      ))
+      .where(and(
+        eq(executionWorkspaces.companyId, companyId),
+        inArray(executionWorkspaces.status, ["archived", "cleanup_failed"]),
+        sql`coalesce(${executionWorkspaces.closedAt}, ${executionWorkspaces.updatedAt}) > ${blockedTransitionAt.toISOString()}::timestamptz`,
+        sql`not exists (
+          select 1 from ${workspaceOperations} prior_finalize
+          where prior_finalize.company_id = ${companyId}::uuid
+            and prior_finalize.execution_workspace_id = ${executionWorkspaces.id}
+            and prior_finalize.phase = 'workspace_finalize'
+            and prior_finalize.status = 'succeeded'
+            and coalesce(prior_finalize.finished_at, prior_finalize.started_at) <= ${blockedTransitionAt.toISOString()}::timestamptz
+        )`,
+      ))
+      .limit(1);
+    return newlyArchivedUnfinalizedBlocker.length === 0;
   }
 
   /**
@@ -3384,6 +3419,7 @@ export function recoveryService(
       failure: StrandedRuntimeFailureClassification;
       issue: DebouncedRuntimeRecoveryIssueResult;
     } | null;
+    workspaceSourceWait?: StrandedRuntimeFailureClassification | null;
   }, database: DbOrTransaction = db) {
     const recoveryCause = resolveStrandedRecoveryCause(
       input.latestRun,
@@ -3400,6 +3436,8 @@ export function recoveryService(
       !isProviderQuotaWait && !isEnvironmentProviderWait
         ? (input.runtimeRecovery ?? null)
         : null;
+    const workspaceSourceWait = !runtimeRecovery ? (input.workspaceSourceWait ?? null) : null;
+    const transientSourceFailure = runtimeRecovery?.failure ?? workspaceSourceWait;
     const now = new Date();
     const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
     const action = await actions.upsertSourceScoped({
@@ -3414,7 +3452,7 @@ export function recoveryService(
       preserveExistingOwner: true,
       kind: strandedRecoveryActionKind(recoveryCause),
       ownerType:
-        isProviderQuotaWait || isEnvironmentProviderWait
+        isProviderQuotaWait || isEnvironmentProviderWait || workspaceSourceWait
           ? "system"
           : runtimeRecovery
             ? "agent"
@@ -3453,6 +3491,12 @@ export function recoveryService(
               recoveryIssueIdentifier: runtimeRecovery.issue.recoveryIssue.identifier,
             }
           : {}),
+        ...(transientSourceFailure && recoveryCause === "workspace_validation_failed"
+          ? {
+              runtimeOutageGroup: transientSourceFailure.group,
+              transientWorkspaceSourceError: transientSourceFailure.errorCode,
+            }
+          : {}),
         failureSummary:
           summarizeRunFailureForIssueComment(input.latestRun)?.trim() ?? null,
       },
@@ -3461,7 +3505,9 @@ export function recoveryService(
           ? {}
           : runtimeRecovery
             ? { routingPolicy: STRANDED_RUNTIME_RECOVERY_POLICY }
-            : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
+            : workspaceSourceWait
+              ? { routingPolicy: WORKSPACE_SOURCE_RECOVERY_WAIT_POLICY }
+              : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
       nextAction: input.nextActionOverride ??
         (runtimeRecovery
           ? buildStrandedRuntimeRecoveryNextAction({
@@ -3469,6 +3515,8 @@ export function recoveryService(
               ownerAgentName: runtimeRecovery.issue.ownerAgentName,
               recoveryIssueIdentifier: runtimeRecovery.issue.recoveryIssue.identifier,
             })
+          : workspaceSourceWait
+          ? WORKSPACE_SOURCE_RECOVERY_WAIT_NEXT_ACTION
           : isClaudeCodeVersionFailure(input.latestRun)
           ? describeClaudeCodeVersionFailure(input.latestRun)
           : recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
@@ -3510,6 +3558,13 @@ export function recoveryService(
             reason: recoveryCause,
             runtimeOutageGroup: runtimeRecovery.failure.group,
             recoveryIssueId: runtimeRecovery.issue.recoveryIssue.id,
+            preservesSourceAssignee: true,
+          }
+        : workspaceSourceWait
+        ? {
+            type: WORKSPACE_SOURCE_RECOVERY_WAIT_WAKE_POLICY_TYPE,
+            reason: recoveryCause,
+            runtimeOutageGroup: workspaceSourceWait.group,
             preservesSourceAssignee: true,
           }
         : {
@@ -4441,6 +4496,11 @@ export function recoveryService(
           return Date.now() + 60_000;
         })
       : null;
+    // A task held only because its repository source was busy, quarantined or
+    // out of disk continues once that source works again (or its grouped
+    // runtime recovery issue closes), a bounded batch per sweep.
+    const sourceRecovered = await continueTasksAfterWorkspaceSourceRecovered(db, deps.enqueueWakeup, { companyId: opts?.companyId })
+      .catch(error => { logger.warn({ err: error }, "Workspace-source continuation deferred to the next sweep"); return null; });
     const rows = await db
       .select({
         action: issueRecoveryActions,
@@ -4470,6 +4530,7 @@ export function recoveryService(
           companyId: action.companyId,
           issueId: issue.id,
           wakeRoutineId: unblockWakeRoutineId(issue),
+          wakesRequestedAfter: action.evidence?.blockedRoot === true ? action.createdAt : null,
         })),
     );
 
@@ -4647,7 +4708,8 @@ export function recoveryService(
     const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup, { companyId: opts?.companyId });
     // A failed delivery is reported so the recovery worker retries this pass.
     // The earliest owed wake of a moved legacy subtask is a deadline of this pass too.
-    const retryAts = [stalls.retryAt, pendingWakeRetryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt].filter((at): at is number => typeof at === "number");
+    const retryAts = [stalls.retryAt, pendingWakeRetryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt,
+      sourceRecovered?.nextWakeRetryAt, sourceBlockRetryAt].filter((at): at is number => typeof at === "number");
     return { ...result, blockerStallWakes: stalls.woken, blockerStallWakeFailures: stalls.failed,
       blockerStallRetryAt: retryAts.length ? Math.min(...retryAts) : null };
   }
@@ -5133,6 +5195,7 @@ export function recoveryService(
             status: input.latestRun.status,
             errorCode: input.latestRun.errorCode,
             error: input.latestRun.error,
+            resultJson: input.latestRun.resultJson,
           }
         : null,
     });
@@ -5159,9 +5222,14 @@ export function recoveryService(
             responsibleUserId: input.issue.responsibleUserId,
           },
         });
-        runtimeRecovery = { failure: runtimeFailure, issue: debouncedIssue };
+        if (debouncedIssue) runtimeRecovery = { failure: runtimeFailure, issue: debouncedIssue };
       }
     }
+    // A transient workspace source failure with no reachable runtime owner (or
+    // whose recovery issue it blocks) still never becomes a board repair card:
+    // it waits on the system lane, which resumes it once the source is usable.
+    const workspaceSourceWait = recoveryKind === "workspace_validation" && runtimeFailure && !runtimeRecovery
+      ? runtimeFailure : null;
     const resolvedNextActionOverride =
       input.nextActionOverride ??
       (recoveryCause === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON ? input.notice?.nextAction : undefined);
@@ -5176,6 +5244,7 @@ export function recoveryService(
       nextActionOverride: resolvedNextActionOverride,
       unavailableOwner: input.unavailableOwner,
       runtimeRecovery,
+      workspaceSourceWait,
     }, tx);
     if (
       input.unavailableOwner &&
@@ -5278,9 +5347,11 @@ export function recoveryService(
     const escalationNotice = buildStrandedRecoveryEscalationNotice({
       seed: versionFailure
         ? { title: "Claude Code version is incompatible", tone: "danger", body: versionFailure, nextAction: versionFailure }
-        : input.notice ?? (recoveryCause === "configuration_incomplete"
-          ? buildConfigurationIncompleteRecoveryNoticeSeed(readConfigurationIncompletePayload(input.latestRun))
-          : undefined),
+        : recoveryKind === "workspace_validation" && runtimeFailure
+          ? buildTransientWorkspaceSourceNoticeSeed(recoveryAction.nextAction)
+          : input.notice ?? (recoveryCause === "configuration_incomplete"
+            ? buildConfigurationIncompleteRecoveryNoticeSeed(readConfigurationIncompletePayload(input.latestRun))
+            : undefined),
       fallbackBody: input.comment,
       recoveryCause,
       recoveryActionId: recoveryAction.id,
@@ -5745,6 +5816,8 @@ export function recoveryService(
     return handled;
   }
 
+  const reconcileBlockedRoots = blockedRootReconciler(db, deps.enqueueWakeup, isCompanyPaused);
+
   async function reconcileStrandedAssignedIssues(opts?: {
     companyId?: string;
     issueId?: string;
@@ -5803,6 +5876,13 @@ export function recoveryService(
       skipped: 0,
       issueIds: [] as string[],
     };
+
+    // Check pre-existing blocks before the normal pass can block a recovery
+    // task in place and count that same escalation twice.
+    const roots = await reconcileBlockedRoots(opts);
+    result.escalated += roots.escalated.length;
+    result.dispositionRepairRequeued += roots.woken.length;
+    result.issueIds.push(...roots.escalated, ...roots.woken);
 
     const pass = opts?.pass ?? (candidates.length > 1
       ? createRecoveryPassReads(candidates.filter((issue) => issue.status === "in_review").map((issue) => issue.id)) : undefined);
@@ -7558,7 +7638,7 @@ export function recoveryService(
         eq(issues.status, "blocked"),
         isNull(issues.conversationAgentId),
         visibleIssueCondition(),
-        sql`${issues.assigneeAgentId} is not null`,
+        sql`(${issues.assigneeAgentId} is not null or ${issues.assigneeUserId} is not null)`,
       ];
       if (opts?.companyId) filters.push(eq(issues.companyId, opts.companyId));
       if (opts?.issueId) filters.push(eq(issues.id, opts.issueId));
@@ -7666,7 +7746,6 @@ export function recoveryService(
 
       for (const candidate of companyCandidates) {
         const agentId = candidate.assigneeAgentId;
-        if (!agentId) continue;
 
         const readiness = readinessMap.get(candidate.id);
         const resolvedBlockerIssueId = readiness?.blockerIssueIds[0] ?? null;
@@ -7677,6 +7756,14 @@ export function recoveryService(
           !resolvedBlockerIssueId
         ) {
           result.notReadySkipped += 1;
+          continue;
+        }
+
+        if (!agentId) {
+          if (await unblockUserDependency(db, companyId, candidate.id, source)) {
+            result.autoHealed++;
+            result.autoHealedIssueIds.push(candidate.id);
+          }
           continue;
         }
 

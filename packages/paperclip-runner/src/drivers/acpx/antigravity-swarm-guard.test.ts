@@ -139,6 +139,17 @@ describe("Antigravity CLI swarm guard (replaces the registry admission receipt)"
     expect(antigravitySwarmWorkspaceEscape(add("share"))).toBe("writer-a");
   });
 
+  it.each([
+    "Your AI credits balance is too low to continue.",
+    "Insufficient AI credits.",
+    "You are out of credits.",
+    "Your AI credit balance is depleted.",
+  ])("recognizes a trailing credit refusal: %s", message => {
+    const refusal = classifyAntigravityRefusalText(`\n⚠ ${message}\n`);
+    expect(refusal?.kind).toBe("quota_exhausted");
+    expect(refusal?.message).not.toContain("swarm");
+  });
+
   it("treats provider refusals that arrive as ordinary text as failures", () => {
     expect(classifyAntigravityRefusalText("⚠ agent executor error: Error 402 Your prepayment credits are depleted. Status: RESOURCE_EXHAUSTED"))
       .toMatchObject({ kind: "quota_exhausted", httpStatus: 402 });

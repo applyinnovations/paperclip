@@ -31,7 +31,8 @@ import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-
 import { hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, restoreSandboxStopAfterFailedRestart, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
-import { NATIVE_NO_REPLAY_HOLD_CAUSE, PERMANENT_SOURCE_RETRY_CLASSES, RETAINED_SOURCE_FALLBACK_CHECK_KEY, UNVERIFIABLE_SOURCE_CODES, isRetainedFileHold,
+import { recordNativeExportFallback } from "./workspace-recovery-metrics.js";
+import { EXPORT_HOLD_CAUSES, NATIVE_NO_REPLAY_HOLD_CAUSE, PERMANENT_SOURCE_RETRY_CLASSES, RETAINED_SOURCE_FALLBACK_CHECK_KEY, UNVERIFIABLE_SOURCE_CODES, isRetainedFileHold,
   isSupersededWorkspaceExportHold, retainedHoldFallbackEligible } from "./workspace-recovery-fallback-discovery.js";
 import { captureReadOnlyWorkspaceArchive, sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
@@ -61,6 +62,7 @@ const object = (value: unknown): Record<string, unknown> => value && typeof valu
 
 type Source = { companyId: string; issueId: string; runId: string; actionId: string };
 type Ownership = { token: string; assertHeld(): Promise<void> };
+type FallbackInput = Source & { db: Db; environmentRuntime: EnvironmentRuntimeService; ownership: Ownership };
 type Quarantine = NonNullable<ExecutionReconciliation["retainedSourceFallback"]>["quarantine"];
 export type RetainedSourceFallbackResult = { kind: "continued" | "settled" } | { kind: "ineligible"; reason: string };
 
@@ -105,7 +107,7 @@ async function uncertainExternalAction(db: Db, run: typeof heartbeatRuns.$inferS
 
 /** Every fact the fallback depends on, read in the existing lock order:
  * task, coordinator, run, recovery action, then workspace. */
-async function inspectFallback(db: Db, input: Source, lock: boolean, requireStopped = lock) {
+async function inspectFallback(db: Db, input: Source, lock: boolean, onNativeExport?: (cause: string) => void) {
   const one = async <T>(query: PromiseLike<T[]> & { for(mode: "update"): PromiseLike<T[]> }): Promise<T | null> =>
     (await (lock ? query.for("update") : query))[0] ?? null;
   const refuse = (reason: string) => ({ kind: "ineligible" as const, reason });
@@ -127,18 +129,23 @@ async function inspectFallback(db: Db, input: Source, lock: boolean, requireStop
   if (adapterExecutionControls.has(run.id) || (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date())
     || coordinator?.leaseOwner || coordinator?.failureDetail?.successorRunId) return refuse("execution_not_stopped");
   const native = readNativeWorkspaceSyncReference(run.runnerProfileJson?.nativeWorkspaceSync);
+  // isRetainedFileHold already restricts both native paths to export and no-replay holds.
+  const exportHold = (EXPORT_HOLD_CAUSES as readonly string[]).includes(action.cause);
   const nativeFallback = run.runnerProfileJson?.remoteWorkspace == null
-    && action.cause === NATIVE_NO_REPLAY_HOLD_CAUSE && system.failure?.code === "source_unavailable"
+    && system.failure?.code === "source_unavailable"
     && system.failure.retryClass === "use_alternative_strategy";
   let source;
   if (nativeFallback) {
+    if (exportHold) onNativeExport?.(action.cause);
     if (native?.state !== "prepared") return refuse("native_reference_invalid");
     // Native sync has no remote epoch to abandon. Require the entire allocation
     // set, including every lease named by the hold, to be verifiably gone.
     const query = db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
       eq(environmentLeases.heartbeatRunId, run.id)));
     const leases = await (lock ? query.for("update") : query);
-    const ids = object(action.evidence.workspaceRestoreRecovery ?? action.evidence.historicalWorkspaceSource).leaseIds;
+    const recorded = object(run.resultJson?.workspaceRestoreRecovery);
+    const ids = exportHold ? recorded.leaseIds ?? [native.leaseId]
+      : object(action.evidence.workspaceRestoreRecovery ?? action.evidence.historicalWorkspaceSource).leaseIds;
     if (!Array.isArray(ids) || !ids.includes(native.leaseId) || ids.some(id => !leases.some(lease => lease.id === id))
       || leases.some(lease => !hasRemoteTerminationReceipt(lease) || object(lease.metadata?.remoteExecutionTermination).state !== "destroyed"))
       return refuse("execution_not_stopped");
@@ -179,7 +186,7 @@ async function inspectFallback(db: Db, input: Source, lock: boolean, requireStop
       sql`${heartbeatRuns.contextSnapshot}->>'executionWorkspaceId' = ${workspaceId}`))).limit(1);
   if (writer) return refuse("writer_active");
   // No second executor: every allocation of the source run has a provider stop receipt.
-  if (requireStopped && source.kind === "eligible") {
+  if (lock && source.kind === "eligible") {
     const { reference } = source;
     const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
       eq(environmentLeases.heartbeatRunId, run.id)));
@@ -352,12 +359,24 @@ async function releaseOwnedRecoveryBlock(tx: Db, input: { companyId: string; iss
  * the recovery delivery starts one continuation. Bounded and idempotent: a
  * settled hold is never revisited, and a lost race leaves the hold unchanged.
  */
-export async function continueFromLastSavedWorkspace(input: Source & {
-  db: Db; environmentRuntime: EnvironmentRuntimeService; ownership: Ownership;
-}): Promise<RetainedSourceFallbackResult> {
+export async function continueFromLastSavedWorkspace(input: FallbackInput): Promise<RetainedSourceFallbackResult> {
   const { db } = input;
-  const initial = await inspectFallback(db, input, false);
-  if (initial.kind === "settled" || initial.kind === "ineligible") return initial;
+  let exportCause: string | undefined;
+  try {
+    const initial = await inspectFallback(db, input, false, cause => { exportCause = cause; });
+    const result = initial.kind === "settled" || initial.kind === "ineligible" ? initial
+      : await settleInspectedFallback(input, initial);
+    if (exportCause) recordNativeExportFallback(input, exportCause, result.kind, result.kind === "ineligible" ? result.reason : undefined);
+    return result;
+  } catch (error) {
+    if (exportCause) recordNativeExportFallback(input, exportCause, "failed");
+    throw error;
+  }
+}
+
+async function settleInspectedFallback(input: FallbackInput,
+  initial: Extract<Awaited<ReturnType<typeof inspectFallback>>, { kind: "eligible" | "destroyed" }>): Promise<RetainedSourceFallbackResult> {
+  const { db } = input;
   let quarantine: Quarantine = unreadable("sandbox_destroyed");
   if (initial.kind === "eligible") {
     // An unstopped source in a sandbox another lease holds waits; nothing is read or stopped.

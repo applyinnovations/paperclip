@@ -42,6 +42,7 @@ const RETRY_REASON_LABELS: Record<string, string> = {
   environment_provider_wait: "Waiting for sandbox provider",
   interaction_continuation_infra_retry: "Temporary interruption",
   native_safe_replacement: "Fresh session continuation",
+  database_unavailable_wait: "Waiting for database",
 };
 
 function readNonEmptyString(value: unknown) {

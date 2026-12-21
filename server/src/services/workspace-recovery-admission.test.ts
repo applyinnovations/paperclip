@@ -6,7 +6,7 @@ import { recoveryService } from "./recovery/index.js";
 import { inspectWorkspaceSource } from "./workspace-source-inspection.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
-import { heartbeatRunEvents, agents, approvals, budgetPolicies, costEvents, completionContracts, issueApprovals, issueTreeHolds, issueTreeHoldMembers, companies, createDb, environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, agentWakeupRequests, workspaceOperations, plugins } from "@paperclipai/db";
+import { statusDecisions, statusDecisionEffects, workAssessments, heartbeatRunEvents, agents, approvals, budgetPolicies, costEvents, completionContracts, issueApprovals, issueTreeHolds, issueTreeHoldMembers, companies, createDb, environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, agentWakeupRequests, workspaceOperations, plugins } from "@paperclipai/db";
 import { createHeartbeatQueue } from "./heartbeat/queue.js";
 import { createHeartbeatQueueTestDependencies } from "../__tests__/helpers/heartbeat-queue.js";
 import { recordRequiredWorkspaceRestoreFailure } from "./legacy-execution-recovery.js";
@@ -57,7 +57,7 @@ import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWork
 import { getExecutionBlocker, hasPendingRunCleanup } from "./execution-blocker.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import * as workerProof from "./native-runtime/native-workspace-platform-proof.js";
-import { useWorkspaceRecoveryFixture, action, connectionString, db, makeRetryDue, replaceFixtureState, root, run, seed } from "./__tests__/workspace-recovery-fixture.js";
+import { useWorkspaceRecoveryFixture, seedAcceptedExport, action, connectionString, db, makeRetryDue, replaceFixtureState, root, run, seed } from "./__tests__/workspace-recovery-fixture.js";
 const targets = vi.hoisted(() => new Map<string, AdapterSandboxExecutionTarget>());
 vi.mock("./environment-execution-target.js", async importOriginal => {
   const actual = await importOriginal<typeof import("./environment-execution-target.js")>();
@@ -99,6 +99,87 @@ describe("automatic retained workspace recovery", () => {
       expect.objectContaining({ providerLeaseId: f.providerLeaseId }), expect.any(Number));
     expect(call.mock.calls.every(([, method]) => method === "environmentInspectLease")).toBe(true);
   }
+
+  async function exportHold(cause = "native_workspace_sync_out_retry_exhausted", review = false) {
+    const f = await seed("native", true, "destroy", false, true);
+    const { companyId, issueId, runId } = f;
+    const source = await run(runId);
+    const result = await seedAcceptedExport(f);
+    const stageId = randomUUID(), participant = { type: "agent", agentId: source.agentId };
+    const [task] = await db.update(issues).set({ status: "blocked", ...(review ? {
+      executionPolicy: { stages: [{ id: stageId, type: "review", participants: [participant] }] },
+      executionState: { status: "pending", currentStageId: stageId, currentStageIndex: 0, currentStageType: "review",
+        currentParticipant: participant, returnAssignee: { type: "agent", agentId: randomUUID() },
+        completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null },
+    } : {}) }).where(eq(issues.id, issueId)).returning();
+    const receipts = { publish: { state: "completed", result: { ok: true } } };
+    await db.update(heartbeatRuns).set({ resultJson: { apiToolReceipts: receipts },
+      runnerProfileJson: { ...source.runnerProfileJson, ...(review ? {} : { remoteWorkspace: null }) },
+    }).where(eq(heartbeatRuns.id, runId));
+    await db.update(environmentLeases).set({ metadata: { ...f.lease.metadata,
+      remoteExecutionTermination: remoteTerminationReceipt(f.lease, { providerLeaseId: f.providerLeaseId, state: "destroyed" }) },
+    }).where(eq(environmentLeases.id, f.lease.id));
+    const systemRecovery = failSystemRecovery(createSystemRecovery(runId),
+      new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy"));
+    await db.update(issueRecoveryActions).set({ cause, status: "active", ownerType: "board",
+      evidence: { runId, systemRecovery, workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId,
+          status: "blocked", stage: "verifying_stop", attempt: 1, attemptLimit: 6, requestIds: [] },
+        workspaceFinalizationBlock: { schema: "paperclip.native-workspace-finalization-block.v1", companyId, issueId, runId,
+          agentId: source.agentId, resultId: result.id, resultSha256: result.canonicalSha256, contractId: result.completionContractId,
+          contractSha256: result.completionContractId, identityContextId: null, responsibleUserId: null,
+          statusVersion: task.statusVersion, priorDecisionId: task.lastStatusDecisionId } },
+    }).where(eq(issueRecoveryActions.id, f.actionId));
+    return { ...f, receipts, result };
+  }
+
+  it.each([
+    ["native_workspace_sync_out_retry_exhausted", "todo"],
+    ["native_workspace_sync_out_unrecoverable", "in_review"],
+  ])("sweeps a destroyed native export hold (%s) once and restores %s", async (cause, status) => {
+    const f = await exportHold(cause, status === "in_review");
+    const due = async () => (await retainedWorkspaceCandidates(db, undefined, false, true, [], true)).map(row => row.action.id);
+    expect(await due()).toContain(f.actionId);
+    expect(await nextWorkspaceRecoveryAt(db)).toBe(0);
+    await Promise.all(await reconcileRetainedWorkspaces(db, f.environmentRuntime, async () => {}, true) ?? []);
+    expect(await action(f.actionId)).toMatchObject({ status: "resolved", outcome: "restored", evidence: {
+      executionReconciliation: { runId: f.runId, providerStopped: true, actionOutcome: "completed" },
+      continuationDelivery: "pending" } });
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0].status).toBe(status);
+    expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId)))[0]
+      .failureDetail?.replacementDenied).toBe("retained_source_unverifiable_continued_from_last_saved");
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+    expect(await due()).not.toContain(f.actionId);
+    expect((await run(f.runId)).resultJson?.apiToolReceipts).toEqual(f.receipts);
+    expect(f.runtime.resumeRunLease).not.toHaveBeenCalled();
+  });
+
+  it.each(["execution_not_stopped", "external_action_uncertain", "side_effect_pending"])(
+    "keeps a destroyed native export hold for %s", async reason => {
+      const f = await exportHold();
+      const { companyId, issueId, runId, result } = f;
+      if (reason === "execution_not_stopped") {
+        await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId,
+          environmentId: f.lease.environmentId, provider: "daytona", providerLeaseId: randomUUID(), leasePolicy: "ephemeral",
+          status: "released", cleanupStatus: "success", releasedAt: new Date() });
+      } else if (reason === "external_action_uncertain") {
+        await db.update(heartbeatRuns).set({ resultJson: { apiToolReceipts: {
+          publish: { state: "completed", result: { outcome: "unknown" } } } } }).where(eq(heartbeatRuns.id, runId));
+      } else {
+        const [assessment] = await db.insert(workAssessments).values({ companyId, issueId, runId,
+          contractId: result.completionContractId, resultId: result.id, triggerKind: "run", triggerActorCompanyId: companyId,
+          priorIssueStatus: "in_progress", priorStatusVersion: 1, policyVersion: "test", assessmentJson: {}, inputDigest: runId }).returning();
+        const [decision] = await db.insert(statusDecisions).values({ companyId, issueId, runId, assessmentId: assessment.id,
+          decisionVersion: 1, policyVersion: "test", fromStatus: "in_progress", toStatus: "blocked", reasonCode: "test",
+          decisionJson: {}, decisionDigest: runId }).returning();
+        await db.update(nativeRunFinalizations).set({ assessmentId: assessment.id, decisionId: decision.id })
+          .where(eq(nativeRunFinalizations.runId, runId));
+        await db.insert(statusDecisionEffects).values({ companyId, issueId, decisionId: decision.id, ordinal: 1,
+          effectKind: "wake", targetType: "issue", idempotencyKey: runId, payload: {} });
+      }
+      await recoverRetainedWorkspace(f.input);
+      expect(await action(f.actionId)).toMatchObject({ status: "active", evidence: { retainedSourceFallbackCheck: { reason } } });
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].status).toBe("blocked");
+    });
 
   it("rechecks every allocation before settling an already destroyed source", async () => {
     const f = await noReplayHold("cancelled");

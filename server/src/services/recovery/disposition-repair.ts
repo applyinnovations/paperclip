@@ -119,6 +119,12 @@ export type ActiveRecoveryReadinessTarget = {
   issueId: string;
   /** The routine the issue's unblock descriptor hands off to (see `unblockWakeRoutineId`). */
   wakeRoutineId?: string | null;
+  /**
+   * Only a wake requested after this counts as a new source path. A blocked-root
+   * escalation passes its creation time: a wake already stranded when it was
+   * escalated cannot show that the root recovered (APP-8009).
+   */
+  wakesRequestedAfter?: Date | null;
 };
 
 export type ActiveRecoveryReadinessFacts = DurableWaitingFacts & {
@@ -182,6 +188,7 @@ export async function readActiveRecoveryReadinessBatch(
   const companyIds = targets.map((target) => target.companyId);
   const issueIds = targets.map((target) => target.issueId);
   const wakeRoutineIds = targets.map((target) => target.wakeRoutineId ?? null);
+  const wakesRequestedAfter = targets.map((target) => target.wakesRequestedAfter?.toISOString() ?? null);
 
   const rows = await db.execute<ActiveRecoveryReadinessFacts>(sql`with targets as (
     select *
@@ -189,14 +196,16 @@ export async function readActiveRecoveryReadinessBatch(
       ${sql.param(actionIds)}::uuid[],
       ${sql.param(companyIds)}::uuid[],
       ${sql.param(issueIds)}::uuid[],
-      ${sql.param(wakeRoutineIds)}::uuid[]
-    ) as t(action_id, company_id, issue_id, wake_routine_id)
+      ${sql.param(wakeRoutineIds)}::uuid[],
+      ${sql.param(wakesRequestedAfter)}::timestamptz[]
+    ) as t(action_id, company_id, issue_id, wake_routine_id, wakes_requested_after)
   ),
   null_issue_active_wakes as materialized (
     select
       ${agentWakeupRequests.companyId} as company_id,
       ${agentWakeupRequests.payload} ->> 'taskId' as task_id,
-      coalesce(${agentWakeupRequests.payload} ->> 'recoveryActionId', '') as recovery_action_id
+      coalesce(${agentWakeupRequests.payload} ->> 'recoveryActionId', '') as recovery_action_id,
+      ${agentWakeupRequests.requestedAt} as requested_at
     from ${agentWakeupRequests}
     where ${agentWakeupRequests.companyId} in (select distinct company_id from targets)
       and ${agentWakeupRequests.status} in (${ACTIVE_WAKEUP_STATUSES_SQL})
@@ -260,12 +269,14 @@ export async function readActiveRecoveryReadinessBatch(
           and ${agentWakeupRequests.status} in (${ACTIVE_WAKEUP_STATUSES_SQL})
           and (${agentWakeupRequests.payload} ->> 'issueId') = target.issue_id::text
           and coalesce(${agentWakeupRequests.payload} ->> 'recoveryActionId', '') <> target.action_id::text
+          and (target.wakes_requested_after is null or ${agentWakeupRequests.requestedAt} > target.wakes_requested_after)
       )
       or exists (
         select 1 from null_issue_active_wakes wake
         where wake.company_id = target.company_id
           and wake.task_id = target.issue_id::text
           and wake.recovery_action_id <> target.action_id::text
+          and (target.wakes_requested_after is null or wake.requested_at > target.wakes_requested_after)
       )
     ) as "hasNewSourcePath"
   from targets as target`);

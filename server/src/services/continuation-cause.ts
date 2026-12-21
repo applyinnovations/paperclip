@@ -27,6 +27,7 @@ import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
 import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "./native-runtime/remote-recovery-lease-mismatch.js";
 import { isProviderAccessActionRequired, providerAccessFailureSql } from "./ai-auth-failure.js";
+import { DATABASE_UNAVAILABLE_CODE } from "./database-unavailable-wait.js";
 import { NATIVE_INTERACTION_SELF_APPROVAL } from "./native-runtime/native-interaction-self-approval.js";
 
 export const PERSON_OWNED_FAILURE_CODES = [
@@ -89,6 +90,7 @@ export const DEDICATED_WAIT_RETRY_FAILURE_CODES = [
   WORKSPACE_STORAGE_PENDING_CODE,
   WORKSPACE_STORAGE_INCOMPLETE_CODE,
   WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
+  DATABASE_UNAVAILABLE_CODE,
 ] as const;
 
 export function isWaitRetryFailureCode(code: string | null | undefined): boolean {
