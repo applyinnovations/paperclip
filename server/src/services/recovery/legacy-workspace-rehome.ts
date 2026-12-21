@@ -86,7 +86,11 @@ export async function rehomeStrandedLegacyWorkspaceTasks(db: Db, wake: RehomeWak
 }
 
 /** Which recovery pass owes a wake: the evidence key it records it under, and how the woken run starts. */
-export type PendingRecoveryWake = { key: string; actorId: string; forceFreshSession: boolean };
+export type PendingRecoveryWake = {
+  key: string; actorId: string; forceFreshSession: boolean;
+  /** Recovery action kinds whose settlements record this wake; stranded escalations by default. */
+  kinds?: readonly string[];
+};
 // A session saved in the shared workspace never resumes in the new one.
 const REHOME_WAKE: PendingRecoveryWake = { key: "legacyWorkspaceRehome", actorId: "legacy-workspace-rehome", forceFreshSession: true };
 
@@ -103,7 +107,7 @@ export async function deliverPendingRecoveryWakes(db: Db, wake: RehomeWakeup, sc
   const pendingIn = and(
     scope.companyId ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
     scope.issueId ? eq(issueRecoveryActions.sourceIssueId, scope.issueId) : undefined,
-    eq(issueRecoveryActions.kind, STRANDED_KIND), eq(issueRecoveryActions.status, "resolved"),
+    inArray(issueRecoveryActions.kind, [...(kind.kinds ?? [STRANDED_KIND])]), eq(issueRecoveryActions.status, "resolved"),
     sql`${wakeField(kind.key, "wake")} = 'pending'`);
   const pending = await db.select({ actionId: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
     issueId: issueRecoveryActions.sourceIssueId, agentId: issues.assigneeAgentId,
