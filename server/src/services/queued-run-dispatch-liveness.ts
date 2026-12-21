@@ -1,7 +1,7 @@
 import { and, asc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
 import { agents, companies, heartbeatRuns, type Db } from "@paperclipai/db";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "./instance-settings.js";
-import { maxConcurrentRunsSql } from "./heartbeat/timer-policy.js";
+import { maxConcurrentRunsSql, parseHeartbeatPolicy } from "./heartbeat/timer-policy.js";
 import { runOccupiesConcurrencySlotSql } from "./heartbeat/run-slot-admission.js";
 
 export const QUEUED_RUN_REDRIVE_AFTER_MS = 60_000;
@@ -22,10 +22,28 @@ export type UndispatchedQueuedRun = {
 
 export type UndispatchedQueuedRunCursor = { at: string; runId: string };
 type PageCursor = UndispatchedQueuedRunCursor;
+/** Agent id to its run cap at one instant. */
+export type AgentRunCaps = Readonly<Record<string, number>>;
 
-/** One page of undispatched queued runs. Live runs are counted once per agent. */
+/** The cap at `now` of every agent in scope with a queued run, computed as
+ * `parseHeartbeatPolicy(agent, now).maxConcurrentRuns`, the cap run-slot
+ * admission and `startNextQueuedRunForAgent` claim under. An active
+ * `heartbeat.concurrencySchedule` window raises or lowers it, which
+ * `maxConcurrentRunsSql()` cannot see. */
+export async function readAgentRunCaps(db: Db, companyId: string | undefined, now = new Date()): Promise<AgentRunCaps> {
+  const rows = await db.select({ id: agents.id, adapterType: agents.adapterType, adapterConfig: agents.adapterConfig,
+    runtimeConfig: agents.runtimeConfig }).from(agents)
+    .where(and(companyId ? eq(agents.companyId, companyId) : undefined,
+      sql`exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.agentId} = ${agents.id}
+        and ${heartbeatRuns.companyId} = ${agents.companyId} and ${heartbeatRuns.status} = 'queued')`));
+  return Object.fromEntries(rows.map(agent => [agent.id, parseHeartbeatPolicy(agent, now).maxConcurrentRuns]));
+}
+
+/** One page of undispatched queued runs. Live runs are counted once per agent
+ * and compared with the agent's cap in `caps`; an agent missing from `caps`
+ * (queued after they were read) falls back to its base cap. */
 export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undefined, createdAfter: Date | null | undefined,
-  after: PageCursor | null, limit: number) {
+  after: PageCursor | null, limit: number, caps: AgentRunCaps) {
   const liveRuns = db.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     count: sql<number>`count(*)`.as("live_count") }).from(heartbeatRuns)
     .where(and(inArray(heartbeatRuns.status, ["running", "scheduled_retry"]),
@@ -51,7 +69,8 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
       eq(agents.lifecycleState, "ready"),
       notInArray(agents.status, NOT_READY_AGENT_STATUSES),
       after ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${after.at}::timestamptz, ${after.runId}::uuid)` : undefined,
-      sql`coalesce(${liveRuns.count}, 0) < ${maxConcurrentRunsSql()}`,
+      sql`coalesce(${liveRuns.count}, 0) < coalesce((${JSON.stringify(caps)}::jsonb ->> ${agents.id}::text)::int,
+        ${maxConcurrentRunsSql()})`,
       sql`not exists (select 1 from ${heartbeatRuns} task_live
         where task_live.company_id = ${heartbeatRuns.companyId}
           and task_live.context_snapshot->>'issueId' = coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')
@@ -62,31 +81,35 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
 }
 
 async function listUndispatchedQueuedRunPage(db: Db, companyId: string | undefined, createdAfter: Date | null | undefined,
-  after: PageCursor | null, limit: number): Promise<Array<UndispatchedQueuedRun & { cursorAt: string }>> {
-  return undispatchedQueuedRunPageQuery(db, companyId, createdAfter, after, limit);
+  after: PageCursor | null, limit: number, caps: AgentRunCaps): Promise<Array<UndispatchedQueuedRun & { cursorAt: string }>> {
+  return undispatchedQueuedRunPageQuery(db, companyId, createdAfter, after, limit, caps);
 }
 
 /** Every undispatched queued run, read page by page with no cap; one
  * company's runs when `companyId` is given. `createdAfter` is the worktree
- * execution cutoff: dispatch never starts a run created before it. */
+ * execution cutoff: dispatch never starts a run created before it. Agent caps
+ * are evaluated at `now`. */
 export async function listUndispatchedQueuedRuns(db: Db,
-  options: { companyId?: string; createdAfter?: Date | null; pageSize?: number } = {}):
+  options: { companyId?: string; createdAfter?: Date | null; pageSize?: number; now?: Date } = {}):
   Promise<UndispatchedQueuedRun[]> {
   return (await readUndispatchedQueuedRuns(db, options)).runs;
 }
 
 /** Reads from `after` until the set ends or `maxRuns` rows were read. `next`
- * is where a later read continues, or null when the set was read to its end. */
+ * is where a later read continues, or null when the set was read to its end.
+ * Agent caps are read once, at `now`, and every page is filtered by them in
+ * SQL, so a short page still means the set has ended. */
 export async function readUndispatchedQueuedRuns(db: Db, options: { companyId?: string; createdAfter?: Date | null;
-  pageSize?: number; after?: UndispatchedQueuedRunCursor | null; maxRuns?: number } = {}):
+  pageSize?: number; after?: UndispatchedQueuedRunCursor | null; maxRuns?: number; now?: Date } = {}):
   Promise<{ runs: UndispatchedQueuedRun[]; next: UndispatchedQueuedRunCursor | null }> {
   const pageSize = options.pageSize ?? UNDISPATCHED_PAGE_SIZE;
   const maxRuns = options.maxRuns ?? Number.POSITIVE_INFINITY;
   const runs: UndispatchedQueuedRun[] = [];
   let after: PageCursor | null = options.after ?? null;
+  const caps = await readAgentRunCaps(db, options.companyId, options.now ?? new Date());
   for (;;) {
     const want = Math.min(pageSize, maxRuns - runs.length);
-    const page = await listUndispatchedQueuedRunPage(db, options.companyId, options.createdAfter, after, want);
+    const page = await listUndispatchedQueuedRunPage(db, options.companyId, options.createdAfter, after, want, caps);
     runs.push(...page.map(({ cursorAt: _cursorAt, ...run }) => run));
     if (page.length < want) return { runs, next: null };
     const last = page[page.length - 1]!;
