@@ -2006,7 +2006,9 @@ describe("createHttp2BridgeServer + createSandboxHttp2BridgeGateway", () => {
       const forwardedCount = seen.length;
       for (const requestPath of [
         "/api/heartbeat-runs/run-1/cancel",
-        "/api/issues/issue-1/recovery-actions/resolve",
+        "/api/issues/issue-1/recovery-actions/confirm-owner-gone",
+        "/api/issues/issue-1/recovery-actions/retry-workspace-export",
+        "/api/issues/issue-1/recovery-actions/resolve/extra",
       ]) {
         const response = await gateway.forwardRequest({
           method: "POST", path: requestPath, query: "", headers: {},
@@ -2015,6 +2017,17 @@ describe("createHttp2BridgeServer + createSandboxHttp2BridgeGateway", () => {
         expect(response.status).toBe(403);
       }
       expect(seen).toHaveLength(forwardedCount);
+
+      const resolvePath = "/api/issues/issue-1/recovery-actions/resolve";
+      const resolveResponse = await gateway.forwardRequest({
+        method: "POST", path: resolvePath, query: "", headers: { "content-type": "application/json" },
+        body: Buffer.from(JSON.stringify({ outcome: "restored" })), receivedToken: BRIDGE_TOKEN,
+      });
+      expect(resolveResponse.status).toBe(200);
+      expect(JSON.parse(resolveResponse.body.toString("utf8"))).toEqual({ path: resolvePath });
+      expect(seen).toHaveLength(forwardedCount + 1);
+      expect(seen.at(-1)).toMatchObject({ method: "POST", pathname: resolvePath });
+      expect(seen.at(-1)?.headers.authorization).toBeUndefined();
     } finally {
       await gateway.close();
       await handle.close();

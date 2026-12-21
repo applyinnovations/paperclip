@@ -1687,7 +1687,6 @@ describe("sandbox callback bridge", () => {
     { method: "POST", path: "/api/heartbeat-runs/run-1/cancel" },
     { method: "POST", path: "/api/heartbeat-runs/run-1/retry" },
     { method: "POST", path: "/api/heartbeat-runs/run-1/watchdog-decisions" },
-    { method: "POST", path: "/api/issues/issue-1/recovery-actions/resolve" },
     { method: "POST", path: "/api/issues/issue-1/recovery-actions/retry-workspace-export" },
     { method: "GET", path: "/api/heartbeat-runs/run-1/provider-trace" },
     { method: "GET", path: "/api/companies/co-1/provider-traces" },
@@ -1695,6 +1694,34 @@ describe("sandbox callback bridge", () => {
   ])("keeps execution control and unrelated reads denied: $method $path", (request) => {
     expect(authorizeSandboxCallbackBridgeRequestWithRoutes(request))
       .toBe(`Route not allowed: ${request.method} ${request.path}`);
+  });
+
+  it("admits only POST for recovery-actions resolve and keeps other recovery subpaths denied on both transports", () => {
+    const resolvePath = "/api/issues/issue-1/recovery-actions/resolve";
+    const deniedRequests = [
+      { method: "GET", path: resolvePath },
+      { method: "PUT", path: resolvePath },
+      { method: "PATCH", path: resolvePath },
+      { method: "DELETE", path: resolvePath },
+      { method: "POST", path: `${resolvePath}/extra` },
+      { method: "POST", path: `${resolvePath}/` },
+      { method: "POST", path: "/api/issues/issue-1/recovery-actions/confirm-owner-gone" },
+      { method: "POST", path: "/api/issues/issue-1/recovery-actions/confirm-run-stopped" },
+      { method: "POST", path: "/api/issues/issue-1/recovery-actions/confirm-controller-stopped" },
+      { method: "POST", path: "/api/issues/issue-1/recovery-actions/resume-workspace-finalization" },
+      { method: "POST", path: "/api/issues/issue-1/recovery-actions/retry-workspace-export" },
+      { method: "POST", path: "/api/issues/issue-1/recovery-actions/recover-workspace" },
+      { method: "POST", path: "/api/issues/issue-1/recovery-actions/reconstruct-workspace" },
+    ];
+    for (const routes of [undefined, HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST]) {
+      expect(
+        authorizeSandboxCallbackBridgeRequestWithRoutes({ method: "POST", path: resolvePath }, routes),
+      ).toBeNull();
+      for (const request of deniedRequests) {
+        expect(authorizeSandboxCallbackBridgeRequestWithRoutes(request, routes))
+          .toBe(`Route not allowed: ${request.method} ${request.path}`);
+      }
+    }
   });
 
   it("allows instruction bundle reads but keeps bundle writes and other bundle routes denied", () => {

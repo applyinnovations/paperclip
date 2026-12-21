@@ -181,6 +181,8 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "GET", path: /^\/api\/heartbeat-runs\/[^/]+$/ },
   { method: "GET", path: /^\/api\/heartbeat-runs\/[^/]+\/(?:events|log|workspace-operations|issues)$/ },
   { method: "GET", path: /^\/api\/issues\/[^/]+\/(?:runs|recovery-actions)$/ },
+  // Agent-owned recovery resolution; server enforces issue:mutate, run ID, and assertBoard for board-only actions.
+  { method: "POST", path: /^\/api\/issues\/[^/]+\/recovery-actions\/resolve$/ },
 
   // Task-bound email actions. Company, inbox ownership, task/run authority,
   // and action policies are enforced by the controller; mailbox setup stays denied.

@@ -22,7 +22,11 @@ inferring a failure cause.
 
 Start with recent run summaries, correlate exact task/run/workspace IDs, then
 read only the necessary events or log excerpts. Report result caps and denied
-reads explicitly. These routes do not authorize retry, cancellation, replay,
-workspace repair, recovery resolution, or provider resource changes. Execution
-control writes and provider-trace administration remain outside this bridge
-diagnostic surface. Do not borrow a user token to work around a denial.
+reads explicitly. These diagnostic read routes do not authorize retry, cancellation,
+replay, workspace repair, board-only recovery endpoints (`confirm-owner-gone`,
+`confirm-run-stopped`, `resume-workspace-finalization`, `retry-workspace-export`),
+or provider resource changes (`POST /api/issues/:issueId/recovery-actions/resolve`
+is admitted separately for agent-owned recovery resolution subject to controller
+authorization). Execution control writes and provider-trace administration remain
+outside this bridge diagnostic surface. Do not borrow a user token to work around
+a denial.
