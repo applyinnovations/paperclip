@@ -13,7 +13,7 @@ import request from "supertest";
 import { taskWorkspaceRoutes } from "../routes/task-workspaces.js";
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/error-handler.js";
-import { agents, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, executionWorkspaceRepositories, executionWorkspaceRepositoryAccess, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations, principalPermissionGrants, projectAccessMembers, projects, projectWorkspaces } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, executionWorkspaceRepositories, executionWorkspaceRepositoryAccess, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations, principalPermissionGrants, projectAccessMembers, projects, projectWorkspaces } from "@paperclipai/db";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { authorizationService, canActorReadExecutionWorkspace } from "../services/authorization.js";
 import { assertChatExecutionDefaultsAccess } from "../services/chat-execution-defaults.js";
@@ -400,6 +400,90 @@ const support = await getEmbeddedPostgresTestSupport();
         : issueService(db).update(f.issueId, { executionWorkspaceId: null });
       return { ...f, run, lease, svc, change };
     }
+
+    async function addCleanRun(f: Awaited<ReturnType<typeof settledNativeTask>>) {
+      await db.update(heartbeatRuns).set({ createdAt: new Date(0) }).where(eq(heartbeatRuns.id, f.run.id));
+      const [run] = await db.insert(heartbeatRuns).values({
+        companyId: f.companyId, agentId: f.run.agentId, nativeIssueId: f.issueId,
+        runtimeMode: "native", status: "succeeded", finishedAt: new Date(),
+      }).returning();
+      await db.insert(nativeRunFinalizations).values({
+        companyId: f.companyId, issueId: f.issueId, runId: run.id, phase: "committed",
+      });
+      await db.insert(workspaceOperations).values({
+        companyId: f.companyId, issueId: f.issueId, heartbeatRunId: run.id,
+        executionWorkspaceId: f.workspaceId, phase: "workspace_finalize", status: "succeeded",
+      });
+    }
+
+    it("blocks a current lease but allows rebinding after a newer clean run without deleting history", async () => {
+      const f = await settledNativeTask();
+      await db.update(environmentLeases).set({ status: "active", releasedAt: null, cleanupStatus: null })
+        .where(eq(environmentLeases.id, f.lease.id));
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => { req.actor = f.actor; next(); });
+      app.use("/api", issueRoutes(db, {} as never));
+      app.use(errorHandler);
+      const patch = () => request(app).patch(`/api/issues/${f.issueId}`).send({
+        executionWorkspaceId: null, executionWorkspaceSettings: { mode: "shared_workspace" },
+      });
+      if (entryPoint === "legacy update") {
+        const response = await patch().expect(409);
+        expect(response.body.error).toMatch(/still owns its workspace/);
+      } else {
+        await expect(f.change()).rejects.toThrow(/Previous task run/);
+      }
+
+      await db.insert(workspaceOperations).values({
+        companyId: f.companyId, issueId: f.issueId, heartbeatRunId: f.run.id,
+        executionWorkspaceId: f.workspaceId, phase: "workspace_finalize", status: "failed",
+      });
+      await addCleanRun(f);
+      if (entryPoint === "legacy update") await patch().expect(200);
+      else await f.change();
+      expect(await f.svc.inspectTaskWorkspace(f.companyId, f.issueId, f.actor))
+        .toMatchObject({ workspace: null, pendingSelection: null });
+      expect(await db.select().from(environmentLeases).where(eq(environmentLeases.id, f.lease.id)))
+        .toMatchObject([{ status: "active", releasedAt: null }]);
+    });
+
+    it("ignores failed cleanup on a superseded run even if cleanup was updated last", async () => {
+      const f = await settledNativeTask();
+      await addCleanRun(f);
+      await db.update(environmentLeases).set({ cleanupStatus: "failed", updatedAt: new Date() })
+        .where(eq(environmentLeases.id, f.lease.id));
+      await db.update(nativeRunFinalizations).set({ updatedAt: new Date() })
+        .where(eq(nativeRunFinalizations.runId, f.run.id));
+      await f.change();
+      expect(await f.svc.inspectTaskWorkspace(f.companyId, f.issueId, f.actor)).toMatchObject({ workspace: null });
+    });
+
+    it("preserves an older workspace recovery action until it settles", async () => {
+      const f = await settledNativeTask();
+      await addCleanRun(f);
+      const [action] = await db.insert(issueRecoveryActions).values({
+        companyId: f.companyId, sourceIssueId: f.issueId, kind: "workspace_recovery",
+        cause: "native_workspace_sync_out_retry_exhausted", fingerprint: randomUUID(),
+        evidence: { runId: f.run.id }, nextAction: "Recover workspace",
+      }).returning();
+      await expect(f.change()).rejects.toThrow(/workspace|Previous task run/);
+      await db.update(issueRecoveryActions).set({ status: "resolved" }).where(eq(issueRecoveryActions.id, action.id));
+      await f.change();
+    });
+
+    it("keeps an older finalizer owner fenced across a newer clean run", async () => {
+      const f = await settledNativeTask();
+      await db.update(nativeRunFinalizations).set({ leaseOwner: "controller" }).where(eq(nativeRunFinalizations.runId, f.run.id));
+      await addCleanRun(f);
+      await expect(f.change()).rejects.toThrow(/workspace|Previous task run/);
+    });
+
+    it.each(["released", "expired", "failed"])("allows a %s lease with a missing release timestamp", async status => {
+      const f = await settledNativeTask();
+      await db.update(environmentLeases).set({ status, releasedAt: null }).where(eq(environmentLeases.id, f.lease.id));
+      await f.change();
+    });
 
     it.each(["native_retry_cancelled", "native_permission_declined"])("allows a settled %s without deleting its historical failure", async (failureCode) => {
       const f = await settledNativeTask(failureCode);

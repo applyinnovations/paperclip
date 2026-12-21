@@ -44,6 +44,7 @@ import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { taskWorkspaceSelectionSchema, type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
 import { authorizationService, executionWorkspaceReadSqlCondition, projectReadSqlCondition, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import type { SQL } from "drizzle-orm";
+import { activeWorkspaceRecoveryActionSql } from "./workspace-recovery-obligation.js";
 import { nativeSessionProviderEvidence } from "./native-runtime/native-session-resume.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { notifyTerminalWorkspaceWork, TERMINAL_WORKSPACE_PLUGIN_HINT, type TerminalWorkspaceTargets } from "./terminal-workspace-work.js";
@@ -1503,19 +1504,38 @@ type WorkspaceOverviewIssueRow = WorkspaceOverviewLinkedIssue & {
 async function hasPendingTaskWorkspaceRecovery(tx: DbTransaction, input: {
   companyId: string; issueId: string; excludeRunId?: string;
 }) {
-  const rows = await tx.select({ finalization: nativeRunFinalizations, run: heartbeatRuns })
-    .from(nativeRunFinalizations).innerJoin(heartbeatRuns, and(
-      eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId), eq(heartbeatRuns.id, nativeRunFinalizations.runId),
-    )).where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.issueId),
-      input.excludeRunId ? ne(nativeRunFinalizations.runId, input.excludeRunId) : undefined));
-  if (rows.length === 0) return false;
-  if (rows.some(({ finalization, run }) => finalization.leaseOwner ||
-      !["committed", "terminal_failure"].includes(finalization.phase) ||
-      !["succeeded", "interrupted", "failed", "cancelled", "timed_out"].includes(run.status))) return true;
-  const runIds = rows.map(({ run }) => run.id);
+  const ownsWorkspace = sql<boolean>`(
+    ${nativeRunFinalizations.leaseOwner} is not null
+    or ${nativeRunFinalizations.phase} not in ('committed', 'terminal_failure')
+    or ${heartbeatRuns.status} not in ('succeeded', 'interrupted', 'failed', 'cancelled', 'timed_out')
+    or ${activeWorkspaceRecoveryActionSql(
+      sql`${nativeRunFinalizations.companyId}`, sql`${nativeRunFinalizations.issueId}`, sql`${nativeRunFinalizations.runId}`,
+    )}
+  )`;
+  const [candidate] = await tx.select({
+    ownsWorkspace: ownsWorkspace.as("owns_workspace"),
+    finalization: { phase: nativeRunFinalizations.phase, resultId: nativeRunFinalizations.resultId },
+    run: {
+      id: heartbeatRuns.id, runtimeMode: heartbeatRuns.runtimeMode, status: heartbeatRuns.status,
+      finishedAt: heartbeatRuns.finishedAt, processPid: heartbeatRuns.processPid,
+      processGroupId: heartbeatRuns.processGroupId, resultJson: heartbeatRuns.resultJson,
+      runnerProfileJson: heartbeatRuns.runnerProfileJson,
+    },
+  }).from(nativeRunFinalizations).innerJoin(heartbeatRuns, and(
+    eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId), eq(heartbeatRuns.id, nativeRunFinalizations.runId),
+  )).where(and(
+    eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.issueId),
+    input.excludeRunId ? ne(nativeRunFinalizations.runId, input.excludeRunId) : undefined,
+  )).orderBy(fields => [
+    desc(fields.ownsWorkspace), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id),
+  ]).limit(1);
+  if (!candidate) return false;
+  if (candidate.ownsWorkspace) return true;
+  const { run, finalization } = candidate;
   const [pendingLease] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
-    eq(environmentLeases.companyId, input.companyId), inArray(environmentLeases.heartbeatRunId, runIds),
+    eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, run.id),
     or(and(isNull(environmentLeases.releasedAt),
+        sql`${environmentLeases.status} not in ('released', 'expired', 'failed')`,
         sql`not coalesce(${environmentLeases.status} = 'retained'
           and ${environmentLeases.leasePolicy} = 'reuse_by_environment'
           and ${environmentLeases.cleanupStatus} = 'success', false)`),
@@ -1523,33 +1543,24 @@ async function hasPendingTaskWorkspaceRecovery(tx: DbTransaction, input: {
       sql`${environmentLeases.metadata} ? 'nativeWorkspaceExportResume'`),
   )).limit(1);
   if (pendingLease) return true;
-  const operations = await tx.select({ runId: workspaceOperations.heartbeatRunId, status: workspaceOperations.status })
+  const [operation] = await tx.select({ status: workspaceOperations.status })
     .from(workspaceOperations).where(and(eq(workspaceOperations.companyId, input.companyId),
-      inArray(workspaceOperations.heartbeatRunId, runIds), eq(workspaceOperations.phase, "workspace_finalize")))
+      eq(workspaceOperations.heartbeatRunId, run.id), eq(workspaceOperations.phase, "workspace_finalize")))
     .orderBy(desc(workspaceOperations.createdAt),
-      asc(sql`case when ${workspaceOperations.status} = 'succeeded' then 1 else 0 end`));
-  const latest = new Map<string, string>();
-  for (const operation of operations) {
-    if (operation.runId && !latest.has(operation.runId)) latest.set(operation.runId, operation.status);
-  }
-  const bootstrapRunIds = rows.filter(({ finalization, run }) => {
-    const recovery = parseObject(run.resultJson?.executionRecovery);
-    return run.runtimeMode === "native" && run.status === "failed" && run.finishedAt !== null
-      && finalization.phase === "terminal_failure" && finalization.resultId === null
-      && run.processPid === null && run.processGroupId === null
-      && recovery.kind === "bootstrap" && recovery.providerWorkStarted === false
-      && !hasWorkspaceRestoreFailure(run.resultJson)
-      && run.runnerProfileJson?.nativeWorkspaceSync == null
-      && run.runnerProfileJson?.nativeWorkspaceFinalizationOwner == null
-      && latest.get(run.id) === "failed";
-  }).map(({ run }) => run.id);
-  const providerEvidence = await nativeSessionProviderEvidence(tx, bootstrapRunIds);
-  const noWorkFailures = new Set(bootstrapRunIds.filter(id => !providerEvidence.has(id)));
-  return rows.some(({ finalization, run }) => {
-    const status = latest.get(run.id);
-    if (status !== undefined) return status !== "succeeded" && !noWorkFailures.has(run.id);
-    return finalization.phase === "terminal_failure" && finalization.resultId !== null;
-  });
+      asc(sql`case when ${workspaceOperations.status} = 'succeeded' then 1 else 0 end`)).limit(1);
+  if (!operation) return finalization.phase === "terminal_failure" && finalization.resultId !== null;
+  if (operation.status === "succeeded") return false;
+
+  const recovery = parseObject(run.resultJson?.executionRecovery);
+  const unusedBootstrap = operation.status === "failed" && run.runtimeMode === "native"
+    && run.status === "failed" && run.finishedAt !== null
+    && finalization.phase === "terminal_failure" && finalization.resultId === null
+    && run.processPid === null && run.processGroupId === null
+    && recovery.kind === "bootstrap" && recovery.providerWorkStarted === false
+    && !hasWorkspaceRestoreFailure(run.resultJson)
+    && run.runnerProfileJson?.nativeWorkspaceSync == null
+    && run.runnerProfileJson?.nativeWorkspaceFinalizationOwner == null;
+  return !unusedBootstrap || (await nativeSessionProviderEvidence(tx, [run.id])).has(run.id);
 }
 
 /**
