@@ -1941,10 +1941,9 @@ fs.readFileSync = function(path, ...args) {
     await writeFile(fixture, 'require("node:net").createServer().listen(0,"127.0.0.1",()=>process.stdout.write("ready\\n"));');
     let child: ReturnType<typeof spawn> | undefined;
     let probes = 0;
-    let healthyProbes = 0;
+    let waiting = false;
+    let monitorExit: number | null = null;
     const failedProbes = failure === "gateway" ? 3 : 1;
-    let releaseExitProbe!: () => void;
-    const exitProbeReady = new Promise<void>(resolve => { releaseExitProbe = resolve; });
     let settled = false;
     const ok = { exitCode: 0, signal: null, timedOut: false, stdout: "", stderr: "" };
     const execute = vi.fn(async (input: { command: string; args?: string[] }) => {
@@ -1963,14 +1962,17 @@ fs.readFileSync = function(path, ...args) {
         if (failure === "gateway") throw new Error("Request failed with status code 502");
         return { ...ok, exitCode: null, timedOut: true };
       }
-      if (label === "paperclip-runner-monitor" && probes > failedProbes + 1) await exitProbeReady;
+      const args = [...(input.args ?? [])];
+      // Announce the first local sleep after the real verifier succeeds.
+      if (label === "paperclip-runner-monitor") args[1] = 'sleep() { echo waiting; command sleep "$@"; }; ' + args[1];
       const observed = await new Promise<{ exitCode: number | null; signal: null; timedOut: boolean; stdout: string; stderr: string }>(resolve => {
-        execFile(input.command, input.args ?? [], { timeout: 2_000 }, (error, stdout, stderr) => resolve({
+        const probe = execFile(input.command, args, { timeout: 3_000 }, (error, stdout, stderr) => resolve({
           exitCode: error ? typeof error.code === "number" ? error.code : null : 0,
           signal: null, timedOut: !!error?.killed, stdout, stderr,
         }));
+        if (label === "paperclip-runner-monitor") probe.stdout?.once("data", () => { waiting = true; });
       });
-      if (label === "paperclip-runner-monitor" && observed.exitCode === 0 && !observed.timedOut) healthyProbes++;
+      if (label === "paperclip-runner-monitor") monitorExit = observed.exitCode;
       return observed;
     });
     const handle = createRemoteRunnerProcessLauncher({
@@ -1980,7 +1982,7 @@ fs.readFileSync = function(path, ...args) {
     })({ command: fixture, args: [], cwd: root, environment: {} });
     void handle.completion.then(() => { settled = true; }, () => { settled = true; });
     try {
-      await vi.waitFor(() => expect(healthyProbes).toBe(1), { timeout: 5_000 });
+      await vi.waitFor(() => expect(waiting).toBe(true), { timeout: 5_000 });
       expect(settled).toBe(false);
       expect(handle.isExitConfirmed?.()).toBe(false);
       expect(handle.startedAt).toBe("2026-10-19T00:00:00.000Z");
@@ -1988,21 +1990,26 @@ fs.readFileSync = function(path, ...args) {
       expect((await readFile(marker, "utf8")).split("\n")[1]).toBe(String(child!.pid));
       expect(execute.mock.calls.filter(([x]) => x.args?.[2] === "paperclip-runner-launch")).toHaveLength(1);
       const childStopped = new Promise<void>(resolve => { child!.once("exit", () => resolve()); });
-      child!.kill("SIGTERM");
+      const start = performance.now();
+      if (failure === "gateway") handle.child.kill("SIGTERM");
+      else child!.kill("SIGTERM");
       await childStopped;
-      releaseExitProbe();
       await handle.completion;
+      expect(performance.now() - start).toBeLessThan(2_000);
+      expect(monitorExit).toBe(45);
+      expect(probes).toBe(failedProbes + 1);
+      expect(execute.mock.calls.filter(([x]) => x.args?.[2] === "paperclip-runner-diagnostics")).toHaveLength(1);
       expect(handle.isExitConfirmed?.()).toBe(true);
     } finally {
       child?.kill("SIGKILL");
-      releaseExitProbe();
       await handle.completion.catch(() => undefined);
       await rm(root, { recursive: true, force: true });
     }
   });
 
   it.each([
-    [41, "marker_missing"], [44, "process_identity_changed"], [47, "process_generation_changed"], [1, "probe_failed"],
+    [41, "marker_missing"], [42, "marker_unsafe"], [43, "marker_read_failed"], [44, "process_identity_changed"],
+    [46, "fingerprint_unavailable"], [47, "process_generation_changed"], [48, "process_runner_id_missing"], [1, "probe_failed"],
   ] as const)("does not authorize replacement from health probe exit %s", async (exitCode, reason) => {
     let nonce = "";
     const ok = { exitCode: 0, signal: null, timedOut: false, stdout: "", stderr: "" };
@@ -2081,7 +2088,7 @@ fs.readFileSync = function(path, ...args) {
       expect(await failure).toEqual({ stage: "process_verification", reason: "probe_timeout" });
       expect(handle.isExitConfirmed?.()).toBe(false);
       const probes = execute.mock.calls.filter(([x]) => x.args?.[2] === "paperclip-runner-monitor");
-      expect(probes.map(([x]) => x.timeoutMs)).toEqual([10_000, 10_000, 9_250]);
+      expect(probes.map(([x]) => x.timeoutMs)).toEqual([25_000, 4_750]);
       expect(execute.mock.calls.filter(([x]) => x.args?.[2] === "paperclip-runner-launch")).toHaveLength(1);
     } finally { vi.useRealTimers(); }
   });
@@ -9621,11 +9628,17 @@ describe("native startup restart detachment", () => {
   it.each(["startup", "active"])("keeps healthy hot-restart adoption when another %s Stop cleanup exceeds the sweep deadline", async (mode) => {
     const { coordinateHeartbeatSchedulerShutdown } = await import("../../shutdown.js");
     const { createHeartbeatRecovery } = await import("../heartbeat/recovery.js");
-    const { writeHotRestartIntent, readHotRestartIntent } = await import("../hot-restart.js");
+    const { writeHotRestartIntent, readHotRestartIntent, readProcessStartedAt } = await import("../hot-restart.js");
+    // A non-root Nix shell can provide getconf only on PATH. Keep the real /proc start time.
+    const previousServerStartedAt = process.platform === "linux" && !existsSync("/usr/bin/getconf") && !existsSync("/bin/getconf")
+      ? await readProcessStartedAt(process.pid, {
+          linuxProcessStart: { clockTicksPerSecond: Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" })) },
+        })
+      : undefined;
     const home = await mkdtemp(join(tmpdir(), "native-restart-stop-sweep-"));
     const previousHome = process.env.PAPERCLIP_HOME;
     process.env.PAPERCLIP_HOME = home;
-    await writeHotRestartIntent({ previousServerPid: process.pid, previousServerIdentity: "test-controller" });
+    await writeHotRestartIntent({ previousServerPid: process.pid, previousServerIdentity: "test-controller", previousServerStartedAt });
     const stoppingExecution = structuredClone(execution);
     stoppingExecution.binding.runId = `restart-${mode}-stop-timeout`;
     stoppingExecution.session.normalizedSessionId = "d371f9bb-6c46-44c6-9e3a-026fa9be0153";

@@ -346,6 +346,7 @@ import {
   runnerStateAllowsFreshStart, runnerStateMatchesSettledExitPolicy, runnerStateRequestsFreshBootstrap,
   type SettledRemoteRunnerExitPolicy,
 } from "./remote-runner-recovery-diagnostics.js";
+import { readRemoteRunnerMonitor } from "./remote-runner-monitor.js";
 import { isPluginRpcTimeout, readRemoteRunnerRecoveryProbe, REMOTE_RUNNER_PLUGIN_STALL_BUDGET_MS, REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS, remoteRunnerPluginStall, type RemoteRunnerPluginStall } from "./remote-runner-recovery-probe.js";
 import { describeOwnFailedAttachment, inspectRemoteWarmSessionRecovery, isSettledRemoteWarmControlState, summarizePostTerminalEvents, type RemoteWarmSessionRecovery, unsettledControllerCommands, waitForLiveWarmSessionOwner } from "./remote-warm-session-recovery.js";
 import { assertNativeWarmIngressRetirement, nativeWarmIngressAllocation, nativeWarmIngressIdentity, type NativeWarmIngressClaim, type NativeWarmIngressOwner } from "./native-warm-ingress-ownership.js";
@@ -17216,28 +17217,11 @@ export function createRemoteRunnerProcessLauncher(input: {
 
       let supervisionUnknownSince: number | null = null;
       while (true) {
-        let observed: Awaited<ReturnType<typeof readRemoteRunnerRecoveryProbe>>;
+        const probeStarted = Date.now();
+        let observed: Awaited<ReturnType<typeof readRemoteRunnerMonitor>>;
         try {
-          observed = await readRemoteRunnerRecoveryProbe({
-            runner,
-            stage: "process_verification",
-            deadline: Date.now() + REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS,
-            readOnly: true,
-            request: {
-              command: "sh",
-              args: [
-                "-c",
-                REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT,
-                "paperclip-runner-monitor",
-                input.processIdentityPath,
-                identityNonce,
-                input.runnerInstanceId,
-                String(identity.pid),
-                ...(identity.processStartFingerprint ? [identity.processStartFingerprint] : []),
-              ],
-              bypassSession: true,
-            },
-          });
+          observed = await readRemoteRunnerMonitor(runner, input.processIdentityPath, identityNonce,
+            input.runnerInstanceId, identity.pid, identity.processStartFingerprint);
         } catch (error) {
           supervisionUnknownSince ??= Date.now();
           if (
@@ -17251,9 +17235,9 @@ export function createRemoteRunnerProcessLauncher(input: {
         }
         supervisionUnknownSince = null;
         if (observed.exitCode === 0 && !observed.timedOut) {
-          await new Promise<void>((resolve) =>
-            setTimeout(resolve, REMOTE_RUNNER_PROCESS_POLL_MS),
-          );
+          // Rate-limit immediate one-shot replies without adding a gap between windows.
+          const delay = probeStarted + REMOTE_RUNNER_PROCESS_POLL_MS - Date.now();
+          if (delay > 0) await new Promise<void>(resolve => setTimeout(resolve, delay));
           continue;
         }
         if (observed.exitCode !== 45) {
