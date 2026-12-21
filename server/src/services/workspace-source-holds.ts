@@ -40,19 +40,19 @@ type HoldProof = OwnerProof | {
   reason: "single_replica_lease";
   bootId: string;
   epoch: number;
-  priorBootId: string;
+  priorBootId: string | null;
   priorHostname: string | null;
   priorServerBootEpoch: number | null;
 };
 
 export type WorkspaceSourceHoldClaim =
-  | { claimed: true; tookOverFrom?: WorkspaceSourceHoldRecord; proof?: HoldProof }
+  | { claimed: true; recoveredReason?: "hold_record_unreadable"; tookOverFrom?: WorkspaceSourceHoldRecord; proof?: HoldProof }
   | { claimed: false; previous: WorkspaceSourceHoldRecord | null; reason: string };
 
-/** Holders in this process whose work has not stopped. */
-const runningHolders = new Set<string>();
+/** Keep keys until work stops, even if the file can no longer identify its holder. */
+const runningHolders = new Map<string, Set<string>>();
 
-export function beginWorkspaceSourceHolder(holderId: string) { runningHolders.add(holderId); }
+export function beginWorkspaceSourceHolder(holderId: string) { runningHolders.set(holderId, new Set()); }
 export function endWorkspaceSourceHolder(holderId: string) { runningHolders.delete(holderId); }
 
 export function workspaceSourceHoldsDirectory(): string {
@@ -143,15 +143,28 @@ export async function claimWorkspaceSourceHold(
   const existing = await readHold(key);
   let tookOverFrom: WorkspaceSourceHoldRecord | undefined;
   let proof: HoldProof | undefined;
+  let recoveredReason: "hold_record_unreadable" | undefined;
   if (existing.record && existing.record.holderId !== holderId) {
     const verdict = await holderStopped(existing.record, db);
     if (!verdict.stopped) return { claimed: false, previous: existing.record, reason: verdict.reason };
     tookOverFrom = existing.record;
     proof = verdict.proof;
   } else if (!existing.record && "corrupt" in existing && existing.corrupt) {
-    // Fail closed: an unreadable record may name a holder that is still running.
-    return { claimed: false, previous: null, reason: "hold_record_unreadable" };
+    // An exclusive writer excludes other boots, but lost local work can outlive its lock.
+    for (const [other, keys] of runningHolders) {
+      if (other !== holderId && keys.has(key)) return { claimed: false, previous: null, reason: "holder_running" };
+    }
+    const lease = db && await verifySingleReplicaLeaseHeld(db);
+    if (!lease?.held || lease.bootId !== currentControllerBootId()) {
+      return { claimed: false, previous: null, reason: "hold_record_unreadable" };
+    }
+    recoveredReason = "hold_record_unreadable";
+    proof = {
+      reason: "single_replica_lease", bootId: lease.bootId, epoch: lease.epoch,
+      priorBootId: null, priorHostname: null, priorServerBootEpoch: null,
+    };
   }
+  runningHolders.get(holderId)?.add(key);
   if (existing.record?.holderId !== holderId) {
     // The start time makes the stamp provable from another process.
     await currentProcessStartedAtMs().catch(() => null);
@@ -162,6 +175,7 @@ export async function claimWorkspaceSourceHold(
       acquiredAt: new Date().toISOString(),
     }, writes);
   }
+  if (recoveredReason) return { claimed: true, recoveredReason, proof };
   return { claimed: true, ...(tookOverFrom ? { tookOverFrom } : {}), ...(proof ? { proof } : {}) };
 }
 
