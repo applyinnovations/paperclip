@@ -13,26 +13,26 @@ import { buildHostServices } from "../services/plugin-host-services.js";
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const PEM = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
 
-const APPLY = "a9d886a3-e526-461c-95d6-d2d0d6b6c722";
-const CALILE = "0b6f3c0e-1c1d-4c39-9d43-6a3f9d1c2e01";
-const PLAYABLE = "7c2a5d4e-8f60-4b1a-a3c2-1d9e8f7a6b55";
+const COMPANY_A = "a9d886a3-e526-461c-95d6-d2d0d6b6c722";
+const COMPANY_B = "0b6f3c0e-1c1d-4c39-9d43-6a3f9d1c2e01";
+const COMPANY_C = "7c2a5d4e-8f60-4b1a-a3c2-1d9e8f7a6b55";
 const CONFIG_PATH = "/etc/paperclip/github-apps.json";
 
 const APPS = {
   apps: [
     {
-      companyId: APPLY,
+      companyId: COMPANY_A,
       appId: "5462605",
       installationId: "175009740",
-      privateKeyFile: "/var/run/github-apps/apply/private-key.pem",
-      webhookSecretFile: "/var/run/github-apps/apply/webhook-secret",
-      repositories: ["xlab-deployments"],
+      privateKeyFile: "/var/run/github-apps/company-a/private-key.pem",
+      webhookSecretFile: "/var/run/github-apps/company-a/webhook-secret",
+      repositories: ["deployments"],
     },
     {
-      companyId: CALILE,
+      companyId: COMPANY_B,
       appId: 6000001,
       installationId: 200000001,
-      privateKeyFile: "/var/run/github-apps/calile/private-key.pem",
+      privateKeyFile: "/var/run/github-apps/company-b/private-key.pem",
     },
   ],
 };
@@ -42,7 +42,7 @@ const SINGLE_ENV = {
   PAPERCLIP_GITHUB_APP_ID: "5462605",
   PAPERCLIP_GITHUB_APP_INSTALLATION_ID: "175009740",
   PAPERCLIP_GITHUB_APP_PRIVATE_KEY_FILE: "/var/run/paperclip-github-app/private-key.pem",
-  PAPERCLIP_GITHUB_APP_COMPANY_IDS: APPLY,
+  PAPERCLIP_GITHUB_APP_COMPANY_IDS: COMPANY_A,
 };
 
 const readConfigFile = (document: unknown) => (file: string) => {
@@ -85,14 +85,14 @@ describe("per-company GitHub App configuration", () => {
       webhookSecretFile: null,
       repositories: [],
     });
-    expect([...result.config.apps[0]!.companyIds]).toEqual([APPLY]);
+    expect([...result.config.apps[0]!.companyIds]).toEqual([COMPANY_A]);
   });
 
   it.each([
-    ["a company mapped twice", { apps: [APPS.apps[0], { ...APPS.apps[1], companyId: APPLY }] }, "mapped to more than one App"],
+    ["a company mapped twice", { apps: [APPS.apps[0], { ...APPS.apps[1], companyId: COMPANY_A }] }, "mapped to more than one App"],
     ["an App mapped twice", { apps: [APPS.apps[0], { ...APPS.apps[1], appId: "5462605" }] }, "App 5462605 is mapped to more than one company"],
     ["an installation mapped twice", { apps: [APPS.apps[0], { ...APPS.apps[1], installationId: 175009740 }] }, "installation 175009740"],
-    ["a malformed company ID", { apps: [{ ...APPS.apps[0], companyId: "apply" }] }, "companyId must be a company UUID"],
+    ["a malformed company ID", { apps: [{ ...APPS.apps[0], companyId: "company-a" }] }, "companyId must be a company UUID"],
     ["a malformed App ID", { apps: [{ ...APPS.apps[0], appId: "54x" }] }, "appId must be a positive integer"],
     ["a zero installation ID", { apps: [{ ...APPS.apps[0], installationId: 0 }] }, "installationId must be a positive integer"],
     ["a relative key path", { apps: [{ ...APPS.apps[0], privateKeyFile: "key.pem" }] }, "privateKeyFile must be an absolute"],
@@ -114,7 +114,7 @@ describe("per-company GitHub App configuration", () => {
   });
 
   it("refuses both configuration forms at once", () => {
-    for (const extra of [SINGLE_ENV, { PAPERCLIP_GITHUB_APP_REPOSITORIES: "xlab-deployments" }]) {
+    for (const extra of [SINGLE_ENV, { PAPERCLIP_GITHUB_APP_REPOSITORIES: "deployments" }]) {
       const result = readGitHubAppsConfig({ ...fileEnv, ...extra }, readConfigFile(APPS));
       expect(result.status === "invalid" && result.error).toContain("not both");
     }
@@ -129,9 +129,9 @@ describe("per-company GitHub App configuration", () => {
 
 describe("GitHub App startup check", () => {
   const secrets: Record<string, string> = {
-    "/var/run/github-apps/apply/private-key.pem": PEM,
-    "/var/run/github-apps/apply/webhook-secret": "s3cret\n",
-    "/var/run/github-apps/calile/private-key.pem": PEM,
+    "/var/run/github-apps/company-a/private-key.pem": PEM,
+    "/var/run/github-apps/company-a/webhook-secret": "s3cret\n",
+    "/var/run/github-apps/company-b/private-key.pem": PEM,
   };
   const readSecretFile = async (file: string) => {
     const value = secrets[file];
@@ -148,7 +148,7 @@ describe("GitHub App startup check", () => {
   it.each([
     ["an invalid file", { readConfigFile: readConfigFile({ apps: [] }), readSecretFile }, "at least one App"],
     ["both forms", { readConfigFile: readConfigFile(APPS), readSecretFile, env: SINGLE_ENV }, "not both"],
-    ["an unreadable key", { readConfigFile: readConfigFile(APPS), readSecretFile: async (file: string) => file.includes("calile") ? Promise.reject(new Error("EACCES")) : readSecretFile(file) }, "cannot read private key file /var/run/github-apps/calile/private-key.pem"],
+    ["an unreadable key", { readConfigFile: readConfigFile(APPS), readSecretFile: async (file: string) => file.includes("company-b") ? Promise.reject(new Error("EACCES")) : readSecretFile(file) }, "cannot read private key file /var/run/github-apps/company-b/private-key.pem"],
     ["a non-PEM key", { readConfigFile: readConfigFile(APPS), readSecretFile: async (file: string) => file.endsWith(".pem") ? "-----BEGIN NOT A KEY-----" : readSecretFile(file) }, "is not a PEM private key"],
     ["an empty webhook secret", { readConfigFile: readConfigFile(APPS), readSecretFile: async (file: string) => file.endsWith("webhook-secret") ? "  \n" : readSecretFile(file) }, "is empty"],
   ])("refuses to start with %s", async (_name, deps, message) => {
@@ -180,24 +180,24 @@ describe("per-company GitHub App tokens", () => {
 
   it("mints each company's token from its own App installation and never shares a cache", async () => {
     const { github, tokens } = source();
-    const apply = await tokens.resolve(APPLY);
-    const calile = await tokens.resolve(CALILE);
-    expect(apply).toMatchObject({ status: "available", appId: "5462605", installationId: "175009740", credential: { token: "ghs_175009740_1" } });
-    expect(calile).toMatchObject({ status: "available", appId: "6000001", installationId: "200000001", credential: { token: "ghs_200000001_1" } });
+    const companyA = await tokens.resolve(COMPANY_A);
+    const companyB = await tokens.resolve(COMPANY_B);
+    expect(companyA).toMatchObject({ status: "available", appId: "5462605", installationId: "175009740", credential: { token: "ghs_175009740_1" } });
+    expect(companyB).toMatchObject({ status: "available", appId: "6000001", installationId: "200000001", credential: { token: "ghs_200000001_1" } });
     // Cached per App: a second resolve for each company reuses its own token.
-    expect(await tokens.resolve(APPLY)).toMatchObject({ credential: { token: "ghs_175009740_1" } });
-    expect(await tokens.resolve(CALILE)).toMatchObject({ credential: { token: "ghs_200000001_1" } });
+    expect(await tokens.resolve(COMPANY_A)).toMatchObject({ credential: { token: "ghs_175009740_1" } });
+    expect(await tokens.resolve(COMPANY_B)).toMatchObject({ credential: { token: "ghs_200000001_1" } });
     expect(github.minted).toEqual(["175009740", "200000001"]);
 
     // Invalidating one company's App leaves the other cache in place.
-    tokens.invalidate(CALILE);
-    expect(await tokens.resolve(APPLY)).toMatchObject({ credential: { token: "ghs_175009740_1" } });
-    expect(await tokens.resolve(CALILE)).toMatchObject({ credential: { token: "ghs_200000001_2" } });
+    tokens.invalidate(COMPANY_B);
+    expect(await tokens.resolve(COMPANY_A)).toMatchObject({ credential: { token: "ghs_175009740_1" } });
+    expect(await tokens.resolve(COMPANY_B)).toMatchObject({ credential: { token: "ghs_200000001_2" } });
   });
 
   it("falls through for a company without an App", async () => {
     const { github, tokens } = source();
-    expect(await tokens.resolve(PLAYABLE)).toEqual({ status: "not_applicable" });
+    expect(await tokens.resolve(COMPANY_C)).toEqual({ status: "not_applicable" });
     expect(github.minted).toHaveLength(0);
   });
 
@@ -208,8 +208,8 @@ describe("per-company GitHub App tokens", () => {
       fetchImpl: githubStub().fetchImpl,
       readPrivateKey: async () => PEM,
     });
-    expect(await tokens.resolve(APPLY)).toMatchObject({ status: "unavailable" });
-    expect(await tokens.resolve(PLAYABLE)).toMatchObject({ status: "unavailable" });
+    expect(await tokens.resolve(COMPANY_A)).toMatchObject({ status: "unavailable" });
+    expect(await tokens.resolve(COMPANY_C)).toMatchObject({ status: "unavailable" });
   });
 });
 
@@ -219,7 +219,7 @@ describe("GitHub App webhook verification", () => {
     env: fileEnv,
     readConfigFile: readConfigFile(APPS),
     readSecret: async (file) => {
-      if (file === "/var/run/github-apps/apply/webhook-secret") return `${SECRET}\n`;
+      if (file === "/var/run/github-apps/company-a/webhook-secret") return `${SECRET}\n`;
       throw new Error("ENOENT");
     },
   });
@@ -237,7 +237,7 @@ describe("GitHub App webhook verification", () => {
   it("verifies a signed delivery and reports the App's company", async () => {
     await expect(verifier.verify({ headers: headers(), rawBody: body })).resolves.toEqual({
       verified: true,
-      companyId: APPLY,
+      companyId: COMPANY_A,
       appId: "5462605",
       installationId: "175009740",
       event: "pull_request",
@@ -284,24 +284,24 @@ describe("plugin GitHub App host services", () => {
   it("returns the invocation company's token and never the private key", async () => {
     const result = await handlers(["github.app.token"])["githubApp.getInstallationToken"](
       {},
-      { invocationScope: { companyId: CALILE } },
+      { invocationScope: { companyId: COMPANY_B } },
     );
-    expect(result).toMatchObject({ token: "ghs_200000001_1", appId: "6000001", installationId: "200000001", companyId: CALILE });
+    expect(result).toMatchObject({ token: "ghs_200000001_1", appId: "6000001", installationId: "200000001", companyId: COMPANY_B });
     expect(JSON.stringify(result)).not.toMatch(/PRIVATE KEY|eyJ/);
   });
 
   it("denies another company's token and calls without the capability", async () => {
     await expect(
       handlers(["github.app.token"])["githubApp.getInstallationToken"](
-        { companyId: APPLY },
-        { invocationScope: { companyId: CALILE } },
+        { companyId: COMPANY_A },
+        { invocationScope: { companyId: COMPANY_B } },
       ),
     ).rejects.toThrow(/scoped to company/);
     await expect(
-      handlers(["github.app.token"])["githubApp.getInstallationToken"]({ companyId: APPLY }),
+      handlers(["github.app.token"])["githubApp.getInstallationToken"]({ companyId: COMPANY_A }),
     ).rejects.toThrow(/company context is required/);
     await expect(
-      handlers([])["githubApp.getInstallationToken"]({}, { invocationScope: { companyId: CALILE } }),
+      handlers([])["githubApp.getInstallationToken"]({}, { invocationScope: { companyId: COMPANY_B } }),
     ).rejects.toThrow(/github\.app\.token/);
     await expect(
       handlers(["github.app.token"])["githubApp.verifyWebhook"]({ headers: {}, rawBody: "" }),
@@ -310,7 +310,7 @@ describe("plugin GitHub App host services", () => {
 
   it("resolves null for a company without an App", async () => {
     await expect(
-      handlers(["github.app.token"])["githubApp.getInstallationToken"]({}, { invocationScope: { companyId: PLAYABLE } }),
+      handlers(["github.app.token"])["githubApp.getInstallationToken"]({}, { invocationScope: { companyId: COMPANY_C } }),
     ).resolves.toBeNull();
   });
 

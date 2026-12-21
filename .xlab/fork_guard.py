@@ -2,9 +2,12 @@
 """Keep the fork's carried patches generic: the fork-guard pull request check.
 
     fork_guard.py check BASE [HEAD]   fail a pull request that breaks a rule
-    fork_guard.py report [REV]        list the deny-list matches in the tree at
+    fork_guard.py report [--check] [--max-hits N] [REV]
+                                      list the deny-list matches in the tree at
                                       REV (default HEAD) that its upstream
-                                      reference does not have; never fails
+                                      reference does not have; fails with
+                                      --check (against .xlab/fork-guard-baseline.txt)
+                                      or --max-hits N, never fails otherwise
     fork_guard.py patches [REV]       print the carried-patch table built from
                                       .xlab/patches/ at REV (default HEAD) and
                                       the upstream commit it is based on;
@@ -28,7 +31,11 @@ fails when the pull request:
   2. deployment names: adds a line (or a file path) outside .xlab/ and
      .tekton/ that contains a term from .xlab/fork-guard-denylist.txt, unless
      the upstream reference has that same line in that file.
-  3. patch record: changes anything outside .xlab/, .tekton/ and OWNERS
+  3. full-tree deployment names: when .xlab/fork-guard-baseline.txt exists in
+     BASE (or HEAD if BASE predates it), HEAD contains any non-upstream line or
+     file path outside .xlab/, .tekton/ and OWNERS matching the deny-list that
+     is not allowed by BASE's baseline.
+  4. patch record: changes anything outside .xlab/, .tekton/ and OWNERS
      without adding, editing or deleting a .xlab/patches/<slug>.md. Not
      applied to an upstream intake, whose upstream reference BASE does not
      contain yet. Always: every added or edited file under .xlab/patches/
@@ -41,12 +48,14 @@ fails when the pull request:
 
 Upstream's release tags and master are fetched from FORK_GUARD_UPSTREAM_URL
 (default upstream on GitHub) into refs/fork-guard/upstream-tags/ and
-MASTER_REF unless FORK_GUARD_NO_FETCH=1. The deny-list is read from BASE (falling back to HEAD
-when BASE predates it). Stdlib only. Exit status: 0 pass, 1 violations,
-2 usage or git errors.
+MASTER_REF unless FORK_GUARD_NO_FETCH=1. The deny-list and baseline are read
+from BASE (falling back to HEAD when BASE predates them; any new deny-list
+terms added in HEAD are unioned in). Stdlib only. Exit status: 0 pass, 1
+violations, 2 usage or git errors.
 """
 
 import codecs
+from collections import Counter
 import os
 import re
 import subprocess
@@ -66,6 +75,7 @@ LEGACY_LEDGER = ".xlab/PATCHES.md"
 DISPOSITIONS = ("drop-on-upstream", "upstream-pr", "decouple-plugin", "keep-minimal")
 DISPOSITION_RE = re.compile(r"^(`?)([a-z-]+)\1(?:\s.*)?$")
 DENYLIST = ".xlab/fork-guard-denylist.txt"
+BASELINE = ".xlab/fork-guard-baseline.txt"
 
 
 class GitError(Exception):
@@ -146,6 +156,78 @@ def load_denylist(*refs):
         with open(local, encoding="utf-8") as f:
             return parse_denylist(f.read())
     raise GitError(f"{DENYLIST} not found in {' or '.join(refs)}")
+
+
+def load_denylist_for_check(base, head):
+    """Target branch deny-list plus any new terms added in HEAD.
+
+    Reading BASE first prevents a PR from loosening the list it is checked
+    against; unioning HEAD ensures adding a new deny-list term checks the
+    tree against that term immediately.
+    """
+    terms = load_denylist(base, head)
+    result = git("show", f"{head}:{DENYLIST}", check=False)
+    if result.returncode == 0:
+        seen = {t.lower() for t in terms}
+        for term in parse_denylist(result.stdout.decode(errors="replace")):
+            if term.lower() not in seen:
+                terms.append(term)
+                seen.add(term.lower())
+    return terms
+
+
+def parse_baseline(text, source=BASELINE):
+    """Return (Counter[(path, trimmed_line)], set[path]) from a baseline file."""
+    line_counts = Counter()
+    allowed_paths = set()
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("line "):
+            rest = stripped[len("line "):]
+            if ": " not in rest:
+                raise GitError(f"{source}:{lineno}: invalid baseline line entry; expected 'line <path>: <text>'")
+            path, text_entry = rest.split(": ", 1)
+            path = path.strip()
+            text_entry = text_entry.strip()
+            if not path or not text_entry:
+                raise GitError(f"{source}:{lineno}: baseline line entry needs non-empty path and text")
+            line_counts[(path, text_entry)] += 1
+        elif stripped.startswith("path "):
+            path = stripped[len("path "):].strip()
+            if not path:
+                raise GitError(f"{source}:{lineno}: baseline path entry needs a non-empty path")
+            allowed_paths.add(path)
+        else:
+            raise GitError(f"{source}:{lineno}: invalid baseline entry; expected 'line <path>: <text>' or 'path <path>'")
+    return line_counts, allowed_paths
+
+
+def load_baseline(*refs):
+    """Return parsed baseline from the first ref containing BASELINE, or None."""
+    for ref in refs:
+        result = git("show", f"{ref}:{BASELINE}", check=False)
+        if result.returncode == 0:
+            return parse_baseline(result.stdout.decode(errors="replace"), source=f"{ref}:{BASELINE}")
+    return None
+
+
+def baseline_problems_in(rev):
+    """Return syntax error messages if rev contains a malformed BASELINE file."""
+    result = git("show", f"{rev}:{BASELINE}", check=False)
+    if result.returncode != 0:
+        return []
+    try:
+        parse_baseline(result.stdout.decode(errors="replace"), source=BASELINE)
+    except GitError as err:
+        return [str(err)]
+    return []
+
+
+def is_shallow():
+    result = git("rev-parse", "--is-shallow-repository", check=False)
+    return result.returncode == 0 and result.stdout.decode(errors="replace").strip() == "true"
 
 
 # --- upstream releases -----------------------------------------------------
@@ -427,20 +509,101 @@ def check_intake_scope(base, head, upstream):
     return problems
 
 
+def scan_tree_raw(rev, terms, patterns):
+    """Return (line_hits, file_hits) matching deny-list terms across rev's tree outside fork dirs."""
+    if not terms:
+        return [], []
+    excludes = [f":(exclude){d}" for d in FORK_DIRS] + [f":(exclude){f}" for f in FORK_FILES]
+    args = ["-c", "core.quotePath=false", "grep", "-I", "-n", "-i", "-E", "--null"]
+    for term in terms:
+        words = [re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", w) for w in term.split()]
+        args += ["-e", "[[:space:]._-]+".join(words)]
+    result = git(*args, rev, "--", ".", *excludes, check=False)
+    if result.returncode not in (0, 1):
+        raise GitError(f"git grep: {result.stderr.decode(errors='replace').strip()}")
+    line_hits = []
+    for raw in result.stdout.decode(errors="replace").splitlines():
+        # <rev>:<path>\0<line>\0<text>
+        location, lineno, text = (raw.split("\0", 2) + ["", ""])[:3]
+        path = location[len(rev) + 1:]
+        hits = find_terms(patterns, text)
+        if hits:
+            line_hits.append((path, lineno, text, hits))
+
+    tree_raw = git("-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "-z", rev).stdout
+    file_hits = []
+    for path in tree_raw.decode(errors="surrogateescape").split("\0"):
+        if not path or is_fork_path(path):
+            continue
+        hits = find_terms(patterns, path)
+        if hits:
+            file_hits.append((path, hits))
+    return line_hits, file_hits
+
+
+def filter_tree_hits_by_rev(raw_line_hits, raw_file_hits, ref_rev):
+    """Drop line and file-path hits that ref_rev already contains identically."""
+    if not ref_rev:
+        return list(raw_line_hits), list(raw_file_hits)
+    ref_lines = {}
+    line_hits = []
+    for path, lineno, text, hits in raw_line_hits:
+        if path not in ref_lines:
+            ref_lines[path] = file_lines(ref_rev, path)
+        if text not in ref_lines[path]:
+            line_hits.append((path, lineno, text, hits))
+    file_hits = []
+    for path, hits in raw_file_hits:
+        if git("cat-file", "-e", f"{ref_rev}:{path}", check=False).returncode != 0:
+            file_hits.append((path, hits))
+    return line_hits, file_hits
+
+
+def apply_baseline(line_hits, file_hits, baseline):
+    """Return (unbaselined_line_hits, unbaselined_file_hits) after applying baseline."""
+    line_budget = Counter(baseline[0])
+    allowed_paths = baseline[1]
+    remaining_lines = []
+    for path, lineno, text, hits in line_hits:
+        key = (path, text.strip())
+        if line_budget[key] > 0:
+            line_budget[key] -= 1
+        else:
+            remaining_lines.append((path, lineno, text, hits))
+    remaining_files = [(path, hits) for path, hits in file_hits if path not in allowed_paths]
+    return remaining_lines, remaining_files
+
+
+def format_tree_problems(line_hits, file_hits):
+    problems = [f"{path}:{lineno}: {', '.join(hits)}: {text.strip()[:160]}" for path, lineno, text, hits in line_hits]
+    problems += [f"{path}: file name contains {', '.join(hits)}" for path, hits in file_hits]
+    return problems
+
+
 def cmd_check(base, head):
     merge_base = out("merge-base", base, head)
     changed = changed_paths(merge_base, head)
-    patterns = compile_terms(load_denylist(base, head))
+    terms = load_denylist_for_check(base, head)
+    patterns = compile_terms(terms)
+    head_baseline_problems = baseline_problems_in(head)
+    baseline = load_baseline(base)
+    if baseline is None and not head_baseline_problems:
+        baseline = load_baseline(head)
 
     patched = [p for p in changed if not is_fork_path(p)]
     touched_migrations = any(p.startswith(MIGRATIONS) for p in changed)
     recorded = any(PATCH_FILE_RE.match(p) for p in changed)
     precomputed_hits = scan_name_hits(merge_base, head, patterns) if patched else ([], [])
     has_name_hits = bool(precomputed_hits[0] or precomputed_hits[1])
+
+    raw_tree_hits = scan_tree_raw(head, terms, patterns) if baseline is not None else ([], [])
+    unbaselined_raw_tree = apply_baseline(*raw_tree_hits, baseline) if baseline is not None else ([], [])
+    has_tree_hits = bool(unbaselined_raw_tree[0] or unbaselined_raw_tree[1])
+
     # A folded patch record must not switch off intake detection. Also
     # inspect merges that bring in upstream without updating the marker.
     new_merges = out("rev-list", "--merges", "--max-count=1", head, "--not", base)
-    needs_upstream = (touched_migrations or has_name_hits or (bool(patched) and not recorded)
+    needs_upstream = (touched_migrations or has_name_hits or has_tree_hits or (bool(patched) and not recorded)
                       or ".xlab/upstream-checkpoint.json" in changed or bool(new_merges))
 
     if needs_upstream:
@@ -456,12 +619,24 @@ def cmd_check(base, head):
     ref_label = reference if needs_upstream else "not needed (no migrations, deny-list hits or unrecorded changes)"
     print(f"fork-guard: {len(changed)} paths changed since {merge_base[:12]}; upstream reference {ref_label}")
 
+    tree_problems = list(head_baseline_problems)
+    if baseline is not None:
+        if reference is None and is_shallow():
+            print("fork-guard: shallow checkout has no reachable upstream reference; checking only full-tree hits not in merge base")
+            filtered_tree = filter_tree_hits_by_rev(*raw_tree_hits, merge_base)
+        else:
+            filtered_tree = filter_tree_hits_by_rev(*raw_tree_hits, reference.rev if reference else None)
+        unbaselined_tree = apply_baseline(*filtered_tree, baseline)
+        tree_problems += format_tree_problems(*unbaselined_tree)
+
     failed = False
     rules = [
         ("migrations", check_migrations(head, reference, changed)),
         ("deployment names", check_names(merge_base, head, reference, patterns, precomputed=precomputed_hits)),
-        ("patch record", check_patches(merge_base, head, changed, intake)),
     ]
+    if baseline is not None or head_baseline_problems:
+        rules.append(("full-tree deployment names", tree_problems))
+    rules.append(("patch record", check_patches(merge_base, head, changed, intake)))
     if intake:
         rules.append(("intake scope", check_intake_scope(base, head, reference.rev)))
     for rule, problems in rules:
@@ -475,41 +650,92 @@ def cmd_check(base, head):
     return 1 if failed else 0
 
 
-def cmd_report(rev):
+def cmd_report(rev, check_mode=False, max_hits=None):
     fetch_upstream_tags()
     reference = upstream_reference(rev)
     release = reference.rev if reference else None
     terms = load_denylist(rev)
     patterns = compile_terms(terms)
-    excludes = [f":(exclude){d}" for d in FORK_DIRS] + [f":(exclude){f}" for f in FORK_FILES]
-    upstream_lines = {}
-    args = ["-c", "core.quotePath=false", "grep", "-I", "-n", "-i", "-E", "--null"]
-    for term in terms:
-        words = [re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", w) for w in term.split()]
-        args += ["-e", "[[:space:]._-]+".join(words)]
-    result = git(*args, rev, "--", ".", *excludes, check=False)
-    if result.returncode not in (0, 1):
-        raise GitError(f"git grep: {result.stderr.decode(errors='replace').strip()}")
-    count, files = 0, set()
-    for raw in result.stdout.decode(errors="replace").splitlines():
-        # <rev>:<path>\0<line>\0<text>
-        location, lineno, text = (raw.split("\0", 2) + ["", ""])[:3]
-        path = location[len(rev) + 1:]
-        hits = find_terms(patterns, text)
-        if hits and release:
-            # Upstream's own words ("a playable video") are not ours to clean.
-            if path not in upstream_lines:
-                upstream_lines[path] = file_lines(release, path)
-            if text in upstream_lines[path]:
-                hits = []
-        if hits:
-            count += 1
-            files.add(path)
-            print(f"{path}:{lineno}: {', '.join(hits)}: {text.strip()[:160]}")
+    raw_line_hits, raw_file_hits = scan_tree_raw(rev, terms, patterns)
+    line_hits, file_hits = filter_tree_hits_by_rev(raw_line_hits, raw_file_hits, release)
+    files = {path for path, _, _, _ in line_hits} | {path for path, _ in file_hits}
+    for path, lineno, text, hits in line_hits:
+        print(f"{path}:{lineno}: {', '.join(hits)}: {text.strip()[:160]}")
+    for path, hits in file_hits:
+        print(f"{path}: file name contains {', '.join(hits)}")
     name = reference.name if reference else "none"
-    print(f"fork-guard report: {count} lines in {len(files)} files at {rev} outside .xlab/, .tekton/ and OWNERS,"
-          f" not counting lines upstream {name} has (not blocking)")
-    return 0
+    total_hits = len(line_hits) + len(file_hits)
+    path_note = f" and {len(file_hits)} file names" if file_hits else ""
+
+    if not check_mode and max_hits is None:
+        print(f"fork-guard report: {len(line_hits)} lines{path_note} in {len(files)} files at {rev} outside .xlab/, .tekton/ and OWNERS,"
+              f" not counting lines upstream {name} has (not blocking)")
+        return 0
+
+    if reference is None and is_shallow():
+        print("fork-guard report: note: repository is shallow and no upstream reference was found in history", file=sys.stderr)
+
+    failed = False
+    status_parts = []
+    if check_mode:
+        baseline = load_baseline(rev)
+        if baseline is None:
+            baseline = (Counter(), set())
+        unbaselined_lines, unbaselined_files = apply_baseline(line_hits, file_hits, baseline)
+        unbaselined_total = len(unbaselined_lines) + len(unbaselined_files)
+        if unbaselined_total > 0:
+            failed = True
+            status_parts.append(f"{unbaselined_total} unbaselined")
+        else:
+            status_parts.append("within baseline")
+    if max_hits is not None:
+        if total_hits > max_hits:
+            failed = True
+            status_parts.append(f"{total_hits} > max-hits {max_hits}")
+        else:
+            status_parts.append(f"{total_hits} <= max-hits {max_hits}")
+    verdict = "FAIL: " + ", ".join(status_parts) if failed else "ok: " + ", ".join(status_parts)
+    print(f"fork-guard report: {len(line_hits)} lines{path_note} in {len(files)} files at {rev} outside .xlab/, .tekton/ and OWNERS,"
+          f" not counting lines upstream {name} has ({verdict})")
+    return 1 if failed else 0
+
+
+def parse_report_args(args):
+    check_mode = False
+    max_hits = None
+    rev = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--check":
+            check_mode = True
+            i += 1
+        elif arg == "--max-hits":
+            if i + 1 >= len(args):
+                return None
+            try:
+                max_hits = int(args[i + 1])
+            except ValueError:
+                return None
+            if max_hits < 0:
+                return None
+            i += 2
+        elif arg.startswith("--max-hits="):
+            try:
+                max_hits = int(arg.split("=", 1)[1])
+            except ValueError:
+                return None
+            if max_hits < 0:
+                return None
+            i += 1
+        elif arg.startswith("-"):
+            return None
+        elif rev is None:
+            rev = arg
+            i += 1
+        else:
+            return None
+    return (rev or "HEAD", check_mode, max_hits)
 
 
 def cell(text):
@@ -550,8 +776,10 @@ def main(argv):
     try:
         if len(argv) in (2, 3) and argv[0] == "check":
             return cmd_check(argv[1], argv[2] if len(argv) == 3 else "HEAD")
-        if len(argv) in (1, 2) and argv[0] == "report":
-            return cmd_report(argv[1] if len(argv) == 2 else "HEAD")
+        if len(argv) >= 1 and argv[0] == "report":
+            parsed = parse_report_args(argv[1:])
+            if parsed is not None:
+                return cmd_report(*parsed)
         if len(argv) in (1, 2) and argv[0] == "patches":
             return cmd_patches(argv[1] if len(argv) == 2 else "HEAD")
     except GitError as err:
