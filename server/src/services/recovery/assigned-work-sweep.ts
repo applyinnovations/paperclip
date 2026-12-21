@@ -19,12 +19,17 @@ import {
 } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
+import { HttpError } from "../../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { unadmittedChatWakeupCondition } from "../durable-chat-wakeup.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
-import { issueService } from "../issues.js";
+import {
+  issueService,
+  listIssueDependencyReadinessMap,
+  pendingFinalizeBlockerExistsCondition,
+} from "../issues.js";
 import { hasPendingAgentExecutionStage } from "../issue-execution-policy.js";
 import { legacyControllerOwnerStamp } from "../legacy-controller-lease.js";
 import { currentProcessProbe, proveOwnerGone, type OwnerProof, type LocalOwnerStamp } from "../owner-proof.js";
@@ -144,6 +149,12 @@ const rowsOf = <T>(value: unknown): T[] => Array.isArray(value) ? value as T[] :
 const json = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
+function isUnresolvedBlockersError(error: unknown): boolean {
+  if (!(error instanceof HttpError) || error.status !== 422) return false;
+  const details = json(error.details);
+  return Array.isArray(details.unresolvedBlockerIssueIds) && details.unresolvedBlockerIssueIds.length > 0;
+}
+
 /** Per-pass accounting, logged once per burst of checks (no timer while idle). */
 function createPassLog() {
   let pass: { startedAt: number; checked: number; ok: Record<string, number>; violations: Record<string, number>;
@@ -247,7 +258,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const agentIds = [...new Set(issueRows.flatMap(issue => issue.assigneeAgentId ? [issue.assigneeAgentId] : []))];
     const blockedRows = issueRows.filter(issue => issue.status === "blocked");
     const [activeRuns, latestRuns, wakes, chatWakes, nativePending, goals, interactions, approvalRows,
-      blockerRows, resolvedBlockerRows, childRows, actionMap, agentRows, companyRows, onboardingRows, blockActivity, interruptions,
+      dependencyReadinessMap, resolvedBlockerRows, childRows, actionMap, agentRows, companyRows, onboardingRows, blockActivity, interruptions,
       savedWorkRows] = await Promise.all([
       database.select({ ...runColumns, createdAt: heartbeatRuns.createdAt, stalledQueued: queuedRunStalledSql(aliasedRun("heartbeat_runs"), at),
         replacesStalledRunId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'replacesStalledRunId'`,
@@ -307,13 +318,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
         .where(and(eq(issueApprovals.companyId, companyId), inArray(issueApprovals.issueId, ids), eq(approvals.status, "pending")))
         .groupBy(issueApprovals.issueId),
-      database.select({ issueId: issueRelations.relatedIssueId, count: sql<number>`count(*)::int` }).from(issueRelations)
-        .innerJoin(issues, and(eq(issues.id, issueRelations.issueId), eq(issues.companyId, issueRelations.companyId)))
-        .where(and(eq(issueRelations.companyId, companyId), inArray(issueRelations.relatedIssueId, ids),
-          // Only a done blocker resolves a dependent; a cancelled one stays open
-          // until the relation changes, as in issueService (APP-1133).
-          eq(issueRelations.type, "blocks"), sql`${issues.status} <> 'done'`))
-        .groupBy(issueRelations.relatedIssueId),
+      listIssueDependencyReadinessMap(database, companyId, ids),
       database.select({ issueId: issueRelations.relatedIssueId,
         at: sql<string | null>`max(coalesce(${issues.completedAt}, ${issues.cancelledAt}))` }).from(issueRelations)
         .innerJoin(issues, and(eq(issues.id, issueRelations.issueId), eq(issues.companyId, issueRelations.companyId)))
@@ -445,7 +450,6 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     }
     const interactionCounts = counts(interactions);
     const approvalCounts = counts(approvalRows);
-    const blockerCounts = counts(blockerRows);
     const resolvedBlockerAt = new Map(resolvedBlockerRows.filter(row => row.at).map(row => [row.issueId, new Date(row.at!)]));
     const childCounts = counts(childRows.map(row => ({ issueId: row.parentId, count: row.count })));
     const onboardingIds = new Set(onboardingRows.map(row => row.id));
@@ -511,7 +515,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           userAction: interruption.userAction, nextRetryAt: interruption.nextRetryAt, canRetry: interruption.canRetry } : null,
         pendingInteractions: interactionCounts.get(issue.id) ?? 0,
         pendingApprovals: approvalCounts.get(issue.id) ?? 0,
-        openBlockers: blockerCounts.get(issue.id) ?? 0,
+        openBlockers: dependencyReadinessMap.get(issue.id)?.unresolvedBlockerCount ?? 0,
         lastBlockerResolvedAt: resolvedBlockerAt.get(issue.id) ?? null,
         openChildren: childCounts.get(issue.id) ?? 0,
         reviewPending: executionState.status === "pending" || Boolean(executionState.reviewRequest),
@@ -630,7 +634,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       sql`not exists (select 1 from issue_relations rel inner join issues blocker
         on blocker.id = rel.issue_id and blocker.company_id = rel.company_id
         where rel.company_id = ${issues.companyId} and rel.related_issue_id = ${issues.id}
-          and rel.type = 'blocks' and blocker.status <> 'done')`,
+          and rel.type = 'blocks'
+          and (blocker.status <> 'done'
+            or ${pendingFinalizeBlockerExistsCondition(sql`${issues.companyId}`, sql`blocker.id`, sql`blocker.execution_workspace_id`)}))`,
       sql`not exists (select 1 from issue_approvals ia inner join approvals ap on ap.id = ia.approval_id
         where ia.company_id = ${issues.companyId} and ia.issue_id = ${issues.id} and ap.status = 'pending')`,
       // A credential or board-confirmation hold waits on a person; any active
@@ -930,108 +936,127 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   async function claimContinuation(issue: IssueRow, at: Date):
     Promise<Claimed | { kind: "capped" | "spaced"; retryAt: Date } | { kind: "changed" }> {
     const publications: ActivityPublication[] = [];
-    return db.transaction(async tx => {
-      const [current] = await tx.select(issueColumns).from(issues)
-        .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
-      if (!current || current.status !== issue.status || current.statusVersion !== issue.statusVersion
-        || current.assigneeAgentId !== issue.assigneeAgentId || current.assigneeUserId || current.hiddenAt) return { kind: "changed" as const };
-      const fences = rowsOf<{ id: string; version: string; attachedWakes: number }>(await tx.execute(sql`
-        select r.id, r.xmin::text as version, (select count(*)::int from agent_wakeup_requests w
-          where w.company_id = r.company_id and (w.run_id = r.id or w.id = r.wakeup_request_id)) as "attachedWakes"
-        from heartbeat_runs r where r.company_id = ${issue.companyId} and r.status = 'queued'
-          and (r.context_snapshot->>'issueId') = ${issue.id}`));
-      const fresh = (await loadFacts(issue.companyId, [current], { database: tx as unknown as Db, proveOwners: false })).get(current.id)!;
-      const verdict = evaluateAssignedWork(fresh, at);
-      let stalledFence: Claimed["stalledFence"] = null;
-      if (verdict.kind !== "violation" || verdict.stale || verdict.reason === "run_owner_gone" || verdict.reason === "native_run_stalled"
-        || (current.status === "blocked" && fresh.activeRecoveryAction && !fresh.activeRecoveryAction.continuedBySweep)
-        || leftToWorkspaceWriterHold(current.status, fresh, verdict)) return { kind: "changed" as const };
-      if (verdict.reason === "queued_run_stalled") {
-        const stall = fresh.activeRuns.find(run => run.id === verdict.runId)?.queuedStall;
-        const fence = fences.find(row => row.id === verdict.runId);
-        if (!stall || stall.personWork || stall.replacement || !deps.cancelStalledQueuedRun || !fence) return { kind: "changed" as const };
-        stalledFence = { version: fence.version, attachedWakes: Number(fence.attachedWakes) };
-      }
-      const attempts = await taskAutomaticAttempts(tx as unknown as Db, issue.companyId, issue.id, at);
-      const recent = attempts.continuations;
-      const allowance = continuationAllowance(attempts.started, at, attempts.all);
-      if (!allowance.allowed) return { kind: allowance.capped ? "capped" as const : "spaced" as const, retryAt: allowance.retryAt };
-      let restoredTo: Claimed["restoredTo"] = null;
-      let restoredStatusVersion: number | null = null;
-      let resolvedHold: ResolvedHoldSnapshot | null = null;
-      if (current.status === "blocked") {
-        // A recovery outcome with no hold left: nothing names a person's
-        // move. Put the task back where the block found it.
-        const [blocking] = await tx.select({ details: activityLog.details }).from(activityLog).where(and(
-          eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id),
-          sql`(${activityLog.details}->>'status' = 'blocked' or ${activityLog.details}->>'toStatus' = 'blocked')`,
-        )).orderBy(desc(activityLog.createdAt)).limit(1);
-        restoredTo = recordedPreviousStatus(blocking?.details);
-        const hold = fresh.activeRecoveryAction;
-        if (hold?.continuedBySweep && hold.id) {
-          const [holdSnapshot] = await tx.select({
-            id: issueRecoveryActions.id, status: issueRecoveryActions.status, outcome: issueRecoveryActions.outcome,
-            resolvedAt: issueRecoveryActions.resolvedAt, updatedAt: issueRecoveryActions.updatedAt,
-            ownerType: issueRecoveryActions.ownerType, ownerAgentId: issueRecoveryActions.ownerAgentId,
-            ownerUserId: issueRecoveryActions.ownerUserId, returnOwnerAgentId: issueRecoveryActions.returnOwnerAgentId,
-            resolutionNote: issueRecoveryActions.resolutionNote, nextAction: issueRecoveryActions.nextAction,
-            wakePolicy: issueRecoveryActions.wakePolicy, monitorPolicy: issueRecoveryActions.monitorPolicy,
-          }).from(issueRecoveryActions).where(and(
-            eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.id, hold.id),
-            inArray(issueRecoveryActions.status, ["active", "escalated"]),
-          )).for("update");
-          if (holdSnapshot) {
-            const updatedHold = await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: at, updatedAt: at,
-              ownerType: "system", ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: issue.assigneeAgentId,
-              resolutionNote: STRANDED_TRANSIENT_CONTINUED_OUTCOME, nextAction: CONTINUATION_PENDING_MESSAGE, wakePolicy: null, monitorPolicy: null })
-              .where(and(eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.id, hold.id),
-                inArray(issueRecoveryActions.status, ["active", "escalated"])))
-              .returning({ id: issueRecoveryActions.id });
-            if (updatedHold.length > 0) resolvedHold = holdSnapshot;
-          }
+    try {
+      return await db.transaction(async tx => {
+        const [current] = await tx.select(issueColumns).from(issues)
+          .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
+        if (!current || current.status !== issue.status || current.statusVersion !== issue.statusVersion
+          || current.assigneeAgentId !== issue.assigneeAgentId || current.assigneeUserId || current.hiddenAt) return { kind: "changed" as const };
+        const fences = rowsOf<{ id: string; version: string; attachedWakes: number }>(await tx.execute(sql`
+          select r.id, r.xmin::text as version, (select count(*)::int from agent_wakeup_requests w
+            where w.company_id = r.company_id and (w.run_id = r.id or w.id = r.wakeup_request_id)) as "attachedWakes"
+          from heartbeat_runs r where r.company_id = ${issue.companyId} and r.status = 'queued'
+            and (r.context_snapshot->>'issueId') = ${issue.id}`));
+        const fresh = (await loadFacts(issue.companyId, [current], { database: tx as unknown as Db, proveOwners: false })).get(current.id)!;
+        const verdict = evaluateAssignedWork(fresh, at);
+        let stalledFence: Claimed["stalledFence"] = null;
+        if (verdict.kind !== "violation" || verdict.stale || verdict.reason === "run_owner_gone" || verdict.reason === "native_run_stalled"
+          || (current.status === "blocked" && fresh.activeRecoveryAction && !fresh.activeRecoveryAction.continuedBySweep)
+          || leftToWorkspaceWriterHold(current.status, fresh, verdict)) return { kind: "changed" as const };
+        if (verdict.reason === "queued_run_stalled") {
+          const stall = fresh.activeRuns.find(run => run.id === verdict.runId)?.queuedStall;
+          const fence = fences.find(row => row.id === verdict.runId);
+          if (!stall || stall.personWork || stall.replacement || !deps.cancelStalledQueuedRun || !fence) return { kind: "changed" as const };
+          stalledFence = { version: fence.version, attachedWakes: Number(fence.attachedWakes) };
         }
-        await issueService(tx as unknown as Db).update(issue.id, { status: restoredTo }, tx);
-        const [restored] = await tx.select({ statusVersion: issues.statusVersion }).from(issues).where(eq(issues.id, issue.id));
-        restoredStatusVersion = restored?.statusVersion ?? null;
+        const attempts = await taskAutomaticAttempts(tx as unknown as Db, issue.companyId, issue.id, at);
+        const recent = attempts.continuations;
+        const allowance = continuationAllowance(attempts.started, at, attempts.all);
+        if (!allowance.allowed) return { kind: allowance.capped ? "capped" as const : "spaced" as const, retryAt: allowance.retryAt };
+        let restoredTo: Claimed["restoredTo"] = null;
+        let restoredStatusVersion: number | null = null;
+        let resolvedHold: ResolvedHoldSnapshot | null = null;
+        if (current.status === "blocked") {
+          // A recovery outcome with no hold left: nothing names a person's
+          // move. Put the task back where the block found it.
+          const [blocking] = await tx.select({ details: activityLog.details }).from(activityLog).where(and(
+            eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id),
+            sql`(${activityLog.details}->>'status' = 'blocked' or ${activityLog.details}->>'toStatus' = 'blocked')`,
+          )).orderBy(desc(activityLog.createdAt)).limit(1);
+          restoredTo = recordedPreviousStatus(blocking?.details);
+          const hold = fresh.activeRecoveryAction;
+          if (hold?.continuedBySweep && hold.id) {
+            const [holdSnapshot] = await tx.select({
+              id: issueRecoveryActions.id, status: issueRecoveryActions.status, outcome: issueRecoveryActions.outcome,
+              resolvedAt: issueRecoveryActions.resolvedAt, updatedAt: issueRecoveryActions.updatedAt,
+              ownerType: issueRecoveryActions.ownerType, ownerAgentId: issueRecoveryActions.ownerAgentId,
+              ownerUserId: issueRecoveryActions.ownerUserId, returnOwnerAgentId: issueRecoveryActions.returnOwnerAgentId,
+              resolutionNote: issueRecoveryActions.resolutionNote, nextAction: issueRecoveryActions.nextAction,
+              wakePolicy: issueRecoveryActions.wakePolicy, monitorPolicy: issueRecoveryActions.monitorPolicy,
+            }).from(issueRecoveryActions).where(and(
+              eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.id, hold.id),
+              inArray(issueRecoveryActions.status, ["active", "escalated"]),
+            )).for("update");
+            if (holdSnapshot) {
+              const updatedHold = await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: at, updatedAt: at,
+                ownerType: "system", ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: issue.assigneeAgentId,
+                resolutionNote: STRANDED_TRANSIENT_CONTINUED_OUTCOME, nextAction: CONTINUATION_PENDING_MESSAGE, wakePolicy: null, monitorPolicy: null })
+                .where(and(eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.id, hold.id),
+                  inArray(issueRecoveryActions.status, ["active", "escalated"])))
+                .returning({ id: issueRecoveryActions.id });
+              if (updatedHold.length > 0) resolvedHold = holdSnapshot;
+            }
+          }
+          await issueService(tx as unknown as Db).update(issue.id, { status: restoredTo }, tx);
+          const [restored] = await tx.select({ statusVersion: issues.statusVersion }).from(issues).where(eq(issues.id, issue.id));
+          restoredStatusVersion = restored?.statusVersion ?? null;
+        }
+        const activity = await logActivity(tx as unknown as Db, {
+          companyId: issue.companyId, actorType: "system", actorId: "system", agentId: issue.assigneeAgentId, runId: null,
+          action: ASSIGNED_WORK_CONTINUED_ACTION, entityType: "issue", entityId: issue.id,
+          details: { identifier: issue.identifier, message: CONTINUATION_PENDING_MESSAGE, outcome: "pending", violation: verdict.reason,
+            ...(restoredTo ? { status: restoredTo, previousStatus: "blocked" } : {}),
+            attempt: recent.length + 1 },
+        }, publications);
+        const next = continuationAllowance([at, ...attempts.started], at, [at, ...attempts.all]);
+        return { kind: "claimed" as const, activityId: activity.id, publications, verdict, reason: verdict.reason, stalledFence,
+          restoredTo, restoredStatusVersion, blockedTransitionAt: current.blockedTransitionAt, originalUpdatedAt: current.updatedAt,
+          unblockDescriptor: current.unblockDescriptor, blockedOwnerNotifiedAt: current.blockedOwnerNotifiedAt, resolvedHold,
+          nextCheckAt: next.allowed ? new Date(at.getTime() + 90_000) : next.retryAt };
+      });
+    } catch (error) {
+      if (isUnresolvedBlockersError(error)) {
+        logger.info({ companyId: issue.companyId, issueId: issue.id, details: error instanceof HttpError ? error.details : undefined },
+          "assigned-work sweep skipped claimContinuation after concurrent unresolved blocker race");
+        return { kind: "changed" as const };
       }
-      const activity = await logActivity(tx as unknown as Db, {
-        companyId: issue.companyId, actorType: "system", actorId: "system", agentId: issue.assigneeAgentId, runId: null,
-        action: ASSIGNED_WORK_CONTINUED_ACTION, entityType: "issue", entityId: issue.id,
-        details: { identifier: issue.identifier, message: CONTINUATION_PENDING_MESSAGE, outcome: "pending", violation: verdict.reason,
-          ...(restoredTo ? { status: restoredTo, previousStatus: "blocked" } : {}),
-          attempt: recent.length + 1 },
-      }, publications);
-      const next = continuationAllowance([at, ...attempts.started], at, [at, ...attempts.all]);
-      return { kind: "claimed" as const, activityId: activity.id, publications, verdict, reason: verdict.reason, stalledFence,
-        restoredTo, restoredStatusVersion, blockedTransitionAt: current.blockedTransitionAt, originalUpdatedAt: current.updatedAt,
-        unblockDescriptor: current.unblockDescriptor, blockedOwnerNotifiedAt: current.blockedOwnerNotifiedAt, resolvedHold,
-        nextCheckAt: next.allowed ? new Date(at.getTime() + 90_000) : next.retryAt };
-    });
+      throw error;
+    }
   }
 
   async function liftBlockBehindLiveRun(issue: IssueRow, at: Date): Promise<boolean> {
     const publications: ActivityPublication[] = [];
-    const lifted = await db.transaction(async tx => {
-      const [locked] = await tx.select({ ...issueColumns, executionPolicy: issues.executionPolicy }).from(issues)
-        .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
-      if (!locked || locked.status !== "blocked" || locked.statusVersion !== issue.statusVersion) return false;
-      const { executionPolicy, ...current } = locked;
-      const fresh = (await loadFacts(issue.companyId, [current], { database: tx as unknown as Db, proveOwners: false })).get(current.id)!;
-      const verdict = evaluateAssignedWork(fresh, at);
-      if (verdict.kind !== "violation" || verdict.reason !== "blocked_with_live_run") return false;
-      const running = fresh.activeRuns.some(run => run.id === verdict.runId && run.status === "running");
-      // A pending agent review/approval stage goes back to its reviewer, not to implementation.
-      const status = hasPendingAgentExecutionStage({ ...current, executionPolicy }, current.assigneeAgentId)
-        ? "in_review" : running ? "in_progress" : "todo";
-      await issueService(tx as unknown as Db).update(issue.id, { status }, tx);
-      await logActivity(tx as unknown as Db, {
-        companyId: issue.companyId, actorType: "system", actorId: "system", agentId: issue.assigneeAgentId, runId: null,
-        action: "issue.updated", entityType: "issue", entityId: issue.id,
-        details: { identifier: issue.identifier, status, previousStatus: "blocked", source: ASSIGNED_WORK_CONTINUATION_SOURCE,
-          violation: verdict.reason, message: continuationActivityMessage(verdict.reason) },
-      }, publications);
-      return true;
-    });
+    let lifted = false;
+    try {
+      lifted = await db.transaction(async tx => {
+        const [locked] = await tx.select({ ...issueColumns, executionPolicy: issues.executionPolicy }).from(issues)
+          .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
+        if (!locked || locked.status !== "blocked" || locked.statusVersion !== issue.statusVersion) return false;
+        const { executionPolicy, ...current } = locked;
+        const fresh = (await loadFacts(issue.companyId, [current], { database: tx as unknown as Db, proveOwners: false })).get(current.id)!;
+        const verdict = evaluateAssignedWork(fresh, at);
+        if (verdict.kind !== "violation" || verdict.reason !== "blocked_with_live_run") return false;
+        const running = fresh.activeRuns.some(run => run.id === verdict.runId && run.status === "running");
+        // A pending agent review/approval stage goes back to its reviewer, not to implementation.
+        const status = hasPendingAgentExecutionStage({ ...current, executionPolicy }, current.assigneeAgentId)
+          ? "in_review" : running ? "in_progress" : "todo";
+        await issueService(tx as unknown as Db).update(issue.id, { status }, tx);
+        await logActivity(tx as unknown as Db, {
+          companyId: issue.companyId, actorType: "system", actorId: "system", agentId: issue.assigneeAgentId, runId: null,
+          action: "issue.updated", entityType: "issue", entityId: issue.id,
+          details: { identifier: issue.identifier, status, previousStatus: "blocked", source: ASSIGNED_WORK_CONTINUATION_SOURCE,
+            violation: verdict.reason, message: continuationActivityMessage(verdict.reason) },
+        }, publications);
+        return true;
+      });
+    } catch (error) {
+      if (isUnresolvedBlockersError(error)) {
+        logger.info({ companyId: issue.companyId, issueId: issue.id, details: error instanceof HttpError ? error.details : undefined },
+          "assigned-work sweep skipped liftBlockBehindLiveRun after concurrent unresolved blocker race");
+        return false;
+      }
+      throw error;
+    }
     if (lifted) for (const publication of publications) publishActivity(publication);
     return lifted;
   }

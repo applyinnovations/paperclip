@@ -3,9 +3,12 @@ import { and, eq, sql as sqlTag } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { enableReattachPhase, joinReattachPhase, resetReattachPhaseForTests, settleReattachRun } from "../services/heartbeat/run-admission.js";
 import {
-  activityLog, agents, agentTaskSessions, agentWakeupRequests, approvals, budgetPolicies, companies, costEvents, createDb, heartbeatRuns, issueApprovals,
-  issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations, projects, routines,
+  activityLog, agents, agentTaskSessions, agentWakeupRequests, approvals, budgetPolicies, companies, costEvents, createDb, executionWorkspaces,
+  heartbeatRuns, issueApprovals, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations, projects, routines,
+  workspaceOperations,
 } from "@paperclipai/db";
+import * as issuesSvcModule from "../services/issues.js";
+import { unprocessable } from "../errors.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION, ASSIGNED_WORK_REPAIRS_PER_MINUTE } from "../services/recovery/assigned-work-sweep.js";
@@ -955,6 +958,206 @@ describePostgres("assigned-work invariant sweep", () => {
     expect((await sweep.listSuspects({ companyId: f.companyId }, null, 100)).map(row => row.id)).not.toContain(stale);
     const report = await sweep.report(f.companyId);
     expect(report).toMatchObject({ staleBlocked: 1, violationCount: 0 });
+  }, 60_000);
+
+  it("treats a blocked dependent waiting on a genuinely pending_finalize done blocker as waiting on dependency without 422", async () => {
+    const f = await seedCompany();
+    const workspaceId = randomUUID();
+    await db.insert(executionWorkspaces).values({
+      id: workspaceId,
+      companyId: f.companyId,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      name: "Blocker workspace",
+      status: "active",
+      providerType: "git_worktree",
+    });
+    const blockedAt = new Date(Date.now() - 2 * HOUR);
+    const blockerId = await f.issue({
+      status: "done",
+      executionWorkspaceId: workspaceId,
+      completedAt: new Date(Date.now() - 3 * HOUR),
+    });
+    const dependentId = await f.issue({
+      status: "blocked",
+      blockedTransitionAt: blockedAt,
+      unblockDescriptor: {
+        owner: { agentId: f.agentId },
+        action: "Resume once blocker finalizes",
+      },
+    });
+    await db.insert(issueRelations).values({
+      companyId: f.companyId,
+      issueId: blockerId,
+      relatedIssueId: dependentId,
+      type: "blocks",
+    });
+    await db.insert(activityLog).values({
+      companyId: f.companyId,
+      actorType: "system",
+      actorId: "native-status-committer",
+      action: "issue.updated",
+      entityType: "issue",
+      entityId: dependentId,
+      details: {
+        source: "native_status_decision",
+        fromStatus: "in_progress",
+        toStatus: "blocked",
+        reasonCode: "durable_dependency_blocker_bound",
+      },
+      createdAt: blockedAt,
+    });
+    const blockerRun = await f.run(blockerId, {
+      status: "running",
+      errorCode: null,
+      finishedAt: null,
+    });
+    await db.insert(workspaceOperations).values({
+      companyId: f.companyId,
+      executionWorkspaceId: workspaceId,
+      issueId: blockerId,
+      heartbeatRunId: blockerRun.id,
+      phase: "workspace_finalize",
+      status: "running",
+      startedAt: new Date(Date.now() - 30_000),
+    });
+
+    const queue = wakeQueue();
+    const sweep = assignedWorkSweep(db, { enqueueWakeup: queue.enqueueWakeup });
+    expect((await sweep.listSuspects({ companyId: f.companyId }, null, 100)).map((row) => row.id))
+      .not.toContain(dependentId);
+    const check = await sweep.checkIssue({ companyId: f.companyId, issueId: dependentId });
+    expect(check).toMatchObject({
+      outcome: "ok",
+      verdict: { kind: "ok", clause: "waiting", reason: "dependency" },
+    });
+    expect(queue.calls).toHaveLength(0);
+
+    // Once the blocker's workspace is archived (or its finalize terminates on a terminal run with no active recovery),
+    // the blocker is no longer pending_finalize and the dependent becomes ready.
+    await db.update(heartbeatRuns)
+      .set({ status: "succeeded", finishedAt: new Date(Date.now() - 20_000) })
+      .where(eq(heartbeatRuns.id, blockerRun.id));
+    await db.update(workspaceOperations)
+      .set({ status: "failed", finishedAt: new Date(Date.now() - 19_000) })
+      .where(eq(workspaceOperations.heartbeatRunId, blockerRun.id));
+    await db.update(executionWorkspaces)
+      .set({ status: "archived", closedAt: new Date(Date.now() - 10_000) })
+      .where(eq(executionWorkspaces.id, workspaceId));
+
+    const afterArchive = await sweep.checkIssue({ companyId: f.companyId, issueId: dependentId });
+    expect(afterArchive).toMatchObject({
+      outcome: "repaired",
+      verdict: { kind: "violation", reason: "recovery_block" },
+    });
+    expect(queue.calls).toHaveLength(1);
+  }, 60_000);
+
+  it("handles racy HTTP 422 unresolvedBlockerIssueIds in claimContinuation and liftBlockBehindLiveRun without throwing", async () => {
+    const f = await seedCompany();
+    const blockedAt = new Date(Date.now() - 2 * HOUR);
+    const claimIssueId = await f.issue({ status: "blocked", blockedTransitionAt: blockedAt });
+    const claimRun = await f.run(claimIssueId, {
+      status: "failed",
+      errorCode: "reusable_sandbox_resume_failed",
+      livenessState: "failed",
+      error: 'Failed to acquire lease: Reusable sandbox lease "x" could not be resumed (cause=transport_timeout); the lease was preserved.',
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      finishedAt: new Date(Date.now() - 2 * HOUR),
+    });
+    const [hold] = await db.insert(issueRecoveryActions).values({
+      companyId: f.companyId,
+      sourceIssueId: claimIssueId,
+      kind: "stranded_assigned_issue",
+      status: "active",
+      ownerType: "board",
+      cause: "stranded_assigned_issue",
+      fingerprint: `source_scoped_recovery:${f.companyId}:${claimIssueId}:stranded_assigned_issue`,
+      evidence: {
+        previousStatus: "in_progress",
+        latestRunId: claimRun.id,
+        latestRunErrorCode: "reusable_sandbox_resume_failed",
+        routingPolicy: "board_escalation_no_takeover_v1",
+      },
+      nextAction: "Inspect evidence",
+      attemptCount: 1,
+    }).returning();
+    await db.insert(activityLog).values({
+      companyId: f.companyId,
+      actorType: "system",
+      actorId: "system",
+      action: "issue.updated",
+      entityType: "issue",
+      entityId: claimIssueId,
+      details: { status: "blocked", previousStatus: "in_progress", source: "recovery.reconcile_stranded_assigned_issue" },
+      createdAt: blockedAt,
+    });
+
+    const liftIssueId = await f.issue({ status: "blocked", blockedTransitionAt: blockedAt });
+    await db.insert(activityLog).values({
+      companyId: f.companyId,
+      actorType: "system",
+      actorId: "execution-recovery",
+      action: "issue.updated",
+      entityType: "issue",
+      entityId: liftIssueId,
+      details: { status: "blocked", previousStatus: "in_progress" },
+      createdAt: blockedAt,
+    });
+    const liveRun = await f.run(liftIssueId, {
+      status: "running",
+      errorCode: null,
+      livenessState: null,
+      finishedAt: null,
+      controllerLeaseExpiresAt: new Date(Date.now() + 60_000),
+      controllerBootId: randomUUID(),
+    });
+    const [wake] = await db.insert(agentWakeupRequests).values({
+      companyId: f.companyId,
+      agentId: f.agentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_continuation_needed",
+      status: "claimed",
+      runId: liveRun.id,
+      payload: { issueId: liftIssueId },
+    }).returning();
+    await db.update(heartbeatRuns).set({ wakeupRequestId: wake.id }).where(eq(heartbeatRuns.id, liveRun.id));
+
+    const queue = wakeQueue();
+    const sweep = assignedWorkSweep(db, { enqueueWakeup: queue.enqueueWakeup });
+    const blockerId = randomUUID();
+    const originalIssueService = issuesSvcModule.issueService;
+    const spy = vi.spyOn(issuesSvcModule, "issueService").mockImplementation((dbOrTx) => {
+      const real = originalIssueService(dbOrTx);
+      return {
+        ...real,
+        update: vi.fn(async () => {
+          throw unprocessable("Issue is blocked by unresolved blockers", {
+            unresolvedBlockerIssueIds: [blockerId],
+            unresolvedBlockers: [{ issueId: blockerId, identifier: "APP-5201", title: "Blocker", reason: "pending_finalize" }],
+          });
+        }) as typeof real.update,
+      };
+    });
+    try {
+      await expect(sweep.checkIssue({ companyId: f.companyId, issueId: claimIssueId }))
+        .resolves.toMatchObject({ outcome: "changed", verdict: { kind: "violation", reason: "recovery_block" } });
+      await expect(sweep.checkIssue({ companyId: f.companyId, issueId: liftIssueId }))
+        .resolves.toMatchObject({ outcome: "changed", verdict: { kind: "violation", reason: "blocked_with_live_run" } });
+    } finally {
+      spy.mockRestore();
+    }
+
+    // Transaction rollback must leave the hold active and neither issue modified or logged as continued.
+    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold.id)))[0].status).toBe("active");
+    expect((await db.select().from(issues).where(eq(issues.id, claimIssueId)))[0].status).toBe("blocked");
+    expect((await db.select().from(issues).where(eq(issues.id, liftIssueId)))[0].status).toBe("blocked");
+    expect(await db.select().from(activityLog).where(and(
+      eq(activityLog.entityId, claimIssueId),
+      eq(activityLog.action, ASSIGNED_WORK_CONTINUED_ACTION),
+    ))).toHaveLength(0);
+    expect(queue.calls).toHaveLength(0);
   }, 60_000);
 
   it("stays cheap at staging size: 800 open tasks and a week of runs at 2,000 a day", async () => {

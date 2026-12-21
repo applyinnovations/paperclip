@@ -116,6 +116,7 @@ import {
   chatConversations,
   companies,
   budgetPolicies,
+  executionWorkspaces,
   heartbeatRunWatchdogDecisions,
   heartbeatRuns,
   issueAttachments,
@@ -1538,9 +1539,37 @@ export function recoveryService(
           and(isNull(workspaceOperations.executionWorkspaceId),
             sql`${workspaceOperations.metadata}->>'owningService' = 'workspace_recovery'`))))
       .where(and(eq(workspaceOperations.companyId, companyId), eq(workspaceOperations.phase, "workspace_finalize"),
-        eq(workspaceOperations.status, "succeeded"), gt(workspaceOperations.finishedAt, blockedTransitionAt)))
+        or(
+          eq(workspaceOperations.status, "succeeded"),
+          and(
+            inArray(workspaceOperations.status, ["failed", "skipped"]),
+            eq(issues.executionWorkspaceId, workspaceOperations.executionWorkspaceId),
+          ),
+        ),
+        gt(workspaceOperations.finishedAt, blockedTransitionAt)))
       .limit(1);
-    return newlyFinalizedBlocker.length === 0;
+    if (newlyFinalizedBlocker.length > 0) return false;
+    const newlyArchivedUnfinalizedBlocker = await db.select({ id: executionWorkspaces.id }).from(executionWorkspaces)
+      .innerJoin(issues, and(
+        eq(issues.companyId, companyId),
+        inArray(issues.id, blockerIssueIds),
+        eq(issues.executionWorkspaceId, executionWorkspaces.id),
+      ))
+      .where(and(
+        eq(executionWorkspaces.companyId, companyId),
+        inArray(executionWorkspaces.status, ["archived", "cleanup_failed"]),
+        sql`coalesce(${executionWorkspaces.closedAt}, ${executionWorkspaces.updatedAt}) > ${blockedTransitionAt.toISOString()}::timestamptz`,
+        sql`not exists (
+          select 1 from ${workspaceOperations} prior_finalize
+          where prior_finalize.company_id = ${companyId}::uuid
+            and prior_finalize.execution_workspace_id = ${executionWorkspaces.id}
+            and prior_finalize.phase = 'workspace_finalize'
+            and prior_finalize.status = 'succeeded'
+            and coalesce(prior_finalize.finished_at, prior_finalize.started_at) <= ${blockedTransitionAt.toISOString()}::timestamptz
+        )`,
+      ))
+      .limit(1);
+    return newlyArchivedUnfinalizedBlocker.length === 0;
   }
 
   /**

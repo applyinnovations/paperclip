@@ -1854,6 +1854,30 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     await db.insert(workspaceOperations).values({ companyId, executionWorkspaceId, issueId: blockerIssueId,
       heartbeatRunId: blockerRun.id, phase: "workspace_finalize", status: "failed",
       startedAt: new Date(blockedTransitionAt.getTime() - 60_000), finishedAt: new Date(blockedTransitionAt.getTime() - 59_000) });
+    await db.insert(issueRecoveryActions).values({
+      companyId,
+      sourceIssueId: blockerIssueId,
+      kind: "workspace_recovery",
+      status: "active",
+      ownerType: "system",
+      cause: "native_workspace_sync_out_retry_exhausted",
+      fingerprint: `ws-recovery:${blockerRun.id}`,
+      nextAction: "Recover saved files",
+      evidence: {
+        runId: blockerRun.id,
+        systemRecovery: {
+          schema: "paperclip.system-recovery.v1",
+          policyVersion: 1,
+          sourceRunId: blockerRun.id,
+          state: "scheduled",
+        },
+        workspaceRecovery: {
+          schema: "paperclip.workspace-recovery.v1",
+          runId: blockerRun.id,
+          status: "queued",
+        },
+      },
+    });
     await db.insert(activityLog).values({ companyId, actorType: "agent", actorId: agentId, agentId,
       action: "issue.updated", entityType: "issue", entityId: blockedIssueId, details: { status: "blocked" }, createdAt: blockedTransitionAt });
     await expect(issueService(db).getDependencyReadiness(blockedIssueId)).resolves.toMatchObject({ isDependencyReady: false });
@@ -1865,6 +1889,71 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     const result = await heartbeatService(db).reconcileResolvedDependencyWakes({ companyId, issueId: blockedIssueId });
     expect(result.selfBlockedSkipped).toBe(0);
     expect(result.healed).toBe(1);
+  });
+
+  it("heals a blocked dependent once an unfinalized blocker workspace is archived, while preserving self-blocks on already-finalized workspaces", async () => {
+    // 1. Blocker was done + unfinalized when the dependent self-blocked; archiving the blocker's workspace unblocks it.
+    const unfinalized = await seedResolvedDependencyBackstopFixture({ workspaceState: "not_finalized" });
+    const blockedAt = new Date(Date.now() - 120_000);
+    await db.update(issues).set({ blockedTransitionAt: blockedAt }).where(eq(issues.id, unfinalized.blockedIssueId));
+    await db.insert(activityLog).values({
+      companyId: unfinalized.companyId,
+      actorType: "agent",
+      actorId: unfinalized.agentId,
+      agentId: unfinalized.agentId,
+      action: "issue.updated",
+      entityType: "issue",
+      entityId: unfinalized.blockedIssueId,
+      details: { status: "blocked" },
+      createdAt: blockedAt,
+    });
+    await expect(issueService(db).getDependencyReadiness(unfinalized.blockedIssueId)).resolves.toMatchObject({ isDependencyReady: false });
+
+    await db.update(executionWorkspaces)
+      .set({ status: "archived", closedAt: new Date(), updatedAt: new Date() })
+      .where(eq(executionWorkspaces.id, unfinalized.executionWorkspaceId!));
+    await expect(issueService(db).getDependencyReadiness(unfinalized.blockedIssueId)).resolves.toMatchObject({ isDependencyReady: true });
+
+    const healedAfterArchive = await heartbeatService(db).reconcileResolvedDependencyWakes({
+      companyId: unfinalized.companyId,
+      issueId: unfinalized.blockedIssueId,
+    });
+    expect(healedAfterArchive.selfBlockedSkipped).toBe(0);
+    expect(healedAfterArchive.healed).toBe(1);
+
+    // 2. Blocker already had a successful workspace_finalize BEFORE the self-block; later archival must NOT override the self-block.
+    const alreadyFinalized = await seedResolvedDependencyBackstopFixture({ workspaceState: "finalized" });
+    const earlierFinalizeAt = new Date(Date.now() - 240_000);
+    await db.update(workspaceOperations)
+      .set({ startedAt: earlierFinalizeAt, finishedAt: earlierFinalizeAt })
+      .where(eq(workspaceOperations.issueId, alreadyFinalized.blockerIssueId));
+    await db.update(issues)
+      .set({ completedAt: earlierFinalizeAt })
+      .where(eq(issues.id, alreadyFinalized.blockerIssueId));
+    await db.update(issues)
+      .set({ blockedTransitionAt: blockedAt })
+      .where(eq(issues.id, alreadyFinalized.blockedIssueId));
+    await db.insert(activityLog).values({
+      companyId: alreadyFinalized.companyId,
+      actorType: "agent",
+      actorId: alreadyFinalized.agentId,
+      agentId: alreadyFinalized.agentId,
+      action: "issue.updated",
+      entityType: "issue",
+      entityId: alreadyFinalized.blockedIssueId,
+      details: { status: "blocked" },
+      createdAt: blockedAt,
+    });
+    await db.update(executionWorkspaces)
+      .set({ status: "archived", closedAt: new Date(), updatedAt: new Date() })
+      .where(eq(executionWorkspaces.id, alreadyFinalized.executionWorkspaceId!));
+
+    const keptSelfBlock = await heartbeatService(db).reconcileResolvedDependencyWakes({
+      companyId: alreadyFinalized.companyId,
+      issueId: alreadyFinalized.blockedIssueId,
+    });
+    expect(keptSelfBlock.healed).toBe(0);
+    expect(keptSelfBlock.selfBlockedSkipped).toBe(1);
   });
 
   it.each(["dependent", "blocker", "unattributed"] as const)("attributes shared-workspace export to its %s issue", async (exporter) => {

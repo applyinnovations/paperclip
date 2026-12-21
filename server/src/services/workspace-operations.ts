@@ -2,6 +2,7 @@ import { notifyAttentionRetentionWork, notifyIssueAttentionRetentionWork } from 
 import { notifyNativeResultCommit } from "./native-result-commit-notifications.js";
 import { notifyNativeWorkspaceFinalization } from "./native-workspace-finalization-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
+import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
@@ -591,6 +592,9 @@ export function workspaceOperationService(db: Db) {
                 // An export clears barriers for every issue sharing this workspace.
                 if (executionWorkspaceId) await notifyAttentionRetentionWork(tx, { companyId: input.companyId, sourceKind: "blocker_attention" });
                 else await notifyIssueAttentionRetentionWork(tx, { companyId: input.companyId, issueId: input.issueId ?? undefined });
+                if (input.issueId) {
+                  await notifyIssueGraphRecovery(tx, { companyId: input.companyId, issueId: input.issueId });
+                }
                 return write(tx as unknown as Db);
               }
               await notifyNativeResultCommit(tx, { companyId: input.companyId,
