@@ -210,10 +210,16 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
     const outputs = sentence.split(/(?:[;,—]|\s–\s|\bbut\b)/iu).flatMap(clause => {
       // "build issue", "build pipeline" etc. name a CI build, not an
       // instruction to build something; such a noun is part of another verb's object.
-      const creates = [...clause.matchAll(/\b(?:create|make|write|save|export|attach|send|generate|produce|prepare|provide|give|return|build|publish)\b/giu)]
-        .filter(create => create[0].toLowerCase() !== "build" || !/^[\s-]+(?:issues?|tickets?|tasks?|pipelines?|runs?|jobs?|steps?|checks?|logs?|stages?|status(?:es)?|failures?|errors?|cache|matrix)\b/iu
-          .test(clause.slice(create.index + create[0].length)))
-        .filter(create => !describesToolPurpose(clause, clause.slice(0, create.index)));
+      const creates = [...clause.matchAll(/(?<![-./])\b(?:create|make|write|save|export|attach|send|generate|produce|prepare|provide|give|return|build|publish)\b(?![-./])/giu)]
+        .filter(create => {
+          const before = clause.slice(0, create.index);
+          if (create[0].toLowerCase() === "build") {
+            if (/\b(?:image|container)\s+$/iu.test(before)) return false;
+            const after = clause.slice(create.index + create[0].length);
+            if (/^[\s-]+(?:issues?|tickets?|tasks?|pipelines?|runs?|jobs?|steps?|checks?|logs?|stages?|status(?:es)?|failures?|errors?|cache|matrix)\b/iu.test(after)) return false;
+          }
+          return !describesToolPurpose(clause, before);
+        });
       return creates.flatMap((create, createIndex) => {
         const before = clause.slice(0, create.index);
         if (/\b(?:do not|don['’]t|never|no need to)\s*$/iu.test(before)) return [];

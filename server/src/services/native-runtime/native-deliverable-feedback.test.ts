@@ -73,6 +73,14 @@ describe("explicit file output requirements", () => {
     "Save the summary of the log as the file is currently titled ledger.csv.",
     "Save the summary of the log as the file is actually named ledger.csv.",
     "Build a CSV file with the totals.",
+    "Build report.md",
+    "Publish summary.pdf",
+    "Write access-policy.txt",
+    "Build and attach report.md",
+    "Export data.csv",
+    "Create a file",
+    "After image-build-all finishes, write access-policy.txt.",
+    "Write build.md",
     "Create a report file with the totals.",
     "Build the report file and attach it.",
     "Create a build pipeline config file.",
@@ -216,6 +224,25 @@ describe("explicit file output requirements", () => {
     "The CI step could also write proof.json.",
     "Release Manager will be able to produce proof.json.",
   ])("does not require a file for a text or source-review request: %s", objective => {
+    expect(explicitlyRequestsFileOutput(objective)).toBe(false);
+  });
+
+  it.each([
+    "acme-containers image-build-all failing in registry-grants: missing pipelines-as-code grants in deployments access-policy.txt (blocks Paperclip releases)",
+    "Per Code Reviewer on APP-7197 / acme-containers#177 (run image-build-all-jl68r): clusters/acme/manifests/registry/access-policy.txt in acme/deployments lacks grants for ...",
+    "Inspect .tekton/image-publish.yaml alongside access-policy.txt.",
+    "Retry ci/build-check after updating access-policy.txt.",
+    "Retry build-all after updating access-policy.txt.",
+    "Check auto-publish in settings.txt.",
+    "Check create/config in settings.txt.",
+    "The ci/create task reads access-policy.txt.",
+    "The re-export-job failed reading access-policy.txt.",
+    "Check metrics.export in settings.txt.",
+    "Check publish.yaml alongside access-policy.txt.",
+    "The image build failed reading access-policy.txt.",
+    "The container build failed reading access-policy.txt.",
+    "Paperclip image build blocked by access-policy.txt.",
+  ])("ignores CI identifiers and build nouns before source files: %s", objective => {
     expect(explicitlyRequestsFileOutput(objective)).toBe(false);
   });
 
