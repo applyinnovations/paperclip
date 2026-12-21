@@ -314,7 +314,7 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
       // Fork (APP-2451): any phase can be parked; the worker parks a step past its pending ceiling.
       const retry: Partial<AgentLifecycleOperation> = options?.retryRequired
         ? { retryRequired: true }
-        : { retryAt: new Date(now.getTime() + (error ? 60_000 : pendingPasses ? lifecyclePendingRetryDelayMs(pendingPasses) : 2_000)).toISOString() };
+        : { retryAt: new Date(now.getTime() + (pendingPasses ? lifecyclePendingRetryDelayMs(pendingPasses) : error ? 60_000 : 2_000)).toISOString() };
       if (options?.pendingReason && pendingPasses) Object.assign(retry, { pendingReason: options.pendingReason, pendingPasses });
       if (options?.pendingSince) retry.pendingSince = options.pendingSince;
       if (options?.verificationFailures !== undefined && agent.lifecycleState === "verifying") {

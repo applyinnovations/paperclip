@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { contextCompactionService } from "../context-compaction.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
 import type { Db } from "@paperclipai/db";
-import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, chatActions, chatCompletionDeliveries, chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals, chatMessageLinks, chatPublications, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns, toolApplications, toolConnections } from "@paperclipai/db";
+import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, chatActions, chatCompletionDeliveries, chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals, chatMessageLinks, chatPublications, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns, toolApplications, toolConnections } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -935,6 +935,61 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(await queue.claimQueuedRun(successor)).toBeNull();
   });
 
+  it("holds a transient_failure retry of plugin_runner_task_cleanup_pending until the earlier run's plugin lease clears", async () => {
+    const f = await fixture("failed");
+    const [environment] = await db.insert(environments).values({
+      name: `plugin-cleanup-gate-${randomUUID()}`,
+      driver: "plugin",
+      config: { pluginKey: "fixture.plugin", driverKey: "tasks", driverConfig: {} },
+    }).returning();
+    const [r1Lease] = await db.insert(environmentLeases).values({
+      companyId: f.company.id,
+      environmentId: environment.id,
+      heartbeatRunId: f.run.id,
+      issueId: f.issue.id,
+      status: "pending_cleanup",
+      leasePolicy: "reuse_by_environment",
+      provider: "plugin:fixture.plugin:tasks",
+      providerLeaseId: `task-${randomUUID()}`,
+      failureReason: "plugin_runner_task_cleanup_unconfirmed",
+      cleanupStatus: "failed",
+      metadata: { driver: "plugin", agentId: f.agent.id, runnerTaskLease: true },
+    }).returning();
+    // R2 failed setup because R1's retained lease moved to pending_cleanup; R2 never owned a lease.
+    const [r2] = await db.insert(heartbeatRuns).values({
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      status: "failed",
+      invocationSource: "assignment",
+      errorCode: "plugin_runner_task_cleanup_pending",
+      finishedAt: new Date(),
+      contextSnapshot: { issueId: f.issue.id, wakeReason: "issue_assigned" },
+    }).returning();
+    // R3 is the bounded bootstrap retry scheduled by failRunSetup (scheduledRetryReason: "transient_failure").
+    const [r3] = await db.insert(heartbeatRuns).values({
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      status: "queued",
+      invocationSource: "assignment",
+      retryOfRunId: r2.id,
+      scheduledRetryReason: "transient_failure",
+      responsibleUserId: "queue-test-user",
+      contextSnapshot: { issueId: f.issue.id, wakeReason: "issue_assigned" },
+    }).returning();
+    await db.update(issues).set({ executionRunId: r3.id }).where(eq(issues.id, f.issue.id));
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(f.agent);
+    const queue = createHeartbeatQueue(db, deps);
+
+    expect(await queue.claimQueuedRun(r3)).toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, r3.id)))[0]?.status).toBe("queued");
+    expect(deps.executeRun).not.toHaveBeenCalled();
+
+    await db.update(environmentLeases).set({ status: "expired", releasedAt: new Date(), cleanupStatus: "success" })
+      .where(eq(environmentLeases.id, r1Lease.id));
+    expect(await queue.claimQueuedRun(r3)).toMatchObject({ id: r3.id, status: "running" });
+  });
+
   async function reassignedPredecessorFixture(previousStatus = "cancelled") {
     const f = await fixture("queued");
     await db.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null })
@@ -1491,8 +1546,10 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
 
   it("still executes runs claimed earlier when a later claim hits a transient DB error", async () => {
     const { company, agent: baseAgent, run } = await fixture("queued");
-    // Issue-less runs keep getAgent out of the post-commit execution-lock stamp,
-    // so the only lookup after the first run commits is the second claim's.
+    // Issue-less runs keep the post-commit execution-lock stamp out of the
+    // pass, so the only budget read after the first run commits is the second
+    // claim's (the pass hands each claim its prefetched agent, so the claim
+    // itself no longer looks the agent up).
     const [first] = await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user", contextSnapshot: {} })
       .where(eq(heartbeatRuns.id, run.id)).returning();
     const [agent] = await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 2 } } })
@@ -1504,11 +1561,12 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       cause: Object.assign(new Error("could not serialize access due to concurrent update"), { code: "40001" }),
     });
     const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(agent);
     // Fail only once the first run is claimed, i.e. while claiming the second.
-    deps.getAgent.mockImplementation(async () => {
+    deps.budgets.getInvocationBlock.mockImplementation(async () => {
       const [row] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, first.id));
       if (row?.status === "running") throw serializationFailure;
-      return agent;
+      return null;
     });
     const logged = vi.spyOn(logger, "error");
     try {
@@ -1594,7 +1652,10 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.executeRun).not.toHaveBeenCalled();
   });
 
-  it.each(["wakeup_claimed", "execution_lock_stamp"] as const)("dispatches a run whose claim committed when the %s step then fails", async (step) => {
+  // The claim transaction binds the issue execution lock for the assignee and
+  // the post-commit execution-lock stamp no longer looks the agent up, so only
+  // the wake-request step still fails after the claim commits on this path.
+  it.each(["wakeup_claimed"] as const)("dispatches a run whose claim committed when the %s step then fails", async (step) => {
     const { run, agent, issue } = await fixture("queued");
     await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user" }).where(eq(heartbeatRuns.id, run.id));
     // Drizzle wraps the driver error, so the SQLSTATE is only on `cause.code`.
@@ -1604,19 +1665,10 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     const deps = callbacks(db);
     const runIsRunning = async () =>
       (await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]?.status === "running";
-    if (step === "wakeup_claimed") {
-      deps.getAgent.mockResolvedValue(agent);
-      deps.setWakeupStatus.mockImplementation(async (_id, status) => {
-        if (status === "claimed") throw serializationFailure;
-      });
-    } else {
-      // The claim reads the agent before it commits; only the lookup for the
-      // post-commit execution-lock stamp sees the run already running.
-      deps.getAgent.mockImplementation(async () => {
-        if (await runIsRunning()) throw serializationFailure;
-        return agent;
-      });
-    }
+    deps.getAgent.mockResolvedValue(agent);
+    deps.setWakeupStatus.mockImplementation(async (_id, status) => {
+      if (status === "claimed") throw serializationFailure;
+    });
     const logged = vi.spyOn(logger, "error");
     try {
       expect(await createHeartbeatQueue(db, deps).startNextQueuedRunForAgent(agent.id))

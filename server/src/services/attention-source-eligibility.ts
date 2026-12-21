@@ -3,6 +3,7 @@ import {
   activityLog, agents, agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, type Db,
 } from "@paperclipai/db";
 import { ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON } from "@paperclipai/shared";
+import { inUuidArray, textAsUuid } from "../database-id-filter.js";
 import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { NATIVE_WORKSPACE_OWNER_UNVERIFIED } from "./native-runtime/native-workspace-finalization-recovery-state.js";
@@ -101,7 +102,7 @@ export async function loadNewestSettledConfirmationAt(db: Db, companyId: string,
     createdAt: sql<string>`max(${issueThreadInteractions.createdAt})::text`,
   }).from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, companyId),
-    inArray(issueThreadInteractions.issueId, ids),
+    inUuidArray(issueThreadInteractions.issueId, ids),
     eq(issueThreadInteractions.kind, "request_confirmation"),
     inArray(issueThreadInteractions.status, [...SETTLED_CONFIRMATION_STATUSES]),
     sql`jsonb_typeof(${issueThreadInteractions.payload}->'qualityReview') is distinct from 'object'`,
@@ -121,22 +122,15 @@ const FAILED_RUN_PROBE_BATCH_SIZE = 1000;
 
 export async function listFailedRunsWithNewerRun(db: Db, companyId: string, failedRuns: FailedRunProbe[]) {
   const withNewerRun = new Set<string>();
-  const keyed = failedRuns.filter(run => run.issueId !== null);
-  const unkeyed = failedRuns.filter(run => run.issueId === null);
+  const keyed = failedRuns.filter((run): run is FailedRunProbe & { issueId: string } => run.issueId !== null);
+  const unkeyed = failedRuns.filter((run) => run.issueId === null);
 
-  const [keyedBatches, unkeyedIds] = await Promise.all([
-    (async () => {
-      const ids: string[] = [];
-      for (let start = 0; start < keyed.length; start += FAILED_RUN_PROBE_BATCH_SIZE) {
-        const batch = keyed.slice(start, start + FAILED_RUN_PROBE_BATCH_SIZE);
-        ids.push(...(await listFailedRunBatchWithNewerRun(db, companyId, batch)));
-      }
-      return ids;
-    })(),
+  const [keyedIds, unkeyedIds] = await Promise.all([
+    listKeyedFailedRunsWithNewerRun(db, companyId, keyed),
     listUnkeyedFailedRunsWithNewerRun(db, companyId, unkeyed),
   ]);
 
-  for (const id of keyedBatches) withNewerRun.add(id);
+  for (const id of keyedIds) withNewerRun.add(id);
   for (const id of unkeyedIds) withNewerRun.add(id);
   return withNewerRun;
 }
@@ -187,28 +181,99 @@ async function listUnkeyedFailedRunsWithNewerRun(db: Db, companyId: string, unke
   return withNewerRun;
 }
 
-async function listFailedRunBatchWithNewerRun(db: Db, companyId: string, failedRuns: FailedRunProbe[]) {
-  if (failedRuns.length === 0) return [];
-  const failed = sql.join(
-    failedRuns.map((run) => sql`(${run.id}::uuid, ${run.agentId}::uuid, ${run.issueId}::text, ${new Date(run.createdAt.getTime() + 1).toISOString()}::timestamptz)`),
-    sql`, `,
-  );
-  const runIssueId = sql`(${heartbeatRuns.contextSnapshot} ->> 'issueId')`;
-  const runTaskId = sql`(${heartbeatRuns.contextSnapshot} ->> 'taskId')`;
-  const newerRunExists = (match: SQL) => sql`exists (
-    select 1 from ${heartbeatRuns}
-    where ${heartbeatRuns.companyId} = ${companyId}
-      and (${heartbeatRuns.agentId} = failed.agent_id or ${heartbeatRuns.status} = 'succeeded')
-      and ${heartbeatRuns.createdAt} >= failed.newer_from
-      and ${match}
-  )`;
-  const rows = await db.execute(sql`
-    select failed.id
-    from (values ${failed}) as failed (id, agent_id, issue_id, newer_from)
-    where ${newerRunExists(sql`${runIssueId} = failed.issue_id`)}
-      or ${newerRunExists(sql`${runTaskId} = failed.issue_id and ${runIssueId} is null`)}
-  `) as unknown as Array<{ id: string }>;
-  return rows.map((row) => row.id);
+async function listKeyedFailedRunsWithNewerRun(
+  db: Db,
+  companyId: string,
+  keyed: Array<FailedRunProbe & { issueId: string }>,
+) {
+  if (keyed.length === 0) return [];
+  const boundsByPair = new Map<string, Map<string, { oldest: Date; newest: Date }>>();
+  for (const run of keyed) {
+    let byIssue = boundsByPair.get(run.agentId);
+    if (!byIssue) {
+      byIssue = new Map<string, { oldest: Date; newest: Date }>();
+      boundsByPair.set(run.agentId, byIssue);
+    }
+    const existing = byIssue.get(run.issueId);
+    if (!existing) {
+      byIssue.set(run.issueId, { oldest: run.createdAt, newest: run.createdAt });
+    } else {
+      if (run.createdAt < existing.oldest) existing.oldest = run.createdAt;
+      if (run.createdAt > existing.newest) existing.newest = run.createdAt;
+    }
+  }
+  const pairEntries: Array<{ agentId: string; issueId: string; oldestCreatedAt: Date; newestCreatedAt: Date }> = [];
+  for (const [agentId, byIssue] of boundsByPair) {
+    for (const [issueId, bounds] of byIssue) {
+      pairEntries.push({ agentId, issueId, oldestCreatedAt: bounds.oldest, newestCreatedAt: bounds.newest });
+    }
+  }
+  const latestByPair = new Map<string, Map<string, number>>();
+  for (let start = 0; start < pairEntries.length; start += FAILED_RUN_PROBE_BATCH_SIZE) {
+    const batch = pairEntries.slice(start, start + FAILED_RUN_PROBE_BATCH_SIZE);
+    const agentIds = batch.map((entry) => entry.agentId);
+    const issueIds = batch.map((entry) => entry.issueId);
+    const newerFromDates = batch.map((entry) => new Date(entry.oldestCreatedAt.getTime() + 1).toISOString());
+    const newestFromDates = batch.map((entry) => new Date(entry.newestCreatedAt.getTime() + 1).toISOString());
+    const rows = await db.execute(sql`
+      select probe.agent_id as "agentId", probe.issue_id as "issueId", latest.created_at as "createdAt"
+      from unnest(
+        ${sql.param(agentIds)}::uuid[],
+        ${sql.param(issueIds)}::text[],
+        ${sql.param(newerFromDates)}::text[],
+        ${sql.param(newestFromDates)}::text[]
+      ) as probe(agent_id, issue_id, newer_from, newest_from)
+      -- A newer run of the same agent, or a newer succeeded run of any agent
+      -- (a handoff, app-2069), supersedes the failed run.
+      cross join lateral (
+        select coalesce(legacy_latest.created_at, native_latest.created_at) as created_at
+        from (
+          select ${textAsUuid(sql`probe.issue_id`)} as issue_uuid
+        ) parsed
+        left join lateral (
+          select ${heartbeatRuns.createdAt} as created_at
+          from ${heartbeatRuns}
+          where parsed.issue_uuid is not null
+            and ${heartbeatRuns.companyId} = ${companyId}
+            and ${heartbeatRuns.nativeIssueId} = parsed.issue_uuid
+            and ${heartbeatRuns.nativeIssueId} is not null
+            and (${heartbeatRuns.agentId} = probe.agent_id or ${heartbeatRuns.status} = 'succeeded')
+            and ${heartbeatRuns.createdAt} >= probe.newer_from::timestamptz
+          order by ${heartbeatRuns.createdAt} desc nulls first, ${heartbeatRuns.id} desc nulls first
+          limit 1
+        ) native_latest on true
+        left join lateral (
+          select ${heartbeatRuns.createdAt} as created_at
+          from ${heartbeatRuns}
+          where (native_latest.created_at is null or native_latest.created_at < probe.newest_from::timestamptz)
+            and ${heartbeatRuns.companyId} = ${companyId}
+            and coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = probe.issue_id
+            and (${heartbeatRuns.agentId} = probe.agent_id or ${heartbeatRuns.status} = 'succeeded')
+            and ${heartbeatRuns.createdAt} >= greatest(probe.newer_from::timestamptz, coalesce(native_latest.created_at, '-infinity'::timestamptz))
+          order by ${heartbeatRuns.createdAt} desc nulls first, ${heartbeatRuns.id} desc nulls first
+          limit 1
+        ) legacy_latest on true
+        where native_latest.created_at is not null or legacy_latest.created_at is not null
+      ) latest
+    `) as unknown as Array<{ agentId: string; issueId: string; createdAt: Date | string }>;
+    for (const row of rows) {
+      let byIssue = latestByPair.get(row.agentId);
+      if (!byIssue) {
+        byIssue = new Map<string, number>();
+        latestByPair.set(row.agentId, byIssue);
+      }
+      const latestMs = row.createdAt instanceof Date ? row.createdAt.getTime() : Date.parse(row.createdAt);
+      byIssue.set(row.issueId, latestMs);
+    }
+  }
+  const withNewerRun: string[] = [];
+  for (const run of keyed) {
+    const latestMs = latestByPair.get(run.agentId)?.get(run.issueId);
+    if (latestMs !== undefined && latestMs >= run.createdAt.getTime() + 1) {
+      withNewerRun.push(run.id);
+    }
+  }
+  return withNewerRun;
 }
 
 
@@ -236,6 +301,22 @@ export function hasUnresolvedUpstreamTerminalBlocker(
   attention: { terminalBlockerIssueId?: string | null } | null | undefined,
 ) {
   return Boolean(attention?.terminalBlockerIssueId && attention.terminalBlockerIssueId !== issueId);
+}
+
+/**
+ * Whether a human-owned `blocked-owner:` card collapses onto its upstream root
+ * card (APP-5695). Only a stranded root the viewer can read has a root card;
+ * behind a live blocking tree or a root the viewer cannot read, the owner
+ * keeps their own card (a private blocker stays redacted on it).
+ */
+export function blockedOwnerCollapsesOntoRoot<T extends { state?: string; blockingTreeLive?: boolean; terminalBlockerIssueId?: string | null }>(
+  issueId: string,
+  attention: T | null | undefined,
+  rootReadable: (rootIssueId: string) => boolean,
+) {
+  return hasUnresolvedUpstreamTerminalBlocker(issueId, attention)
+    && terminalBlockerIsStranded(attention)
+    && rootReadable(attention.terminalBlockerIssueId!);
 }
 
 /** Activity action recorded when a stranded terminal blocker is escalated to the owner's manager (APP-2066). */

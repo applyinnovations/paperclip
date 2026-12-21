@@ -1,3 +1,4 @@
+import { withoutServerEnvironmentMarker } from "@paperclipai/adapter-utils/remote-command-environment";
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -313,7 +314,7 @@ class CodexRpcClient {
     }
     this.proc = spawn("codex", [...args, "app-server"], {
       stdio: ["pipe", "pipe", "pipe"],
-      ...(loginHome === undefined ? {} : {
+      ...(loginHome === undefined ? { env: withoutServerEnvironmentMarker(process.env) } : {
         cwd: loginHome,
         env: { PATH: process.env.PATH, HOME: loginHome, CODEX_HOME: loginHome },
       }),

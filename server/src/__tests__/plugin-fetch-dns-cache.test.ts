@@ -1,20 +1,14 @@
-import { EventEmitter } from "node:events";
-import { PassThrough } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createServer, type Server } from "node:http";
+import { connect as netConnect, type AddressInfo, type Socket } from "node:net";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Plugin http.fetch DNS cache (APP-1357): a lost DNS answer must not fail a
 // fetch to a host the server resolved moments ago.
 const mockLookup = vi.hoisted(() => vi.fn());
-const mockHttpsRequest = vi.hoisted(() => vi.fn());
 
 vi.mock("node:dns/promises", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:dns/promises")>()),
   lookup: mockLookup,
-}));
-
-vi.mock("node:https", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("node:https")>()),
-  request: mockHttpsRequest,
 }));
 
 import { buildHostServices } from "../services/plugin-host-services.js";
@@ -111,11 +105,14 @@ describe("plugin fetch DNS cache", () => {
   });
 });
 
-// The cache must not weaken the SSRF guard in http.fetch: cached and stale
-// answers go through the same private-range filter and IP pinning as a fresh
-// lookup. These tests call the real http.fetch handler and record every
-// outbound connection.
+// The cache must not weaken the SSRF guard in http.fetch. Plugin fetches go
+// through upstream's guardedRemoteHttpFetch with the cache as its lookup, so a
+// cached or stale answer is filtered for private/reserved addresses and the
+// socket is pinned to an approved address on every request. These tests call
+// the real http.fetch handler; the socket factory records every address the
+// guard dials and connects to a local HTTP server instead.
 describe("plugin http.fetch with cached DNS answers", () => {
+  const PUBLIC = "140.82.112.6";
   const PRIVATE_ONLY = [
     { address: "10.0.0.5", family: 4 },
     { address: "169.254.169.254", family: 4 },
@@ -123,44 +120,54 @@ describe("plugin http.fetch with cached DNS answers", () => {
   ];
   const MIXED = [
     { address: "10.0.0.5", family: 4 },
-    { address: "140.82.112.6", family: 4 },
+    { address: PUBLIC, family: 4 },
   ];
-  const URL = "https://api.github.com/repos/o/r";
+  const URL = "http://api.github.com/repos/o/r";
+  const PRIVATE_ERROR = /cannot resolve to private or reserved network addresses/;
   const eventBus = {
     forPlugin: () => ({ emit: vi.fn(), subscribe: vi.fn(), clear: vi.fn() }),
   } as any;
+  let server: Server;
+  let port: number;
+  let hostHeaders: string[];
+  let dialled: string[];
   let services: ReturnType<typeof buildHostServices>;
 
-  function answerRequests() {
-    mockHttpsRequest.mockImplementation((_options: unknown, onResponse: (res: unknown) => void) => {
-      const req = Object.assign(new EventEmitter(), {
-        write: vi.fn(),
-        end: () => {
-          const res = Object.assign(new PassThrough(), {
-            statusCode: 200,
-            statusMessage: "OK",
-            headers: {},
-          });
-          onResponse(res);
-          res.end("{}");
-        },
-      });
-      return req;
+  beforeAll(async () => {
+    server = createServer((req, res) => {
+      hostHeaders.push(String(req.headers.host));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("{}");
     });
-  }
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    port = (server.address() as AddressInfo).port;
+  });
 
-  function connectedHosts(): string[] {
-    return mockHttpsRequest.mock.calls.map(([options]) => (options as { host: string }).host);
-  }
+  afterAll(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
 
   beforeEach(() => {
-    vi.useFakeTimers();
+    // Only the clock the cache and the guard's deadlines read; real socket I/O
+    // must keep running.
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     mockLookup.mockReset();
-    mockHttpsRequest.mockReset();
-    answerRequests();
     clearPluginFetchDnsCache();
-    // http.fetch does not use the database.
-    services = buildHostServices({} as any, "plugin-id", "dns-cache-test", eventBus);
+    hostHeaders = [];
+    dialled = [];
+    // http.fetch does not use the database. No lookup override: the guard
+    // resolves through the plugin DNS cache, as in production.
+    services = buildHostServices({} as any, "plugin-id", "dns-cache-test", eventBus, undefined, {
+      httpFetchGuard: {
+        socketFactory: (target): Socket => {
+          dialled.push(target.address);
+          const socket = netConnect({ host: "127.0.0.1", port });
+          Object.defineProperty(socket, "remoteAddress", { configurable: true, get: () => target.address });
+          return socket;
+        },
+      },
+    });
   });
 
   afterEach(() => {
@@ -168,57 +175,101 @@ describe("plugin http.fetch with cached DNS answers", () => {
     vi.useRealTimers();
   });
 
-  it("rejects a cached private-only answer without a request", async () => {
-    mockLookup.mockResolvedValueOnce(PRIVATE_ONLY);
-
-    await expect(services.http.fetch({ url: URL })).rejects.toThrow("private/reserved ranges");
-    vi.advanceTimersByTime(10_000);
-    await expect(services.http.fetch({ url: URL })).rejects.toThrow("private/reserved ranges");
-
-    expect(mockLookup).toHaveBeenCalledTimes(1); // the second call used the cache
-    expect(mockHttpsRequest).not.toHaveBeenCalled();
-  });
-
-  it("rejects a stale private-only answer without a request when the lookup times out", async () => {
-    mockLookup.mockResolvedValueOnce(PRIVATE_ONLY).mockReturnValueOnce(new Promise(() => {}));
-
-    await expect(services.http.fetch({ url: URL })).rejects.toThrow("private/reserved ranges");
-    vi.advanceTimersByTime(60_000);
-
-    const second = services.http.fetch({ url: URL });
-    const assertion = expect(second).rejects.toThrow("private/reserved ranges");
-    await vi.advanceTimersByTimeAsync(5_000);
-    await assertion;
-
-    expect(mockLookup).toHaveBeenCalledTimes(2); // the stale answer was used
-    expect(mockHttpsRequest).not.toHaveBeenCalled();
-  });
-
-  it("connects only to the public address of a cached mixed answer", async () => {
-    mockLookup.mockResolvedValueOnce(MIXED);
+  it("serves fetches within 30 seconds from one cached answer, pinning each request to it", async () => {
+    mockLookup.mockResolvedValueOnce([{ address: PUBLIC, family: 4 }]);
 
     await expect(services.http.fetch({ url: URL })).resolves.toMatchObject({ status: 200 });
     vi.advanceTimersByTime(10_000);
     await expect(services.http.fetch({ url: URL })).resolves.toMatchObject({ status: 200 });
 
     expect(mockLookup).toHaveBeenCalledTimes(1);
-    expect(connectedHosts()).toEqual(["140.82.112.6", "140.82.112.6"]);
-    expect(mockHttpsRequest.mock.calls[1]![0]).toMatchObject({
-      servername: "api.github.com",
-      headers: expect.objectContaining({ host: "api.github.com" }),
-    });
+    expect(mockLookup).toHaveBeenCalledWith("api.github.com", { all: true });
+    expect(dialled).toEqual([PUBLIC, PUBLIC]);
+    expect(hostHeaders).toEqual(["api.github.com", "api.github.com"]);
   });
 
-  it("connects only to the public address of a stale mixed answer when the lookup fails", async () => {
+  it("shares one lookup between concurrent fetches", async () => {
+    let resolve!: (value: { address: string; family: number }[]) => void;
+    mockLookup.mockReturnValueOnce(new Promise((r) => { resolve = r; }));
+
+    const fetches = Promise.all([
+      services.http.fetch({ url: URL }),
+      services.http.fetch({ url: URL }),
+    ]);
+    resolve([{ address: PUBLIC, family: 4 }]);
+
+    expect((await fetches).map((res) => res.status)).toEqual([200, 200]);
+    expect(mockLookup).toHaveBeenCalledTimes(1);
+    expect(dialled).toEqual([PUBLIC, PUBLIC]);
+  });
+
+  it("uses the last answer when a fresh lookup fails", async () => {
     mockLookup
-      .mockResolvedValueOnce(MIXED)
+      .mockResolvedValueOnce([{ address: PUBLIC, family: 4 }])
       .mockRejectedValueOnce(Object.assign(new Error("getaddrinfo EAI_AGAIN api.github.com"), { code: "EAI_AGAIN" }));
 
     await expect(services.http.fetch({ url: URL })).resolves.toMatchObject({ status: 200 });
     vi.advanceTimersByTime(60_000);
     await expect(services.http.fetch({ url: URL })).resolves.toMatchObject({ status: 200 });
 
+    expect(mockLookup).toHaveBeenCalledTimes(2); // the stale answer stood in for the failed one
+    expect(dialled).toEqual([PUBLIC, PUBLIC]);
+  });
+
+  it("uses the last answer when a fresh lookup times out, before the guard's own DNS deadline", async () => {
+    mockLookup
+      .mockResolvedValueOnce([{ address: PUBLIC, family: 4 }])
+      .mockReturnValueOnce(new Promise(() => {}));
+
+    await expect(services.http.fetch({ url: URL })).resolves.toMatchObject({ status: 200 });
+    vi.advanceTimersByTime(60_000);
+
+    const second = services.http.fetch({ url: URL });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(second).resolves.toMatchObject({ status: 200 });
+
+    expect(mockLookup).toHaveBeenCalledTimes(2);
+    expect(dialled).toEqual([PUBLIC, PUBLIC]);
+  });
+
+  it("rejects a cached private-only answer without opening a socket", async () => {
+    mockLookup.mockResolvedValueOnce(PRIVATE_ONLY);
+
+    await expect(services.http.fetch({ url: URL })).rejects.toThrow(PRIVATE_ERROR);
+    vi.advanceTimersByTime(10_000);
+    await expect(services.http.fetch({ url: URL })).rejects.toThrow(PRIVATE_ERROR);
+
+    expect(mockLookup).toHaveBeenCalledTimes(1); // the second call used the cache
+    expect(dialled).toEqual([]);
+  });
+
+  it("rejects a stale private-only answer without opening a socket when the lookup times out", async () => {
+    mockLookup.mockResolvedValueOnce(PRIVATE_ONLY).mockReturnValueOnce(new Promise(() => {}));
+
+    await expect(services.http.fetch({ url: URL })).rejects.toThrow(PRIVATE_ERROR);
+    vi.advanceTimersByTime(60_000);
+
+    const second = services.http.fetch({ url: URL });
+    const assertion = expect(second).rejects.toThrow(PRIVATE_ERROR);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await assertion;
+
     expect(mockLookup).toHaveBeenCalledTimes(2); // the stale answer was used
-    expect(connectedHosts()).toEqual(["140.82.112.6", "140.82.112.6"]);
+    expect(dialled).toEqual([]);
+  });
+
+  it("rejects a cached or stale mixed public/private answer without opening a socket", async () => {
+    mockLookup
+      .mockResolvedValueOnce(MIXED)
+      .mockRejectedValueOnce(Object.assign(new Error("getaddrinfo EAI_AGAIN api.github.com"), { code: "EAI_AGAIN" }));
+
+    await expect(services.http.fetch({ url: URL })).rejects.toThrow(PRIVATE_ERROR);
+    vi.advanceTimersByTime(10_000);
+    await expect(services.http.fetch({ url: URL })).rejects.toThrow(PRIVATE_ERROR);
+    vi.advanceTimersByTime(60_000);
+    await expect(services.http.fetch({ url: URL })).rejects.toThrow(PRIVATE_ERROR);
+
+    expect(mockLookup).toHaveBeenCalledTimes(2); // cached, then stale after a failed lookup
+    expect(dialled).toEqual([]);
   });
 });

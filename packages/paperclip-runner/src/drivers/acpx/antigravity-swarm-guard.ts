@@ -336,8 +336,9 @@ export function trailingAntigravityWarning(text: string): string | null {
 
 /**
  * The CLI reports some provider refusals as assistant text and then ends the
- * turn normally (seen live with 402 credits, 429 quota, and individual quota
- * reached warnings). These are failures.
+ * turn normally (seen live with 402 credits, 429 quota, individual quota
+ * reached, low AI credits, and verification required warnings). These are
+ * failures.
  */
 export function classifyAntigravityRefusalText(text: string): AntigravityRefusal | null {
   const warning = trailingAntigravityWarning(text);
@@ -351,6 +352,14 @@ export function classifyAntigravityRefusalText(text: string): AntigravityRefusal
       ...(paymentRequired ? { httpStatus: 402, status: "RESOURCE_EXHAUSTED" } : {}),
       ...(reset ? { retryAfterSeconds: reset.seconds } : {}),
       message: "This Google account has insufficient credits for Antigravity.",
+    };
+  }
+  if (/(?:ai\s+)?credits?\s+balance\s+is\s+too\s+low|insufficient\s+(?:ai\s+)?credits/i.test(warning)) {
+    return {
+      kind: "quota_exhausted",
+      status: "RESOURCE_EXHAUSTED",
+      ...(reset ? { retryAfterSeconds: reset.seconds } : {}),
+      message: "Google Antigravity account AI credits balance is too low to continue.",
     };
   }
   if (/⚠\s*RESOURCE_EXHAUSTED|\bcode 429\b|\bError 429\b/i.test(warning)) {
@@ -375,6 +384,13 @@ export function classifyAntigravityRefusalText(text: string): AntigravityRefusal
   }
   if (/⚠.*Authentication required/i.test(warning)) {
     return { kind: "authentication", message: "The Antigravity CLI on this computer is not signed in to Google." };
+  }
+  if (/^⚠\uFE0F?\s*(?:verification\s+required(?:\s*[.!]?$|\s*[:\-–—]\s*.*\b(?:google|account)\b)|account\s+verification\s+required\b|VALIDATION_REQUIRED\b)/i.test(warning)) {
+    return {
+      kind: "authentication",
+      status: "VALIDATION_REQUIRED",
+      message: "Google Antigravity requires account verification before continuing. Complete Google account verification and try again.",
+    };
   }
   return null;
 }

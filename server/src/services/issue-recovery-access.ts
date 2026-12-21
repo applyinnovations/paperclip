@@ -20,6 +20,9 @@ export function decideIssueAccessForActor(
     assigneeAgentId: string | null;
     assigneeUserId: string | null;
     status: string;
+    originKind?: string | null;
+    originId?: string | null;
+    responsibleUserId?: string | null;
   },
   action: "issue:comment" | "issue:read" | "issue:mutate",
 ) {
@@ -34,6 +37,9 @@ export function decideIssueAccessForActor(
       parentIssueId: issue.parentId,
       assigneeAgentId: issue.assigneeAgentId,
       assigneeUserId: issue.assigneeUserId,
+      originKind: issue.originKind,
+      originId: issue.originId,
+      responsibleUserId: issue.responsibleUserId,
       status: issue.status,
     },
     scope: {

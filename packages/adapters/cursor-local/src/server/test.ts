@@ -10,6 +10,7 @@ import {
   parseObject,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetDirectory,
   isAdapterExecutionTargetUnavailableError,
@@ -165,8 +166,9 @@ export async function testEnvironment(
   command = finalSandboxCommand.command;
   env = finalSandboxCommand.env;
   const runtimeEnv = adapterExecutionTargetCommandEnv(target, env);
+  const setupEnv = await adapterExecutionTargetSetupEnv(target, env, runtimeEnv);
   try {
-    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, runtimeEnv);
+    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, setupEnv);
     checks.push({
       code: "cursor_command_resolvable",
       level: "info",

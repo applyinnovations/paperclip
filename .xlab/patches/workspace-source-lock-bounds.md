@@ -17,3 +17,5 @@ Under about 50 concurrent runs, `withWorkspaceSourceLocks` used up the `papercli
 - Dedicated connections name their subsystem in `application_name`.
 
 No schema migration.
+
+Checkpoint `1aadbd1962a8`: `workspace-source-lock.ts` keeps the fork's bounded gate rewrite whole. Upstream #25826's change, which takes the lock and reads the setting in one round trip, is not carried because the rewrite replaces that code path. `execution-workspace-lifecycle-lock.ts` does take upstream's single round trip, using the try-lock form during sweeps.

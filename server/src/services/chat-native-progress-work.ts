@@ -12,6 +12,10 @@ const BATCH_SIZE = 100;
 export function nativeChatProgressWork(db: Db, options: { batchSize?: number } = {}) {
   const batchSize = options.batchSize ?? BATCH_SIZE;
   async function load(scope?: ChatRunProjectionScope, signal?: AbortSignal): Promise<Entry[]> {
+    signal?.throwIfAborted();
+    if (scope?.issueId) {
+      return [{ companyId: scope.companyId, issueId: scope.issueId, id: `${scope.companyId}:${scope.issueId}`, dueAt: 0 }];
+    }
     return (await loadNativeChatProgressScopes(db, scope, signal)).map(row => ({
       ...row, id: `${row.companyId}:${row.issueId}`, dueAt: 0,
     }));

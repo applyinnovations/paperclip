@@ -1875,6 +1875,20 @@ export interface RequestItemVerdictsPayload {
   target?: RequestConfirmationTarget | null;
 }
 
+export interface RequestDecisionViewPayload {
+  version: 1;
+  prompt: string;
+  html: string;
+  data?: Record<string, unknown> | null;
+  media?: Record<string, string> | null;
+  submitLabel?: string | null;
+  cancelLabel?: string | null;
+  requireDraft?: boolean;
+  defaultHeight?: number | null;
+  supersedeOnUserComment?: boolean;
+  target?: RequestConfirmationTarget | null;
+}
+
 export interface RequestConfirmationResult {
   version: 1;
   outcome:
@@ -1927,6 +1941,26 @@ export interface RequestItemVerdictsResult {
   complete: boolean;
   items: RequestItemVerdictsResultItem[];
   commentId?: string | null;
+  staleTarget?: RequestConfirmationTarget | null;
+}
+
+export interface RequestDecisionViewResult {
+  version: 1;
+  outcome:
+    | "submitted"
+    | "cancelled"
+    | "superseded_by_comment"
+    | "superseded_by_newer_request"
+    | "stale_target"
+    | "skipped"
+    | "withdrawn"
+    | "issue_closed"
+    | "addressee_deleted";
+  value?: unknown;
+  summary?: string | null;
+  reason?: string | null;
+  commentId?: string | null;
+  supersededByInteractionId?: string | null;
   staleTarget?: RequestConfirmationTarget | null;
 }
 
@@ -1996,6 +2030,12 @@ export interface RequestItemVerdictsInteraction extends IssueThreadInteractionBa
   result?: RequestItemVerdictsResult | null;
 }
 
+export interface RequestDecisionViewInteraction extends IssueThreadInteractionBase {
+  kind: "request_decision_view";
+  payload: RequestDecisionViewPayload;
+  result?: RequestDecisionViewResult | null;
+}
+
 export interface ConnectionIntentInteraction extends IssueThreadInteractionBase {
   kind: "connection_intent";
   payload: ConnectionIntentPayload;
@@ -2036,6 +2076,7 @@ export type IssueThreadInteraction =
   | RequestConfirmationInteraction
   | RequestCheckboxConfirmationInteraction
   | RequestItemVerdictsInteraction
+  | RequestDecisionViewInteraction
   | ConnectionIntentInteraction
   | SuggestRoutineInteraction
   | ProposeResponsibilityBarInteraction
@@ -2048,6 +2089,7 @@ export type IssueThreadInteractionPayload =
   | RequestConfirmationPayload
   | RequestCheckboxConfirmationPayload
   | RequestItemVerdictsPayload
+  | RequestDecisionViewPayload
   | ConnectionIntentPayload
   | SuggestRoutinePayload
   | ProposeResponsibilityBarPayload
@@ -2060,6 +2102,7 @@ export type IssueThreadInteractionResult =
   | RequestConfirmationResult
   | RequestCheckboxConfirmationResult
   | RequestItemVerdictsResult
+  | RequestDecisionViewResult
   | ConnectionIntentResult
   | SuggestRoutineResult
   | ProposeResponsibilityBarResult

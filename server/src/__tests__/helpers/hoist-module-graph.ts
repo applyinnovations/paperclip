@@ -17,6 +17,9 @@ import { beforeAll } from "vitest";
  * result for every test in the block.
  *
  * Read `.value` only inside a test body. It throws before `beforeAll` runs.
+ * Defaults `beforeAll` timeout to GRAPH_LOAD_TIMEOUT_MS (at least 120s) so cold
+ * Vite transforms of large route graphs (for example `routes/issues.ts`) do not
+ * flake under serial CI load.
  */
 // Loading a route graph cold (Vite transform plus evaluation of
 // src/routes/issues.ts and its ~1,800 dependencies) can cross the 30s
@@ -31,13 +34,14 @@ const GRAPH_LOAD_TIMEOUT_MS = Math.max(
 export function hoistModuleGraph<T>(
   registerMocks: () => void,
   loadGraph: () => Promise<T>,
+  timeoutMs = GRAPH_LOAD_TIMEOUT_MS,
 ): { readonly value: T } {
   let graph: T | undefined;
 
   beforeAll(async () => {
     registerMocks();
     graph = await loadGraph();
-  }, GRAPH_LOAD_TIMEOUT_MS);
+  }, timeoutMs);
 
   return {
     get value(): T {

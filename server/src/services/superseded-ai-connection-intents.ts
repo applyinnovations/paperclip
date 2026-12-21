@@ -97,9 +97,11 @@ export async function restoreTaskBlockedOnSupersededAiIntent(db: Db, input: { co
     if (await connectionContinuationPendingResponse(txDb, task, responsibleUserId, null)) return null;
     if (!await currentAiConfigurationIsReady(txDb, task.companyId, payload.requestingAgentId, responsibleUserId)) return null;
     const updated = await issueService(db).update(task.id, { status: "in_progress", actorUserId: null, companyGuard: task.companyId }, tx, publications);
-    await issueRecoveryActionService(db).resolveActiveForIssue({ companyId: task.companyId, sourceIssueId: task.id, actionId: recovery.id,
-      status: "resolved", outcome: "restored",
-      resolutionNote: "The agent's AI configuration changed, so the previous provider's repair no longer applies." }, tx);
+    for (const actionId of recovery.actionIds) {
+      await issueRecoveryActionService(db).resolveActiveForIssue({ companyId: task.companyId, sourceIssueId: task.id, actionId,
+        status: "resolved", outcome: "restored",
+        resolutionNote: "The agent's AI configuration changed, so the previous provider's repair no longer applies." }, tx);
+    }
     return updated;
   });
   for (const publication of publications) publishActivity(publication);

@@ -53,3 +53,15 @@ or open dependency gets 422. Evidence does not grant permission to name another 
 The wake-less gauge excludes active and escalated holds for every owner.
 These checks need the server's transaction, admission and attention queries.
 No plugin hook controls them. No migration is required.
+
+## Footprint
+
+| File | Kind | What |
+| --- | --- | --- |
+| `server/src/__tests__/issue-blocker-attention.test.ts` | upstream test file | The single-query BFS parity test passes roots that carry `unblockDescriptor` and `monitorNextCheckAt`, as attention callers do, so `readBlockedRootWakeTargetKinds` adds no read and the fast path stays one SQL query |
+
+## Checkpoint `1aadbd1962a8` (APP-8149)
+
+- Upstream's pre-probe (`issue-blocker-attention-probe.ts`) resolves zero-edge roots in one query. It now also returns `has_live_path`, using the same `liveBlockedRootCondition` as `liveBlockedRootIds`, so a stale queued wake no longer covers a root and the fast path needs no extra read. Wake-target diagnostics run on both the fast path and the full path.
+- Upstream batches recovery readiness in `disposition-repair.ts` (`readActiveRecoveryReadinessBatch`). A blocked-root escalation passes `wakesRequestedAfter`, so only a wake requested after it counts as a new source path, as `sourceHasNewPathOutsideRecoveryAction` did.
+- `issue-blocker-attention.test.ts`: the zero-edge probe case passes roots carrying their descriptor and monitor. The single-query BFS case leaves the one bounded live-root read out of its count.

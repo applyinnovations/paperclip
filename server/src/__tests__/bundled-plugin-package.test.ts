@@ -6,6 +6,7 @@ import { createBundledPluginPackageResolver } from "../services/bundled-plugin-p
 import { BUNDLED_PLUGIN_CATALOG, resolveBundledPluginInstalls } from "../services/bundled-plugins.js";
 import { readDistributionPluginCatalog } from "../services/distribution-plugin-catalog.js";
 import { pluginManifestValidator } from "../services/plugin-manifest-validator.js";
+import type { PluginEnvironmentDriverDeclaration } from "@paperclipai/shared";
 
 import boxd from "../../../packages/plugins/sandbox-providers/boxd/src/manifest.js";
 import createos from "../../../packages/plugins/sandbox-providers/createos/src/manifest.js";
@@ -43,7 +44,7 @@ describe("bundled image package identity", () => {
   it("compares parsed optional fields in the JSON form that registrations store", () => {
     const { resolver, registration, manifest } = fixture();
     const parsed = pluginManifestValidator().parseOrThrow({ ...manifest, capabilities: kubernetes.capabilities, // Fork (kubernetes-login-pty) sets supportsLoginPty on this driver; drop it so the optional field stays unset here.
-    environmentDrivers: kubernetes.environmentDrivers!.map(({ supportsLoginPty: _unset, ...driver }) => driver) });
+    environmentDrivers: kubernetes.environmentDrivers!.map(({ supportsLoginPty: _unset, ...driver }: PluginEnvironmentDriverDeclaration) => driver) });
     expect(Object.hasOwn(parsed.environmentDrivers![0]!, "supportsLoginPty")).toBe(true);
     const stored = JSON.parse(JSON.stringify(parsed));
     expect(Object.hasOwn(stored.environmentDrivers[0], "supportsLoginPty")).toBe(false);

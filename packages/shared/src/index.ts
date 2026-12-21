@@ -113,6 +113,9 @@ export {
   connectionRequestInputSchema,
   completeConnectionIntentSchema,
   declineConnectionIntentSchema,
+  isRetiredSatisfiedConnectionIntent,
+  isSatisfiedConnectionIntent,
+  projectRepairedAiAuthInterruption,
   type ConnectionsSearchInput,
   type ConnectionRequestInput,
   type CompleteConnectionIntent,
@@ -232,6 +235,8 @@ export type {
   AttentionResolverAudience,
   AttentionSeverity,
   AttentionSortMode,
+  AttentionPriorityScore,
+  AttentionPrioritizationMeta,
   AttentionSourceKind,
   AttentionStale,
   AttentionStaleReason,
@@ -325,7 +330,9 @@ export {
   LOW_TRUST_REVIEW_PRESET,
   LOW_TRUST_REVIEW_PRESET_VERSION,
   LOW_TRUST_REVIEW_RAW_OUTPUT_DISPOSITION,
+  LOW_TRUST_PR_PROPOSE_TOOL_CLASS,
   LOW_TRUST_TOOL_CLASSES,
+  isLowTrustPullRequestProposalToolAllowed,
   type TrustPreset,
   type LowTrustToolClass,
   type LowTrustOutputPromotionTarget,
@@ -370,6 +377,7 @@ export {
   resolveConnectionMethodServerUrl,
   setPluginAppDefinitions,
 } from "./app-definitions.js";
+export { policyGovernsAgent } from "./tool-policy-audience.js";
 export {
   connectionSourceSlug,
   isPluginAppSlug,
@@ -399,6 +407,7 @@ export * from "./google-sign-in-deployment.js";
 export * from "./github-connectors.js";
 export * from "./asana-connectors.js";
 export * from "./buffer-connectors.js";
+export * from "./dreamdata-connectors.js";
 export * from "./linkedin-connectors.js";
 export {
   BLOCKED_MCP_PROVIDERS,
@@ -737,6 +746,15 @@ export {
   type IssueThreadInteractionContinuationPolicy,
   REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT,
   REQUEST_ITEM_VERDICTS_ITEM_LIMIT,
+  REQUEST_DECISION_VIEW_MAX_HTML_BYTES,
+  REQUEST_DECISION_VIEW_MAX_DATA_BYTES,
+  REQUEST_DECISION_VIEW_MAX_MEDIA_COUNT,
+  REQUEST_DECISION_VIEW_MAX_MEDIA_VALUE_BYTES,
+  REQUEST_DECISION_VIEW_MAX_TOTAL_MEDIA_BYTES,
+  REQUEST_DECISION_VIEW_MAX_RESULT_VALUE_BYTES,
+  REQUEST_DECISION_VIEW_MAX_SUMMARY_CHARS,
+  REQUEST_DECISION_VIEW_MIN_HEIGHT,
+  REQUEST_DECISION_VIEW_MAX_HEIGHT,
   type BuiltInIssueOriginKind,
   type PluginIssueOriginKind,
   type IssueOriginKind,
@@ -1384,6 +1402,8 @@ export type {
   RequestItemVerdictsPayload,
   RequestItemVerdictsResultItem,
   RequestItemVerdictsResult,
+  RequestDecisionViewPayload,
+  RequestDecisionViewResult,
   AcceptedPlanDecompositionStatus,
   AcceptedPlanDecompositionChild,
   AcceptedPlanDecomposition,
@@ -1396,6 +1416,7 @@ export type {
   RequestConfirmationInteraction,
   RequestCheckboxConfirmationInteraction,
   RequestItemVerdictsInteraction,
+  RequestDecisionViewInteraction,
   ConnectionIntentInteraction,
   SuggestRoutineInteraction,
   ProposeResponsibilityBarInteraction,
@@ -1698,6 +1719,7 @@ export type {
   ToolConnectionTransport,
   ToolConnectionStatus,
   ToolConnectionKind,
+  ConnectionCredentialDestinations,
   VercelConnectCredentialReference,
   VercelConnectCredentialSummary,
   VercelConnectGrantReference,
@@ -1770,7 +1792,10 @@ export type {
   ToolProfileEntry,
   ToolProfileEntryEffect,
   ToolProfileEntrySelectorType,
+  ToolCatalogSummaryEntry,
   ToolProfileEffectiveSummary,
+  ToolProfileEffectiveSummaryView,
+  ToolProfileEffectiveConnectionsView,
   ToolProfileNewToolReviewDecision,
   ToolProfileNewToolReviewItem,
   ToolProfileNewToolsReview,
@@ -1800,6 +1825,8 @@ export type {
   McpConnectionCredentialRef,
   ToolApplication,
   ToolConnection,
+  ToolConnectionPermissionsView,
+  ToolConnectionPermissionsViewConfig,
   ToolCatalogEntry,
   ProviderToolIconEntry,
   ProviderToolIconsResponse,
@@ -1833,6 +1860,7 @@ export type {
   RoutineRunSummary,
   RoutineExecutionIssueOrigin,
   RoutineListItem,
+  RoutineAutocompleteItem,
   JsonSchema,
   PluginJobDeclaration,
   PluginWebhookDeclaration,
@@ -1853,6 +1881,7 @@ export type {
   PluginManagedSkillResolution,
   PluginManagedResourceKind,
   PluginManagedResourceRef,
+  IssuePluginChatEmbed,
   PluginUiSlotDeclaration,
   PluginLauncherActionDeclaration,
   PluginLauncherRenderDeclaration,
@@ -2222,6 +2251,7 @@ export {
   addProjectAccessMemberSchema,
   createProjectWorkspaceSchema,
   updateProjectWorkspaceSchema,
+  isProjectWorkspaceSourceConfigured,
   type CreateProject,
   type UpdateProject,
   type AddProjectAccessMember,
@@ -2258,6 +2288,7 @@ export {
   type CompanySearchExtractQuery,
   type CompanySearchQuery,
   MAX_ISSUE_KV_LABELS,
+  MAX_ISSUE_SCHEMA_BLOCKS,
   GITHUB_REPOSITORY_PATTERN,
   issueUnblockWakeTargetSchema,
   issueUnblockDescriptorSchema,
@@ -2343,6 +2374,8 @@ export {
   requestItemVerdictsPayloadSchema,
   requestItemVerdictsResultItemSchema,
   requestItemVerdictsResultSchema,
+  requestDecisionViewPayloadSchema,
+  requestDecisionViewResultSchema,
   createIssueThreadInteractionSchema,
   acceptIssueThreadInteractionSchema,
   resolveConfirmationFromCommentSchema,
@@ -2353,6 +2386,7 @@ export {
   withdrawIssueThreadInteractionSchema,
   respondIssueThreadInteractionSchema,
   submitIssueThreadInteractionVerdictsSchema,
+  submitIssueThreadInteractionDecisionSchema,
   linkIssueApprovalSchema,
   createIssueAttachmentMetadataSchema,
   createIssueWorkProductSchema,
@@ -2421,6 +2455,7 @@ export {
   type WithdrawIssueThreadInteraction,
   type RespondIssueThreadInteraction,
   type SubmitIssueThreadInteractionVerdicts,
+  type SubmitIssueThreadInteractionDecision,
   type LinkIssueApproval,
   type CreateIssueAttachmentMetadata,
   type CreateIssueWorkProduct,
@@ -2578,6 +2613,7 @@ export {
   connectionTokenSubjectSchema,
   startConnectionAuthorizationSchema,
   createConnectionGrantDelegationSchema,
+  createConnectionInstallationSchema,
   replaceDedicatedAccountAgentsSchema,
   DEDICATED_ACCOUNT_SHARE_LIMIT,
   replaceConnectionGrantMembersSchema,
@@ -3217,6 +3253,8 @@ export { resolveAgentInstructionCandidateSchema, type ResolveAgentInstructionCan
 
 export { isHeartbeatRunVisibleInMine, latestFailedRunsByAgent } from "./heartbeat-inbox.js";
 export * from "./browser-use.js";
+export * from "./schema-runtime.js";
+export * from "./sandboxed-frame.js";
 
 export * from "./types/skill-source.js";
 export * from "./validators/skill-source.js";
@@ -3229,6 +3267,7 @@ export * from "./mcp-setup.js";
 export * from "./money.js";
 export * from "./accounting.js";
 export * from "./ai-provider-routing.js";
+export * from "./ai-provider-plugin.js";
 export { aiConnectionRouterSlug, aiConnectionRouterAppDefinition, aiConnectionRouterPluginKey } from "./ai-connection-router.js";
 export { isAppAggregator, aggregatorManagementUrl, aggregatorAppsSyncSchema, aggregatorAppsRefreshSchema, arcadeDiscoverySetupSchema, type AggregatorAppSnapshot, type AggregatorAppsResponse, type ArcadeDiscoverySetupInput } from "./aggregator-apps.js";
 
@@ -3347,3 +3386,6 @@ export * from "./oauth-code-input.js";
 export * from "./types/records.js";
 export * from "./validators/records.js";
 export * from "./records-schema.js";
+export * from "./types/coordination.js";
+export * from "./validators/coordination.js";
+export * from "./coordination-cel.js";

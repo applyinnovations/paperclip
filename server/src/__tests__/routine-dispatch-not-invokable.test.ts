@@ -148,7 +148,7 @@ describePostgres("scheduled routine runs whose assignee is not invokable", () =>
       concurrencyPolicy: "coalesce_if_active", catchUpPolicy: "skip_missed", variables: [],
     }, { userId });
     const { trigger } = await svc.createTrigger(routine.id,
-      { kind: "schedule", enabled: true, cronExpression: farCron(), timezone: "UTC" }, { userId });
+      { kind: "schedule", enabled: true, cronExpression: farCron(), timezone: "UTC" }, { requester: null, userId });
     return { companyId, agentId, userId, svc, routineId: routine.id, triggerId: trigger.id };
   }
   type Fixture = Awaited<ReturnType<typeof seed>>;
@@ -360,7 +360,7 @@ describePostgres("scheduled routine runs whose assignee is not invokable", () =>
     const { trigger } = await f.svc.createTrigger(
       f.routineId,
       { kind: "webhook", enabled: true, signingMode: "none", replayWindowSec: 300 },
-      { userId: f.userId },
+      { requester: null, userId: f.userId },
     );
     await db.update(routineTriggers).set({ setupPending: false }).where(eq(routineTriggers.id, trigger.id));
 

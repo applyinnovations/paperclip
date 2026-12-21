@@ -1,3 +1,4 @@
+import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
 import { PROVIDER_ARTIFACT_WAIT_KEY, type ProviderArtifactWait } from "../provider-artifact-wait.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
@@ -11,6 +12,7 @@ import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { deriveTaskKeyWithHeartbeatFallback } from "./run-state.js";
 import { infrastructureRetryDelayMs } from "../system-recovery-state.js";
+import { isProviderAccessActionRequired } from "../ai-auth-failure.js";
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import {
   WORKSPACE_VALIDATION_FAILURE_CODE,
@@ -527,6 +529,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
   ) {
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
       reason: "Review the provider account's billing and usage allowance before retrying.",
+      issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
+    if (isProviderAccessActionRequired(run)) return { outcome: "not_scheduled" as const,
+      reason: "Sign in or restore provider access before retrying.",
       issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     const preparation = parseObject(run.resultJson?.executionRecovery);
     if (typeof preparation.preparationSettledAt === "string" && await isInterruptedNativePreparation(db, run)) {
@@ -1620,7 +1625,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         issues,
         and(
           eq(issues.companyId, heartbeatRuns.companyId),
-          sql`${issues.id}::text = ${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
+          eq(issues.id, textAsUuid(sql`${heartbeatRuns.contextSnapshot} ->> 'issueId'`)),
         ),
       )
       .where(
@@ -1633,7 +1638,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           or(sql`coalesce(${heartbeatRuns.lastOutputAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) >= ${staleCutoff.toISOString()}::timestamptz`,
             runOwnerFenceHeldSql()),
           eq(issues.projectWorkspaceId, input.projectWorkspaceId),
-          ne(sql`${issues.id}::text`, input.excludeIssueId),
+          isCanonicalUuid(input.excludeIssueId) ? ne(issues.id, input.excludeIssueId) : undefined,
           ...(input.honorIsolatedWorkspaceModes
             ? [
                 or(
@@ -1688,7 +1693,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           eq(issues.executionWorkspaceId, input.executionWorkspaceId),
           or(
             eq(issues.executionRunId, heartbeatRuns.id),
-            sql`${issues.id}::text = coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId')`,
+            eq(issues.id, textAsUuid(sql`coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId')`)),
           ),
         ),
       )

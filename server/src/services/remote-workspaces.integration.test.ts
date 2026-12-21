@@ -29,6 +29,7 @@ import type { createGitRemoteAuthProvider } from "./git-credentials.js";
 import { invalidateNativeReplacementDiscovery, reconcileSafeNativeReplacements } from "./native-runtime/native-safe-replacement.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { RemoteWorkspaceRestoreError } from "./remote-workspace-transport.js";
+import { configureWorkspaceSnapshotArchiveCacheForTests } from "./remote-workspace-snapshot-storage.js";
 import { readRemoteRunnerState } from "./native-runtime/native-session-executor.js";
 import { notFound } from "../errors.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
@@ -53,6 +54,14 @@ import { getExecutionBlocker } from "./execution-blocker.js";
 import { executionControlSchedule } from "./execution-control-work.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { createSystemRecovery } from "./system-recovery-state.js";
+
+// Fork (github-app-installation-credentials): a task repository URL request
+// probes GitHub's Git endpoint for read access before saving its receipt
+// (APP-8209). Answer the probe as readable so the test stays offline.
+vi.mock("./github-fetch.js", async original => ({
+  ...await original<typeof import("./github-fetch.js")>(),
+  ghFetch: async () => new Response(null, { headers: { "content-type": "application/x-git-upload-pack-advertisement" } }),
+}));
 
 const exec = promisify(execFile);
 let databaseUrl = process.env.PAPERCLIP_REMOTE_WORKSPACE_TEST_DATABASE_URL;
@@ -931,6 +940,21 @@ require('node:module').syncBuiltinESMExports();`);
       const restored = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: nextRun,
         lease: allocated as EnvironmentLease, target: remote });
       expect(await fs.readFile(path.join(restored.remoteRoot, "saved.txt"), "utf8")).toBe("saved before repository request\n");
+      if (state === "needs_repair") {
+        // Fork (github-app-installation-credentials): an unpinned failed URL
+        // request stays dormant while its checkout is absent (APP-8209), so
+        // admission leaves it alone until prepare_repository retries it.
+        const repositories = executionWorkspaceRepositoryService(db);
+        await expect(repositories.prepareForAdmission({ companyId: ids.company, issueId: ids.issue, workspaceId: local.id,
+          cwd: restored.remoteRoot, agentId: ids.agent, runId: nextRun, responsibleUserId: "local-board",
+          remoteTarget: remote, remoteLease: restored.lease })).resolves.toEqual([]);
+        expect(await db.select().from(executionWorkspaceRepositories).where(eq(executionWorkspaceRepositories.id, repository.id)))
+          .toEqual([repository]);
+        await expect(repositories.request({ companyId: ids.company, issueId: ids.issue,
+          actor: { type: "board", source: "local_implicit", userId: "local-board" },
+          request: { repository: { kind: "url", url: repoUrl }, requestKey: "pending-request" } }))
+          .resolves.toMatchObject({ operationId: repository.id, repository: { state: "pending" } });
+      }
       const secondUrl = `${repoUrl}-two`;
       const secondPath = taskRepositoryRelativePath(secondUrl);
       await db.insert(executionWorkspaceRepositories).values({ companyId: ids.company,
@@ -1082,14 +1106,17 @@ require('node:module').syncBuiltinESMExports();`);
       await db.update(executionWorkspaces).set({ metadata: { ...current.metadata, remoteWorkspace: { ...authority, location: null } } })
         .where(eq(executionWorkspaces.id, reserved.id));
       const files = workspaceFileResourceService(db, undefined, { remoteFiles: createRemoteWorkspaceFiles(db, { loadSavedWorkspace }) });
+      const remainingExtractionScratch = async () =>
+        (await fs.readdir(savedTemp)).filter(entry => !entry.startsWith("pc-workspace-snapshot-cache-"));
       expect(await files.readContent(ids.issue, { workspace: "execution", path: "locked/report.txt" }))
         .toMatchObject({ content: { data: "saved read-only result\n" }, resource: { source: { kind: "saved" } } });
-      expect(await fs.readdir(savedTemp)).toEqual([]);
+      expect(await remainingExtractionScratch()).toEqual([]);
       expect(await files.list(ids.issue, { workspace: "execution", mode: "all" })).toMatchObject({ state: "available" });
-      expect(await fs.readdir(savedTemp)).toEqual([]);
+      expect(await remainingExtractionScratch()).toEqual([]);
       await expect(files.readContent(ids.issue, { workspace: "execution", path: "missing.txt" })).rejects.toMatchObject({ status: 404 });
-      expect(await fs.readdir(savedTemp)).toEqual([]);
+      expect(await remainingExtractionScratch()).toEqual([]);
     } finally {
+      await configureWorkspaceSnapshotArchiveCacheForTests(storage, { clear: true });
       if (extraction) {
         await fs.chmod(path.join(extraction.root, "locked"), 0o700).catch(() => undefined);
         await fs.rm(path.dirname(extraction.root), { recursive: true, force: true });

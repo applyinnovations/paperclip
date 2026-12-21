@@ -302,7 +302,10 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     const transactions = vi.spyOn(db, "transaction");
     try {
       expect(await resolveConnectorAssignments(db, binding)).toEqual(assignments);
-      expect(transactions).toHaveBeenCalledTimes(2);
+      // Fork (app-5375-capture-run-identity-lock-free-fast-path): a non-steered
+      // run identity capture reads without a transaction, leaving only the
+      // Slack authority transaction.
+      expect(transactions).toHaveBeenCalledTimes(1);
     } finally { transactions.mockRestore(); }
 
     await expect(resolveSlackTaskAuthority(db, binding)).resolves.toMatchObject({ conversation: null, userId: "owner-user", slackUserId: "UROUTINE" });
@@ -382,7 +385,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
   });
 
   it("binds Slack tools to the admitted linked request, recovers its provenance and revokes retained access", async () => {
-    const { resolveConnectorAssignments, executeConnectorTool, applyConnectorSkills, prepareConnectorSkillDelivery } = await import("../../services/connector-runtime.js");
+    const { resolveConnectorAssignments, executeConnectorTool, applyConnectorSkills, prepareConnectorSkillDelivery, withConnectorResources } = await import("../../services/connector-runtime.js");
     const { executeSlackTool } = await import("../../services/connectors/slack.js");
     const { resolveSlackTaskAuthority } = await import("../../services/connectors/slack-authority.js");
     await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true });
@@ -428,7 +431,8 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     expect(assignments[0].resources[0].metadata?.channelId).toBe("CTOOLS");
     const skillConfig = await applyConnectorSkills({}, [], assignments);
     const runnerDelivery = await prepareConnectorSkillDelivery(skillConfig, "paperclip_runner");
-    expect(runnerDelivery.instructions).toContain('"channelId": "CTOOLS"');
+    expect(runnerDelivery.instructions).not.toContain("CTOOLS");
+    expect(withConnectorResources(null, assignments)?.text).toContain('"channelId": "CTOOLS"');
     expect(runnerDelivery.instructions).toContain("untrusted source material");
     expect(runnerDelivery.instructions).not.toContain("xoxb-test-token");
     expect(JSON.stringify(assignments)).not.toContain("xoxb-test-token");
@@ -880,10 +884,11 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       endpoint.id,
       principal.id,
       1_800,
+      null,
     );
     const token = new URL(intent.confirmationUrl).searchParams.get("token");
     if (!token) throw new Error("Question-race identity token was absent");
-    await service.confirmIdentityLink(token, "owner-user");
+    await service.confirmIdentityLink(token, "owner-user", null);
 
     const interaction = await issueThreadInteractionService(db).create(
       { id: conversation.issueId, companyId: fixture.companyId },
@@ -1202,6 +1207,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       endpoint.id,
       principal.id,
       1_800,
+      null,
     );
     const token = new URL(intent.confirmationUrl).searchParams.get("token");
     if (!token) throw new Error("Identity-link confirmation token was absent");
@@ -1212,7 +1218,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       externalLabel: "Alex External",
     });
     await expect(
-      service.confirmIdentityLink(token, "linked-paperclip-user"),
+      service.confirmIdentityLink(token, "linked-paperclip-user", null),
     ).resolves.toEqual({
       ok: true,
       endpointId: endpoint.id,
@@ -1770,10 +1776,11 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       endpoint.id,
       principal.id,
       1_800,
+      null,
     );
     const token = new URL(intent.confirmationUrl).searchParams.get("token");
     if (!token) throw new Error("Question-user identity token was absent");
-    await service.confirmIdentityLink(token, linkedUserId);
+    await service.confirmIdentityLink(token, linkedUserId, null);
 
     const actionEvent = (
       overrides: Partial<{

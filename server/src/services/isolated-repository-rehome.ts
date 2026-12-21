@@ -1,3 +1,4 @@
+import { ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -150,7 +151,10 @@ async function sharedManagedBase(workspace: Workspace) {
   let mismatch = false;
   for (const candidate of managedSourcePaths(workspace)) {
     if (!await exists(path.join(candidate, ".git"))) continue;
-    try { return await verifiedGitCacheSource({ ...workspace, metadata: null }, candidate); } catch { mismatch = true; }
+    try { return await verifiedGitCacheSource({ ...workspace, metadata: null }, candidate); } catch (error) {
+      throwIfRepositoryUnavailable(error);
+      mismatch = true;
+    }
   }
   throw new Error(mismatch ? "shared_base_repo_mismatch" : "no_shared_base");
 }
@@ -269,7 +273,7 @@ async function retargetNestedBranch(checkout: string, from: string) {
 export async function linkedCheckoutBases(cwd: string, moves: string[]) {
   const bases = new Map<string, string>();
   for (const relative of moves.filter(item => item.startsWith(`${PROJECT_REPOSITORIES_DIR}/`))) {
-    const linked = await readLinkedNestedCheckout(path.join(cwd, relative)).catch(() => { throw new Error("untransferable_managed_checkouts"); });
+    const linked = await readLinkedNestedCheckout(path.join(cwd, relative)).catch(ifGitFails(() => { throw new Error("untransferable_managed_checkouts"); }));
     if (linked) bases.set(relative, linked.base);
   }
   return bases;
@@ -334,7 +338,7 @@ export async function assertTransferredItems(from: string, to: string, moves: st
     if (!await exists(path.join(to, relative)) || await exists(path.join(from, relative))) throw new Error("transfer_incomplete");
     const base = linkedBases.get(relative);
     if (!base) continue;
-    const linked = await readLinkedNestedCheckout(path.join(to, relative)).catch(() => null);
+    const linked = await readLinkedNestedCheckout(path.join(to, relative)).catch(ifGitFails(() => null));
     const head = linked ? (await git(linked.checkout, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => "")).trim() : "";
     if (linked?.base !== base || (head.startsWith("paperclip/") && !head.startsWith(linked.branchPrefix))) throw new Error("transfer_incomplete");
   }
@@ -766,7 +770,7 @@ export async function sweepOrphanedIsolatedRepositorySources(db: Db, options: { 
             throw new Error("source_identity_changed");
           }
           const anchor = rows.find(row => row.projectId && row.repoUrl === repoUrl);
-          const base = anchor ? await sharedManagedBase(anchor).catch(() => null) : null;
+          const base = anchor ? await sharedManagedBase(anchor).catch(ifGitFails(() => null)) : null;
           const check = await cloneDisposable(clone, base, upstreamCheck(db, companyId, issueId, clone, repoUrl, options.signal), options.signal);
           if (check.reason) {
             result.paths = check.paths;

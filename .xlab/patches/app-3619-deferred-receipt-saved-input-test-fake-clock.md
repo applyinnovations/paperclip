@@ -16,3 +16,5 @@ Result: the case runs in about 3.5 s (10/10 alone), and the full file runs in 19
 ## Why `keep-minimal`
 
 It changes one test case. Offer it upstream if upstream carries the same case, or drop this record when an upstream intake replaces the case.
+
+Checkpoint `1aadbd1962a8`: upstream split the suite into a shared harness (`helpers/deferred-execution-receipt-harness.ts`) and part files. This case now lives in `deferred-execution-receipt-work-part-3.test.ts`, where the same clock stepping is applied through `ctx.coordinator`.

@@ -72,3 +72,5 @@ that only the isolated login directory is checked.
 `.xlab/ci-test-map.txt` selects all four whenever this patch's sign-in
 sources change. Restore upstream's versions of these suites if this record is
 dropped.
+
+Checkpoint `1aadbd1962a8`: `quota-windows.ts` keeps the fork's version, because upstream #25667's cache only serves active quota probing, which the fork replaced with passive telemetry. `ai-connection-usage.ts` keeps upstream's Boundless probe: the passive-only short-circuit applies only when a connection has no routing.

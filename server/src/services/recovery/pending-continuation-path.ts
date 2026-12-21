@@ -14,8 +14,12 @@ import { HELD_RECOVERY_WAKE_KEYS, queuedRecoveryRunsOf } from "../recovery-queue
  * `returnOwnerAgentId`.
  */
 export function livePendingContinuationSql(at: Date): SQL {
+  return and(eq(issueRecoveryActions.status, "resolved"), pendingContinuationConditionSql(at))!;
+}
+
+/** livePendingContinuationSql without the `resolved` status filter. */
+export function pendingContinuationConditionSql(at: Date): SQL {
   return and(
-    eq(issueRecoveryActions.status, "resolved"),
     sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
     sql`(coalesce(${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}', ${issueRecoveryActions.resolvedAt}::text,
         ${issueRecoveryActions.updatedAt}::text)::timestamptz
@@ -30,8 +34,12 @@ export function livePendingContinuationSql(at: Date): SQL {
  * joined to their source `issues` row; the owner is the task's assignee.
  */
 export function heldRecoveryWakePendingSql(): SQL {
+  return and(eq(issueRecoveryActions.status, "resolved"), heldRecoveryWakeConditionSql())!;
+}
+
+/** heldRecoveryWakePendingSql without the `resolved` status filter. */
+export function heldRecoveryWakeConditionSql(): SQL {
   return and(
-    eq(issueRecoveryActions.status, "resolved"),
     or(...HELD_RECOVERY_WAKE_KEYS.map(key => sql`${issueRecoveryActions.evidence} #>> array[${key}::text, 'wake'] = 'pending'`)),
     sql`exists (${queuedRecoveryRunsOf(sql`${issues.companyId}`, sql`${issues.assigneeAgentId}`)})`,
   )!;

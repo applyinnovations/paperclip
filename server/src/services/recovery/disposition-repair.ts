@@ -13,6 +13,7 @@ import {
   routines,
 } from "@paperclipai/db";
 import { parseIssueExecutionState } from "../issue-execution-policy.js";
+import { visibleIssueCondition } from "../issue-visibility.js";
 import {
   parsedUnblockWakeTarget,
   resolveUnblockWakeTarget,
@@ -20,6 +21,17 @@ import {
 } from "../unblock-wake-target.js";
 
 const ACTIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
+const ACTIVE_WAKEUP_STATUSES = ["queued", "deferred_issue_execution", "claimed"] as const;
+
+function sqlStringLiterals(values: readonly string[]) {
+  return sql.join(
+    values.map((value) => sql.raw(`'${value.replaceAll("'", "''")}'`)),
+    sql`, `,
+  );
+}
+
+const ACTIVE_RUN_STATUSES_SQL = sqlStringLiterals(ACTIVE_RUN_STATUSES);
+const ACTIVE_WAKEUP_STATUSES_SQL = sqlStringLiterals(ACTIVE_WAKEUP_STATUSES);
 
 export const DISPOSITION_REPAIR_MAX_ATTEMPTS = 5;
 export const DISPOSITION_REPAIR_BASE_DELAYS_MS = [0, 60_000, 120_000, 240_000, 480_000] as const;
@@ -93,12 +105,32 @@ export function dispositionRepairDelayMs(attempt: number, fingerprint: string) {
   );
 }
 
-type DurableWaitingFacts = {
+export type DurableWaitingFacts = {
   hasBlocker: boolean;
   hasPendingInteraction: boolean;
   hasPendingApproval: boolean;
   /** Present when the descriptor names a routine: whether it is active in the issue's company. */
   hasActiveWakeRoutine?: boolean;
+};
+
+export type ActiveRecoveryReadinessTarget = {
+  actionId: string;
+  companyId: string;
+  issueId: string;
+  /** The routine the issue's unblock descriptor hands off to (see `unblockWakeRoutineId`). */
+  wakeRoutineId?: string | null;
+  /**
+   * Only a wake requested after this counts as a new source path. A blocked-root
+   * escalation passes its creation time: a wake already stranded when it was
+   * escalated cannot show that the root recovered (APP-8009).
+   */
+  wakesRequestedAfter?: Date | null;
+};
+
+export type ActiveRecoveryReadinessFacts = DurableWaitingFacts & {
+  actionId: string;
+  hasOpenChild: boolean;
+  hasNewSourcePath: boolean;
 };
 
 /**
@@ -115,7 +147,7 @@ function unblockWakeTargetReason(issue: DispositionRepairIssue, facts: DurableWa
 }
 
 /** The routine a blocked issue's descriptor hands off to, when it names one. */
-function unblockWakeRoutineId(issue: DispositionRepairIssue) {
+export function unblockWakeRoutineId(issue: DispositionRepairIssue) {
   if (issue.status !== "blocked") return null;
   const target = resolveUnblockWakeTarget(issue)?.target;
   return target?.kind === "routine" ? target.routineId : null;
@@ -135,6 +167,124 @@ function dispositionRepairDurablePathReason(issue: DispositionRepairIssue, facts
             : facts.hasPendingApproval
               ? "approval"
               : unblockWakeTargetReason(issue, facts);
+}
+
+export function resolveDispositionRepairDurableWaitingState(
+  issue: DispositionRepairIssue,
+  facts: DurableWaitingFacts,
+): Pick<DispositionRepairSourceState, "hasDurableWaitingPath" | "durablePathReason"> {
+  const durablePathReason = dispositionRepairDurablePathReason(issue, facts);
+  return { hasDurableWaitingPath: durablePathReason !== null, durablePathReason };
+}
+
+export async function readActiveRecoveryReadinessBatch(
+  db: Db,
+  targets: readonly ActiveRecoveryReadinessTarget[],
+): Promise<Map<string, ActiveRecoveryReadinessFacts>> {
+  const byActionId = new Map<string, ActiveRecoveryReadinessFacts>();
+  if (targets.length === 0) return byActionId;
+
+  const actionIds = targets.map((target) => target.actionId);
+  const companyIds = targets.map((target) => target.companyId);
+  const issueIds = targets.map((target) => target.issueId);
+  const wakeRoutineIds = targets.map((target) => target.wakeRoutineId ?? null);
+  const wakesRequestedAfter = targets.map((target) => target.wakesRequestedAfter?.toISOString() ?? null);
+
+  const rows = await db.execute<ActiveRecoveryReadinessFacts>(sql`with targets as (
+    select *
+    from unnest(
+      ${sql.param(actionIds)}::uuid[],
+      ${sql.param(companyIds)}::uuid[],
+      ${sql.param(issueIds)}::uuid[],
+      ${sql.param(wakeRoutineIds)}::uuid[],
+      ${sql.param(wakesRequestedAfter)}::text[]
+    ) as t(action_id, company_id, issue_id, wake_routine_id, wakes_requested_after)
+  ),
+  null_issue_active_wakes as materialized (
+    select
+      ${agentWakeupRequests.companyId} as company_id,
+      ${agentWakeupRequests.payload} ->> 'taskId' as task_id,
+      coalesce(${agentWakeupRequests.payload} ->> 'recoveryActionId', '') as recovery_action_id,
+      ${agentWakeupRequests.requestedAt} as requested_at
+    from ${agentWakeupRequests}
+    where ${agentWakeupRequests.companyId} in (select distinct company_id from targets)
+      and ${agentWakeupRequests.status} in (${ACTIVE_WAKEUP_STATUSES_SQL})
+      and (${agentWakeupRequests.payload} ->> 'issueId') is null
+      and (${agentWakeupRequests.payload} ->> 'taskId') is not null
+  )
+  select
+    target.action_id as "actionId",
+    exists (
+      select 1 from ${issueRelations}
+      inner join ${issues} on ${issues.companyId} = ${issueRelations.companyId}
+        and ${issues.id} = ${issueRelations.issueId}
+      where ${issueRelations.companyId} = target.company_id
+        and ${issueRelations.relatedIssueId} = target.issue_id
+        and ${issueRelations.type} = 'blocks'
+        and ${issues.status} not in ('done', 'cancelled')
+        and ${issues.hiddenAt} is null
+    ) as "hasBlocker",
+    exists (
+      select 1 from ${issueThreadInteractions}
+      where ${issueThreadInteractions.companyId} = target.company_id
+        and ${issueThreadInteractions.issueId} = target.issue_id
+        and ${issueThreadInteractions.status} = 'pending'
+    ) as "hasPendingInteraction",
+    exists (
+      select 1 from ${issueApprovals}
+      inner join ${approvals} on ${issueApprovals.approvalId} = ${approvals.id}
+        and ${issueApprovals.companyId} = ${approvals.companyId}
+      where ${issueApprovals.companyId} = target.company_id
+        and ${approvals.companyId} = target.company_id
+        and ${issueApprovals.issueId} = target.issue_id
+        and ${approvals.status} in ('pending', 'revision_requested')
+    ) as "hasPendingApproval",
+    (
+      target.wake_routine_id is not null
+      and exists (
+        select 1 from ${routines}
+        where ${routines.companyId} = target.company_id
+          and ${routines.id} = target.wake_routine_id
+          and ${routines.status} = 'active'
+      )
+    ) as "hasActiveWakeRoutine",
+    exists (
+      select 1 from ${issues}
+      where ${issues.companyId} = target.company_id
+        and ${issues.parentId} = target.issue_id
+        and ${visibleIssueCondition()}
+        and ${issues.status} not in ('done', 'cancelled')
+    ) as "hasOpenChild",
+    (
+      exists (
+        select 1 from ${heartbeatRuns}
+        where ${heartbeatRuns.companyId} = target.company_id
+          and ${heartbeatRuns.status} in (${ACTIVE_RUN_STATUSES_SQL})
+          and coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = target.issue_id::text
+          and coalesce(${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId', '') <> target.action_id::text
+      )
+      or exists (
+        select 1 from ${agentWakeupRequests}
+        where ${agentWakeupRequests.companyId} = target.company_id
+          and ${agentWakeupRequests.status} in (${ACTIVE_WAKEUP_STATUSES_SQL})
+          and (${agentWakeupRequests.payload} ->> 'issueId') = target.issue_id::text
+          and coalesce(${agentWakeupRequests.payload} ->> 'recoveryActionId', '') <> target.action_id::text
+          and (target.wakes_requested_after is null or ${agentWakeupRequests.requestedAt} > target.wakes_requested_after::timestamptz)
+      )
+      or exists (
+        select 1 from null_issue_active_wakes wake
+        where wake.company_id = target.company_id
+          and wake.task_id = target.issue_id::text
+          and wake.recovery_action_id <> target.action_id::text
+          and (target.wakes_requested_after is null or wake.requested_at > target.wakes_requested_after::timestamptz)
+      )
+    ) as "hasNewSourcePath"
+  from targets as target`);
+
+  for (const row of rows) {
+    byActionId.set(row.actionId, row);
+  }
+  return byActionId;
 }
 
 /** Current wait facts for recovery resolution, without collecting retry fingerprints. */

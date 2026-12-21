@@ -1,5 +1,6 @@
 import type { Request, RequestHandler } from "express";
 import type { IncomingHttpHeaders } from "node:http";
+import { isIP } from "node:net";
 import { betterAuth, type Auth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { toNodeHandler } from "better-auth/node";
@@ -12,6 +13,7 @@ import {
 } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import type { Config } from "../config.js";
+import { isPasswordAuthDisabled } from "./password-auth-policy.js";
 import { readOidcConfig } from "./oidc-config.js";
 import { oidcAccountOptions, oidcSignIn, type OidcDiscoveryRetry, type OidcRetryOptions } from "./oidc.js";
 import { assertOidcIssuerBinding, isOidcIssuerBound, oidcAccountIssuer } from "./oidc-issuer-binding.js";
@@ -62,6 +64,31 @@ type BetterAuthInstance = BetterAuthHandlerTarget & BetterAuthSessionResolver & 
 
 const AUTH_COOKIE_PREFIX_FALLBACK = "default";
 const AUTH_COOKIE_PREFIX_INVALID_SEGMENTS_RE = /[^a-zA-Z0-9_-]+/g;
+export const PAPERCLIP_VERIFIED_CLIENT_IP_HEADER = "x-paperclip-verified-client-ip";
+
+export function normalizeClientIpForBetterAuth(rawIp: string | undefined | null): string | null {
+  if (typeof rawIp !== "string") return null;
+  let candidate = rawIp.trim();
+  if (!candidate) return null;
+  const zoneIdx = candidate.indexOf("%");
+  if (zoneIdx > 0) {
+    candidate = candidate.slice(0, zoneIdx);
+  }
+  const v4Mapped = candidate.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
+  if (v4Mapped?.[1]) {
+    candidate = v4Mapped[1];
+  }
+  return isIP(candidate) !== 0 ? candidate : null;
+}
+
+export function resolveVerifiedClientIpFromRequest(
+  req: Pick<Request, "ip" | "socket">,
+): string | null {
+  return (
+    normalizeClientIpForBetterAuth(req.ip)
+    ?? normalizeClientIpForBetterAuth(req.socket?.remoteAddress)
+  );
+}
 
 export function legacyAccountIssuerForCreate(account: { providerId: string; issuer?: unknown }): string | null {
   if (typeof account.issuer === "string" && account.issuer.trim()) return account.issuer;
@@ -80,6 +107,9 @@ export function buildBetterAuthAdvancedOptions(input: { disableSecureCookies: bo
   return {
     cookiePrefix: deriveAuthCookiePrefix(),
     ...(input.disableSecureCookies ? { useSecureCookies: false } : {}),
+    ipAddress: {
+      ipAddressHeaders: [PAPERCLIP_VERIFIED_CLIENT_IP_HEADER],
+    },
   };
 }
 
@@ -197,7 +227,13 @@ function headersFromNodeHeaders(rawHeaders: IncomingHttpHeaders): Headers {
 }
 
 function headersFromExpressRequest(req: Request): Headers {
-  return headersFromNodeHeaders(req.headers);
+  const headers = headersFromNodeHeaders(req.headers);
+  headers.delete(PAPERCLIP_VERIFIED_CLIENT_IP_HEADER);
+  const verifiedIp = resolveVerifiedClientIpFromRequest(req);
+  if (verifiedIp) {
+    headers.set(PAPERCLIP_VERIFIED_CLIENT_IP_HEADER, verifiedIp);
+  }
+  return headers;
 }
 
 export function deriveAuthTrustedOrigins(config: Config, opts?: { listenPort?: number }): string[] {
@@ -351,9 +387,10 @@ export function createBetterAuthInstance(
       },
     },
     emailAndPassword: {
-      // Disabled for OIDC-only sign-in; passwordLoginGuardPlugin also refuses
-      // the password endpoints Better Auth does not gate on this flag.
-      enabled: !passwordLoginDisabled,
+      // Disabled for OIDC-only sign-in (fork PAPERCLIP_AUTH_DISABLE_PASSWORD_LOGIN;
+      // passwordLoginGuardPlugin also refuses the password endpoints Better Auth
+      // does not gate on this flag) or by upstream's PAPERCLIP_AUTH_DISABLE_PASSWORD.
+      enabled: !passwordLoginDisabled && !isPasswordAuthDisabled(),
       requireEmailVerification: false,
       disableSignUp: config.authDisableSignUp,
     },
@@ -443,6 +480,15 @@ export function createBetterAuthInstance(
 export function createBetterAuthHandler(auth: BetterAuthHandlerTarget): RequestHandler {
   const handler = toNodeHandler(auth);
   return (req, res, next) => {
+    for (const key of Object.keys(req.headers)) {
+      if (key.toLowerCase() === PAPERCLIP_VERIFIED_CLIENT_IP_HEADER) {
+        delete req.headers[key];
+      }
+    }
+    const verifiedIp = resolveVerifiedClientIpFromRequest(req);
+    if (verifiedIp) {
+      req.headers[PAPERCLIP_VERIFIED_CLIENT_IP_HEADER] = verifiedIp;
+    }
     void Promise.resolve(handler(req, res)).catch(next);
   };
 }

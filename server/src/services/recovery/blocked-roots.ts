@@ -69,7 +69,7 @@ export function blockedRootReconciler(db: Db, enqueue: Wake, isCompanyPaused: (c
         if (run?.nativeResumeAt || run?.nativeFinalizationRetryPending || (run?.scheduledRetryAt && run.scheduledRetryAt > new Date())) return;
         if (run?.status === "failed") {
           // Allow the ordinary finalizer to install its own retry or hold first.
-          const settleAt = (run.finishedAt ?? run.createdAt).getTime() + SETTLING_GRACE_MS;
+          const settleAt = ((run.finishedAt ?? run.createdAt)?.getTime() ?? 0) + SETTLING_GRACE_MS;
           if (settleAt > Date.now()) return scope.onDeferredDeadline?.(settleAt);
           const fingerprint = `blocked-root:${id}:${run.id}`;
           const [previous] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(

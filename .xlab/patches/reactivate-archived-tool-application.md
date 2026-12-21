@@ -13,3 +13,5 @@ The precompiled gallery endpoint matcher (`e631c51ce`) moved out of `ui/src/page
 ## Checkpoint `83655e086ff5` review (APP-5370)
 
 Assessed against upstream `#23777`, `#23845`, and `#23900` (`0d62ebaed4`). `#23900` stops reviving archived `tool_connections` rows, which is separate from parent `tool_applications.archivedAt`: upstream `tool-access.ts` still sets `status: "active"` without clearing `archivedAt: null` on `tool_applications`, and `Browse.tsx` still needs archived parent applications retained when active connections reference them. Keeping `upstream-pr`.
+
+Checkpoint `1aadbd1962a8`: upstream #25641 deleted `server/src/services/smoke-lab.ts`, which took the fork's `archivedAt: null` change with it. The reactivation stays in `tool-access.ts`, after upstream's in-transaction `assertSecretsIssuedForAddress`, and in `tool-access/oauth/direct-callback.ts`, now using upstream's `updatedConnection.applicationId`.

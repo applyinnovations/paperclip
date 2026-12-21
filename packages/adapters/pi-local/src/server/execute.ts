@@ -1,3 +1,4 @@
+import { readInstructionsFile } from "@paperclipai/adapter-utils/folder-files";
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { executeWithSandboxCancellation } from "@paperclipai/adapter-utils/acpx-engine/startup-cancellation";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
@@ -16,6 +17,7 @@ import {
   adapterExecutionTargetUsesManagedHome,
   adapterExecutionTargetUsesPaperclipBridge,
   describeAdapterExecutionTarget,
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetLocalWorkspace,
   ensureAdapterExecutionTargetFile,
@@ -29,7 +31,6 @@ import {
   runAdapterExecutionTargetProcess,
   runAdapterExecutionTargetShellCommand,
   startAdapterExecutionTargetPaperclipBridge,
-  adapterExecutionTargetCommandEnv,
 } from "@paperclipai/adapter-utils/execution-target";
 import {
   asString,
@@ -390,24 +391,20 @@ async function executePiCli(ctx: AdapterExecutionContext): Promise<AdapterExecut
       asNumber(config.timeoutSec, 0),
     );
     const graceSec = asNumber(config.graceSec, 20);
-    // Install and resolve on the target with the adapter env alone when the
-    // target is remote; the server env above is for local spawning only.
-    const targetCommandEnv = executionTargetIsRemote
-      ? adapterExecutionTargetCommandEnv(executionTarget, env)
-      : runtimeEnv;
+    const setupEnv = await adapterExecutionTargetSetupEnv(executionTarget, env, runtimeEnv);
     await ensureAdapterExecutionTargetRuntimeCommandInstalled({
       runId,
       target: executionTarget,
       installCommand: ctx.runtimeCommandSpec?.installCommand,
       detectCommand: ctx.runtimeCommandSpec?.detectCommand,
       cwd,
-      env: targetCommandEnv,
+      env: setupEnv,
       timeoutSec,
       graceSec,
       onLog,
     });
     try {
-      await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, targetCommandEnv, {
+      await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, setupEnv, {
         installCommand: SANDBOX_INSTALL_COMMAND,
         timeoutSec,
       });
@@ -634,7 +631,7 @@ async function executePiCli(ctx: AdapterExecutionContext): Promise<AdapterExecut
       let instructionsReadFailed = false;
       if (resolvedInstructionsFilePath) {
         try {
-          const instructionsContents = await fs.readFile(resolvedInstructionsFilePath, "utf8");
+          const instructionsContents = await readInstructionsFile(ctx, resolvedInstructionsFilePath);
           systemPromptExtension =
             `${instructionsContents}\n\n` +
             `The above agent instructions were loaded from ${resolvedInstructionsFilePath}. ` +

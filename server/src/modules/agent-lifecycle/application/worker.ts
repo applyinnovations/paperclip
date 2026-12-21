@@ -19,15 +19,18 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
     catch (error) { reportFailure(context, error); throw error; }
   }
 
-  /** Park a pending step: retry shortly, but end it once it exceeds the ceiling. */
+  /**
+   * Park a pending step: retry shortly, but end it once it exceeds the ceiling.
+   * `problem` is a failure message to show while the step stays pending.
+   */
   function deferPending(agent: LifecycleAgent, owner: string, context: LifecycleFailure, pendingReason: string,
-    started: string | undefined) {
+    started: string | undefined, problem: string | null = null) {
     const now = new Date();
     const pendingSince = started && !Number.isNaN(Date.parse(started)) ? started : now.toISOString();
     const pending: LifecycleFailure = { ...context, waitingFor: pendingReason, pendingForMs: now.getTime() - Date.parse(pendingSince) };
     if (pending.pendingForMs! < LIFECYCLE_PENDING_CEILING_MS) {
       if (!started) reportPending(pending);
-      return store.defer(agent, owner, null, now, { pendingReason, pendingSince });
+      return store.defer(agent, owner, problem, now, { pendingReason, pendingSince });
     }
     const error = new LifecycleStepTimedOut(pending.waitingFor!);
     reportFailure(pending, error);
@@ -76,7 +79,9 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
           }
           if (host === "pending" || typeof host === "object") {
             const pendingReason = typeof host === "object" ? host.pending : "host_step_pending";
-            if (!await runStep("defer", () => deferPending(agent, owner, { ...context, stage: "host" }, pendingReason, pendingSince))) continue;
+            const problem = typeof host === "object" && host.problem
+              ? lifecycleFailureMessage({ ...context, stage: "host" }, { code: host.problem }) : null;
+            if (!await runStep("defer", () => deferPending(agent, owner, { ...context, stage: "host" }, pendingReason, pendingSince, problem))) continue;
             return;
           }
           if (!await runStep("complete_host", () => store.completeHost(agent, owner))) continue;

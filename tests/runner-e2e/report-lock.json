@@ -1,6 +1,6 @@
 {
-  "inputSha256": "3b23a04e7a8b10ed21777ba14fab404596d92eecb5b22aaafd4bf8683e89b8ff",
-  "outputSha256": "3b23a04e7a8b10ed21777ba14fab404596d92eecb5b22aaafd4bf8683e89b8ff",
+  "inputSha256": "712365f45b6fe242813007958ce32495751a91f89eff56c3cec17b7a9a6ec57e",
+  "outputSha256": "712365f45b6fe242813007958ce32495751a91f89eff56c3cec17b7a9a6ec57e",
   "patchSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "basis": "Fork checkpoint 83655e086ff5 lockfile already resolves ui dependencies cleanly; no offline correction needed."
+  "basis": "Fork checkpoint 1aadbd1962a8 lockfile already resolves ui dependencies cleanly; no offline correction needed."
 }

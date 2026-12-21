@@ -33,9 +33,16 @@ export async function withExecutionWorkspaceLifecycleLock<T>(
   ].filter((id): id is string => Boolean(id)))].sort();
   const workWithLifecycle = () => withDedicatedDbConnection(db, (connection) =>
     connection.transaction(async (tx) => {
-      if (inWorkspaceSweep()) {
-        if (!await tryAcquireExecutionWorkspaceLifecycleLock(tx, workspaceId)) throw new Error("lifecycle_busy");
-      } else await acquireExecutionWorkspaceLifecycleLock(tx, workspaceId);
+      // One round trip takes the lock and reads the session idle timeout. A
+      // workspace sweep must never wait behind a busy workspace, so it tries.
+      const lockKey = `execution_workspace_lifecycle:${workspaceId}`;
+      const sweep = inWorkspaceSweep();
+      const rows = sweep
+        ? await tx.execute(sql`select pg_try_advisory_xact_lock(hashtextextended(${lockKey}, 0)) as acquired,
+            (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`)
+        : await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0)),
+            (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`);
+      if (sweep && rows[0]?.acquired !== true) throw new Error("lifecycle_busy");
       if ((projectIds.length || issueIds.length) && source) {
         const [fresh] = await tx.select({ companyId: executionWorkspaces.companyId, projectId: executionWorkspaces.projectId,
           providerType: executionWorkspaces.providerType, sourceIssueId: executionWorkspaces.sourceIssueId, cwd: executionWorkspaces.cwd, providerRef: executionWorkspaces.providerRef }).from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
@@ -46,9 +53,6 @@ export async function withExecutionWorkspaceLifecycleLock<T>(
           throw new Error("workspace_source_scope_changed");
         }
       }
-      const rows = await tx.execute(
-        sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`,
-      );
       return withWorkspaceLockKeepalive(
         tx,
         Number(rows[0]?.idle_timeout_ms),

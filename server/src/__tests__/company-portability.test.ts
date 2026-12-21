@@ -51,8 +51,8 @@ const projectSvc = {
   create: vi.fn(),
   update: vi.fn(),
   createWorkspace: vi.fn(),
-  listWorkspaces: vi.fn(),
   updateWorkspace: vi.fn(),
+  listWorkspaces: vi.fn(),
 };
 
 const issueSvc = {
@@ -1391,7 +1391,6 @@ describe("company portability", () => {
         executionWorkspacePolicy: {
           enabled: true,
           defaultMode: "shared_workspace",
-          defaultProjectWorkspaceId: "workspace-1",
           workspaceStrategy: {
             type: "project_primary",
           },
@@ -1479,7 +1478,7 @@ describe("company portability", () => {
     expect(extension).toContain("workspaces:");
     expect(extension).toContain("main-repo:");
     expect(extension).toContain('repoUrl: "https://github.com/paperclipai/paperclip.git"');
-    expect(extension).toContain('defaultProjectWorkspaceKey: "main-repo"');
+    expect(extension).not.toContain("defaultProjectWorkspaceKey");
     expect(extension).toContain('projectWorkspaceKey: "main-repo"');
     expect(extension).not.toContain("/Users/dotta/paperclip");
     expect(extension).not.toContain("workspace-1");
@@ -1555,13 +1554,29 @@ describe("company portability", () => {
       repoRef: "main",
       defaultRef: "main",
       visibility: "default",
+      isPrimary: true,
     }));
-    expect(projectSvc.update).toHaveBeenCalledWith("project-imported", expect.objectContaining({
-      executionWorkspacePolicy: expect.objectContaining({
-        enabled: true,
-        defaultMode: "shared_workspace",
-        defaultProjectWorkspaceId: "workspace-imported",
-      }),
+    expect(projectSvc.create).toHaveBeenCalledWith("company-imported", expect.objectContaining({
+      executionWorkspacePolicy: expect.objectContaining({ enabled: true, defaultMode: "shared_workspace" }),
+    }));
+    expect(projectSvc.updateWorkspace).not.toHaveBeenCalled();
+
+    // Packages exported before the default was folded into isPrimary still carry defaultProjectWorkspaceKey.
+    projectSvc.createWorkspace.mockClear();
+    const legacyFiles = {
+      ...exported.files,
+      ".paperclip.yaml": extension.replace('defaultMode: "shared_workspace"', 'defaultMode: "shared_workspace"\n      defaultProjectWorkspaceKey: "main-repo"'),
+    };
+    expect(legacyFiles[".paperclip.yaml"]).toContain("defaultProjectWorkspaceKey");
+    await portability.importBundle({
+      source: { type: "inline", rootPath: exported.rootPath, files: legacyFiles },
+      include: { company: true, agents: false, projects: true, issues: false },
+      target: { mode: "new_company", newCompanyName: "Imported Legacy" },
+      collisionStrategy: "rename",
+    }, "user-1");
+    expect(projectSvc.updateWorkspace).toHaveBeenCalledWith("project-imported", "workspace-imported", { isPrimary: true });
+    expect(projectSvc.create).not.toHaveBeenLastCalledWith("company-imported", expect.objectContaining({
+      executionWorkspacePolicy: expect.objectContaining({ defaultProjectWorkspaceKey: expect.anything() }),
     }));
     expect(projectSvc.create).toHaveBeenCalledWith("company-imported", expect.objectContaining({
       icon: "rocket",
@@ -2139,7 +2154,6 @@ describe("company portability", () => {
         executionWorkspacePolicy: {
           enabled: true,
           defaultMode: "shared_workspace",
-          defaultProjectWorkspaceId: "workspace-1",
         },
         workspaces: [
           {
@@ -4475,7 +4489,6 @@ describe("company portability", () => {
         status: "active",
         leadAgentId: null,
         metadata: null,
-        defaultProjectWorkspaceId: null,
       },
     ]);
     projectSvc.listWorkspaces.mockResolvedValue([]);

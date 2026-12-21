@@ -20,6 +20,7 @@ No schema change.
 - `server/src/services/recovery/stranded-notice.ts` (`buildStrandedRecoveryEscalationNotice`), inline: the pre-start failure sentence.
 - `server/src/services/recovery/service.ts` (`applyStrandedAssignedIssueEscalation`), inline: escalation comment gating and dedupe.
 - Tests: `server/src/services/heartbeat/workspace-preparation.test.ts`, `server/src/services/heartbeat/environment-selection-reopen-failure.test.ts` (expanded in APP-6666 to cover `ExecutionWorkspaceReopenFailure` throw paths and the `workspace_rebuild` / `filesystem` fallback), `server/src/__tests__/heartbeat-workspace-session.test.ts` and `server/src/services/recovery/stranded-notice.test.ts` gain cases.
+- Checkpoint `1aadbd1962a8`: upstream restructured `selectHeartbeatEnvironment`, reopening archived workspaces after cross-storage detection, and moved its workspace-preparation tests into a harness (`workspace-preparation-harness.ts`, `workspace-preparation.part-2.test.ts`). The fallback now runs inside the restructured reopen block, and the fork's fallback cases stay in `workspace-preparation.test.ts` on the harness.
 
 ## Why `keep-minimal`
 

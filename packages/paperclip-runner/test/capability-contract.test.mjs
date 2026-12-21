@@ -31,7 +31,7 @@ test("generated Capability inventory has full source coverage", async () => {
 
   assert.equal(capabilities.length, 163);
   assert.equal(capabilities.filter(row => row.sourceAnchor.startsWith("skills/paperclip/references/issue-documents.md#")).length, 3);
-  assert.equal(tools.length, 42);
+  assert.equal(tools.length, 43);
   assert.equal(evals.length, 103);
   assert.equal(new Set(evals.map((row) => row.group)).size, 16);
   for (const row of [...capabilities, ...tools, ...evals]) {

@@ -5,6 +5,7 @@ const recoveryResultKeys = [
   "errorFamily", "workspaceValidation", "configurationIncomplete",
   "cancelledByActorType", "retryNotBefore", "transientRetryNotBefore",
   "providerQuotaRetryNotBefore", "finalizationReasonCode", "providerFailure",
+  "workspaceProviderFailure", "connectionFailure",
   "claudeCodeEngine", "requiredClaudeCodeVersion", "detectedClaudeCodeVersion",
   // Small marker ({ kind, providerWorkStarted }) that tells a setup failure
   // before provider work apart from one after it.

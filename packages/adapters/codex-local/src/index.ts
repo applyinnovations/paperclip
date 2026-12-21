@@ -155,8 +155,7 @@ const CODEX_LOCAL_MODEL_MINIMUM_CLI_VERSIONS: Readonly<Record<string, string>> =
   // 0.177.3 ships GPT-6.3-Astra in its bundled catalog with persistent reasoning effort.
   "gpt-6.3-astra": "0.177.3",
   // 0.169.1 is the first release whose bundled catalog lists GPT-6.2 (0.169.0 does not), though
-  // the catalog entry declares minimal_client_version 0.166.0. The runner pin is still older, so
-  // remote runs fall back to gpt-6.1-sol / gpt-6-astra with a visible message until it moves.
+  // the catalog entry declares minimal_client_version 0.166.0.
   "gpt-6.2-sol": "0.169.1",
   "gpt-6.2-astra": "0.169.1",
   // 0.156.1 and older are rejected (openai/codex#49396); 0.159.0 and 0.159.2 are accepted

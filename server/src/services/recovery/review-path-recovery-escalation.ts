@@ -30,6 +30,7 @@ import {
 import { reconcileReviewPathPullRequests } from "./review-path-pr-reconciliation.js";
 import { buildStrandedRecoveryEscalationNotice } from "./stranded-notice.js";
 import { hasUnconsumedIssueMonitorPath } from "./issue-graph-liveness.js";
+import { findLatestHeartbeatRunIdForIssue } from "../heartbeat-run-issue-lookup.js";
 
 /** Queues an agent wake; the heartbeat `enqueueWakeup` / recovery wakeup shape. */
 export type ReviewPathRecoveryWakeup = (
@@ -175,15 +176,8 @@ async function lockExhaustedReviewIssue(
     existingWake: false,
   }).kind !== "exhausted") return null;
 
-  const latestRun = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, run.companyId), or(
-      eq(heartbeatRuns.issueId, issueId),
-      eq(heartbeatRuns.nativeIssueId, issueId),
-      sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${issueId}`,
-    )))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1)
-    .then((rows) => rows[0] ?? null);
-  if (latestRun?.id !== run.id || !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return null;
+  const latestRunId = await findLatestHeartbeatRunIdForIssue(tx, run.companyId, issueId);
+  if (latestRunId !== run.id || !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return null;
   return { issue };
 }
 

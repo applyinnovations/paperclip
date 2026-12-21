@@ -15,6 +15,8 @@ import { antigravityConnectionRefusal } from "./antigravity-connection-policy.js
 import { antigravityReleasePending } from "./antigravity-release.js";
 import { antigravityAdmissionReceiptMismatch, pluginRunnerProbeFailure, pluginRunnerProbeProgress } from "./plugin-runner-probe-failure.js";
 import { isRunnerRevisionMismatch, runnerRevisionMismatchTestResult } from "../runner-revision-mismatch.js";
+import { readProbeShutdownFacts } from "./probe-shutdown-facts.js";
+import { logger } from "../../middleware/logger.js";
 
 /** Core verifies a real Runner; providers only implement their task API. */
 export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTestContext,
@@ -79,6 +81,11 @@ export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTe
       environment: {},
       transportOptions: {
         ...owner.driver, runnerArtifact: description.runner,
+        onDiagnostic: message => {
+          const facts = readProbeShutdownFacts(message);
+          if (facts) logger.warn({ provider: profile.provider, environmentLeaseId: target.leaseId, probeRunId: binding.runId, ...facts },
+            "native account test has not confirmed its shutdown");
+        },
         ...(profile.provider === "opencode" ? { opencodePermissionMode: "deny" } : {}),
         ...(profile.provider === "acpx" ? { acpxAgent: profile.acpxAgent, acpxPermissionMode: "deny-all", acpxPermissionModePinned: true,
           ...(profile.acpxAgent === "pi" ? { piThinkingLevel: resolvePaperclipRunnerPiThinkingLevel("acpx", "pi", context.config.piThinkingLevel) } : {}),

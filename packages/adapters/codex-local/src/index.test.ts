@@ -143,6 +143,7 @@ describe("codex local adapter metadata", () => {
     expect(isCodexLocalFastModeSupported("gpt-6-sol")).toBe(true);
     expect(isCodexLocalFastModeSupported("gpt-6.2-sol")).toBe(true);
     expect(isCodexLocalFastModeSupported("gpt-6.2-astra")).toBe(true);
+    expect(isCodexLocalFastModeSupported("gpt-6.3-astra")).toBe(true);
     expect(modelIds).not.toContain("gpt-5.3-codex");
     expect(modelIds).not.toContain("gpt-5.3-codex-spark");
   });

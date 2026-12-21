@@ -16,6 +16,12 @@ the original single check within the remaining recovery budget. Keep recovery
 and signal commands one-shot. Drop this patch when upstream provides equivalent
 bounded supervision with prompt exit and identity failure reporting.
 
+## Footprint
+
+| File | Kind | What |
+| --- | --- | --- |
+| `server/src/services/native-runtime/native-session-executor.test.ts` | upstream | "uses longer identity read and supervision probe timeouts for slow ssh targets ..." expects the 25 s sandbox monitor window instead of upstream's 10 s single check, under a `// Fork (app-7831-remote-runner-monitor):` comment (checkpoint `1aadbd1962a8`) |
+
 In the affected executor suite, the hot-restart fixtures use the real host
 clock rate from PATH when a non-root Nix shell lacks a system getconf. This
 keeps the actual process start check in the local gate without changing

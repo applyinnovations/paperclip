@@ -4,6 +4,7 @@ import type { Db } from "@paperclipai/db";
 import {
   selectAgentParticipationCandidates,
 } from "./issue-agent-participation-candidates.js";
+import { selectCreatedFromIssueCandidates } from "./issue-creation-origin.js";
 import {
   selectParticipationCandidates,
   type ParticipationCandidateArchiveRow,
@@ -98,7 +99,9 @@ export async function selectIssueListCandidatePage(
     filters?: IssueListCandidateNarrowFilters;
     participationCandidates: boolean;
     agentParticipationCandidates?: boolean;
+    createdFromCandidates?: boolean;
     participantAgentId?: string;
+    createdFromIssueId?: string;
     touchedByUserId?: string;
     inboxArchivedByUserId?: string;
     hasSearch: boolean;
@@ -115,7 +118,9 @@ export async function selectIssueListCandidatePage(
     filters,
     participationCandidates,
     agentParticipationCandidates = false,
+    createdFromCandidates = false,
     participantAgentId,
+    createdFromIssueId,
     touchedByUserId,
     inboxArchivedByUserId,
     hasSearch,
@@ -145,6 +150,19 @@ export async function selectIssueListCandidatePage(
     return measure(() => selectAgentParticipationCandidates(db, {
       companyId,
       participantAgentId,
+      baseConditions,
+      priorityOrder,
+      sortField: filters?.sortField,
+      sortDir: filters?.sortDir,
+      limit,
+      offset,
+    }));
+  }
+
+  if (createdFromCandidates && createdFromIssueId !== undefined) {
+    return measure(() => selectCreatedFromIssueCandidates(db, {
+      companyId,
+      sourceIssueId: createdFromIssueId,
       baseConditions,
       priorityOrder,
       sortField: filters?.sortField,

@@ -10,6 +10,16 @@ Confines `tasks:assign_scope`-only agents to their scope for every target
 `tasks:assign` nor `tasks:assign_scope` (APP-786), and clarifies that creating
 an unassigned task is not an assignment (APP-816). Supersedes #131.
 
+## Footprint
+
+Upstream tests whose agent self-assigns through native `create_task` without a grant. Each case grants `tasks:assign` with `grantTaskAssignment` under a `// Fork (app-786-deny-task-assignment-without-grant):` comment.
+
+| File | Kind | What |
+| --- | --- | --- |
+| `server/src/services/heartbeat/runtime-selection.test.ts` | upstream | "preserves an interrupted in-flight v21 run session ..." (checkpoint `1aadbd1962a8`) |
+| `server/src/services/native-runtime/paperclip-runner-tool-authority.test.ts` | upstream | "advertises run_paperclip_script by mode, ..." grants its script agent and deletes the grant in its cleanup (checkpoint `1aadbd1962a8`) |
+| `server/src/services/native-runtime/native-session-resume.test.ts` | upstream | "upgrades an interrupted in-flight v21 run without repeating completed scriptToolReceipts ..." (checkpoint `1aadbd1962a8`) |
+
 ## Folded follow-up records
 
 These records extended this change's own carried code and could not ship or drop without it, so they are one logical carried change (APP-6890). Their text is kept as it was; their branches and PRs are on the `Branch:` line above.

@@ -38,6 +38,7 @@ Fixes two classes of execution liveness deadlocks in the server:
 | `server/src/__tests__/issue-execution-return-assignee.test.ts` | fork test file | Unit tests for atomic agent `returnAssignee` restoration and caller override preservation |
 | `server/src/__tests__/stage-return-and-review-recovery.test.ts` | fork test file | Integration tests for review-stage continuation, explicit wake recovery, all five legacy reconciliation deadlocks, and retry/claim restoration of stalled review stages |
 | `server/src/__tests__/issue-agent-mutation-ownership-routes.test.ts` | upstream test | Pins that a reviewer's stage decision is still refused while the task is `blocked` |
+| `server/src/services/recovery/automatic-follow-up-pacing.test.ts` | upstream test | Checkpoint `1aadbd1962a8`: upstream's "agent's message, held back" case expects a deferred wake; with explicit wakes another agent's comment records the fresh continuation instead, so the case asserts that |
 
 ## Restart during a completion review (APP-7076)
 
