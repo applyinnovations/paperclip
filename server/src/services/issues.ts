@@ -6,7 +6,7 @@ import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/s
 import { issueDisplayStatusSql } from "./issue-display-status.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
-import { readBlockedRootWakeTargetKinds } from "./unblock-wake-target.js";
+import { liveBlockedRootIds, readBlockedRootWakeTargetKinds } from "./unblock-wake-target.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import {
@@ -4875,6 +4875,7 @@ async function readIssueBlockerAttentionBatch(
     return null;
   };
 
+  const zeroEdgeRoots: string[] = [];
   for (const root of roots) {
     const traversal = traversals.get(root.id)!;
     const topLevelEdges = (edgesByIssueId.get(root.id) ?? []).filter((edge) => {
@@ -4885,13 +4886,7 @@ async function readIssueBlockerAttentionBatch(
       );
     });
     if (topLevelEdges.length === 0) {
-      if (activeIssueIds.has(root.id)) {
-        attentionMap.set(
-          root.id,
-          createIssueBlockerAttention({ state: "covered", blockingTreeLive: true }),
-        );
-        continue;
-      }
+      zeroEdgeRoots.push(root.id);
       attentionMap.set(
         root.id,
         createIssueBlockerAttention({
@@ -5003,13 +4998,17 @@ async function readIssueBlockerAttentionBatch(
     );
   }
 
-  // Wake targets are reported beside, not folded into, tree liveness: a root
-  // waiting on an open provider issue is not live, but it is not ownerless.
-  const wakeTargetKinds = await readBlockedRootWakeTargetKinds(
-    dbOrTx,
-    companyId,
-    roots.filter((root) => attentionMap.has(root.id)),
-  );
+  // External handoffs name a target but only executions, retries and monitors
+  // cover a root without open edges. Keep queued paths for downstream work.
+  const [wakeTargetKinds, liveRoots] = await Promise.all([
+    readBlockedRootWakeTargetKinds(dbOrTx, companyId, roots.filter(root => attentionMap.has(root.id))),
+    liveBlockedRootIds(dbOrTx, companyId, zeroEdgeRoots),
+  ]);
+  for (const id of zeroEdgeRoots) {
+    if (liveRoots.has(id) || wakeTargetKinds.get(id) === "monitor") {
+      attentionMap.set(id, createIssueBlockerAttention({ state: "covered", blockingTreeLive: true }));
+    }
+  }
   for (const [rootId, wakeTargetKind] of wakeTargetKinds) {
     const attention = attentionMap.get(rootId);
     if (!attention) continue;

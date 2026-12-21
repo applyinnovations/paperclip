@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { issues, routines } from "@paperclipai/db";
 import {
@@ -198,4 +198,20 @@ export async function readBlockedRootWakeTargetKinds(
     out.set(rootId, target ? target.kind : monitorDue ? "monitor" : null);
   }
   return out;
+}
+
+/** A queued wake alone does not prove work started on a blocked root. */
+export async function liveBlockedRootIds(db: Db, companyId: string, ids: string[]) {
+  if (!ids.length) return new Set<string>();
+  const rows = await db.select({ id: issues.id }).from(issues).where(and(
+    eq(issues.companyId, companyId), inArray(issues.id, ids),
+    sql`(${issues.monitorNextCheckAt} > now() or exists (
+      select 1 from heartbeat_runs h
+      where h.company_id = ${issues.companyId}
+        and (h.status = 'running' or (h.status = 'scheduled_retry' and h.scheduled_retry_at is not null))
+        and (h.id = ${issues.executionRunId} or h.issue_id = ${issues.id} or h.native_issue_id = ${issues.id}
+          or coalesce(h.context_snapshot->>'issueId', h.context_snapshot->>'taskId') = ${issues.id}::text)
+    ))`,
+  ));
+  return new Set(rows.map(row => row.id));
 }

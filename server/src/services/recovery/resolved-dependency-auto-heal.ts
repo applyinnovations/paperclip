@@ -17,9 +17,11 @@
  *
  * The `done` blocker edges stay, as the record of what the issue waited on.
  */
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNotNull, isNull } from "drizzle-orm";
 import { issues, type Db } from "@paperclipai/db";
-import { logActivity } from "../activity-log.js";
+import { issueRecoveryActionService } from "../issue-recovery-actions.js";
+import { executeIssuePostCommitActions, issueService, listIssueDependencyReadinessMap, type IssuePostCommitAction } from "../issues.js";
+import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
 
 export const RESOLVED_DEPENDENCY_AUTO_HEAL_REASON_CODE = "resolved_dependency_backstop_auto_healed";
@@ -87,4 +89,32 @@ export async function autoHealResolvedDependencyBlockedIssue(db: Db, updateIssue
     },
   });
   return "healed";
+}
+
+/** A person has no agent wake. Publish the transition itself after commit. */
+export async function unblockUserDependency(db: Db, companyId: string, issueId: string, source: string) {
+  const publications: ActivityPublication[] = [];
+  const actions: IssuePostCommitAction[] = [];
+  const moved = await db.transaction(async tx => {
+    const [issue] = await tx.select().from(issues).where(and(
+      eq(issues.id, issueId), eq(issues.companyId, companyId), eq(issues.status, "blocked"),
+      isNull(issues.assigneeAgentId), isNotNull(issues.assigneeUserId), isNull(issues.hiddenAt),
+    )).for("update");
+    if (!issue || await issueRecoveryActionService(tx).getActiveForIssue(companyId, issueId)) return false;
+    const readiness = (await listIssueDependencyReadinessMap(tx, companyId, [issueId], true)).get(issueId);
+    if (!readiness?.isDependencyReady || !readiness.blockerIssueIds.length) return false;
+    const updated = await issueService(tx as unknown as Db).update(issueId, {
+      status: "todo", companyGuard: companyId,
+    }, tx, publications, actions);
+    if (!updated) return false;
+    await logActivity(tx, {
+      companyId, actorType: "system", actorId: ACTOR_ID, action: "issue.updated", entityType: "issue", entityId: issueId,
+      details: { status: updated.status, _previous: { status: "blocked" }, source,
+        reasonCode: RESOLVED_DEPENDENCY_AUTO_HEAL_REASON_CODE, blockerIssueIds: readiness.blockerIssueIds },
+    }, publications);
+    return true;
+  });
+  publications.forEach(publishActivity);
+  await executeIssuePostCommitActions(db, actions);
+  return moved;
 }

@@ -251,7 +251,8 @@ import { getExecutionBlocker } from "../execution-blocker.js";
 import { readWorkspaceProviderFailure, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
-import { autoHealResolvedDependencyBlockedIssue } from "./resolved-dependency-auto-heal.js";
+import { blockedRootReconciler } from "./blocked-roots.js";
+import { autoHealResolvedDependencyBlockedIssue, unblockUserDependency } from "./resolved-dependency-auto-heal.js";
 import {
   buildUnavailableOwnerNoticeSeed,
   resolveUnavailableOwnerDelegate,
@@ -349,6 +350,7 @@ type RecoveryWakeupOptions = {
   issueStateGuard?: {
     statuses: string[];
     assigneeAgentId: string;
+    statusVersion?: number;
     oncePerIdempotencyKey?: boolean;
     withoutSuccessorOfRunId?: string;
   };
@@ -4049,6 +4051,11 @@ export function recoveryService(
         .where(
           and(
             eq(agentWakeupRequests.companyId, action.companyId),
+            // A wake already stranded at the time of escalation cannot
+            // demonstrate that the blocked root has recovered.
+            action.evidence?.blockedRoot === true
+              ? gt(agentWakeupRequests.requestedAt, action.createdAt)
+              : undefined,
             inArray(agentWakeupRequests.status, [
               "queued",
               "claimed",
@@ -5431,6 +5438,8 @@ export function recoveryService(
     return handled;
   }
 
+  const reconcileBlockedRoots = blockedRootReconciler(db, deps.enqueueWakeup, isCompanyPaused);
+
   async function reconcileStrandedAssignedIssues(opts?: {
     companyId?: string;
     issueId?: string;
@@ -5489,6 +5498,13 @@ export function recoveryService(
       skipped: 0,
       issueIds: [] as string[],
     };
+
+    // Check pre-existing blocks before the normal pass can block a recovery
+    // task in place and count that same escalation twice.
+    const roots = await reconcileBlockedRoots(opts);
+    result.escalated += roots.escalated.length;
+    result.dispositionRepairRequeued += roots.woken.length;
+    result.issueIds.push(...roots.escalated, ...roots.woken);
 
     const pass = opts?.pass ?? (candidates.length > 1
       ? createRecoveryPassReads(candidates.filter((issue) => issue.status === "in_review").map((issue) => issue.id)) : undefined);
@@ -7240,7 +7256,7 @@ export function recoveryService(
         eq(issues.status, "blocked"),
         isNull(issues.conversationAgentId),
         visibleIssueCondition(),
-        sql`${issues.assigneeAgentId} is not null`,
+        sql`(${issues.assigneeAgentId} is not null or ${issues.assigneeUserId} is not null)`,
       ];
       if (opts?.companyId) filters.push(eq(issues.companyId, opts.companyId));
       if (opts?.issueId) filters.push(eq(issues.id, opts.issueId));
@@ -7348,7 +7364,6 @@ export function recoveryService(
 
       for (const candidate of companyCandidates) {
         const agentId = candidate.assigneeAgentId;
-        if (!agentId) continue;
 
         const readiness = readinessMap.get(candidate.id);
         const resolvedBlockerIssueId = readiness?.blockerIssueIds[0] ?? null;
@@ -7359,6 +7374,14 @@ export function recoveryService(
           !resolvedBlockerIssueId
         ) {
           result.notReadySkipped += 1;
+          continue;
+        }
+
+        if (!agentId) {
+          if (await unblockUserDependency(db, companyId, candidate.id, source)) {
+            result.autoHealed++;
+            result.autoHealedIssueIds.push(candidate.id);
+          }
           continue;
         }
 

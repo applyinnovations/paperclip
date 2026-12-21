@@ -533,7 +533,7 @@ describe("issue comment reopen routes", () => {
         };
         return query;
       } };
-      if (name === "heartbeat_runs") return { where: vi.fn(() => {
+      if (name === "heartbeat_runs" || name === "issue_thread_interactions") return { where: vi.fn(() => {
         const query = mockDbSelectWhere();
         return { ...query, limit: vi.fn((count: number) => Promise.resolve(query).then(rows => rows.slice(0, count))) };
       }) };
@@ -2281,6 +2281,10 @@ describe("issue comment reopen routes", () => {
         actorAgentId: null,
         actorUserId: "local-board",
       }),
+      mockDb,
+      expect.any(Array),
+      expect.any(Array),
+      { settleStrandedOnUnblock: true },
     );
     await waitForWakeup(() =>
       expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
@@ -4189,6 +4193,9 @@ describe("issue comment reopen routes", () => {
   });
 
   it("coerces executor handoff patches into workflow-controlled review wakes", async () => {
+    mockAgentService.getById.mockImplementation(async (id: string) => ({
+      id, companyId: "company-1", status: "idle",
+    }));
     const policy = await normalizePolicy({
       stages: [
         {
@@ -4235,7 +4242,7 @@ describe("issue comment reopen routes", () => {
         },
       });
 
-    expect(res.status).toBe(200);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.assigneeAgentId).toBe(
       "33333333-3333-4333-8333-333333333333",
     );
@@ -4512,7 +4519,9 @@ describe("issue comment reopen routes", () => {
     expect(mockHeartbeatService.wakeup).not.toHaveBeenCalledWith(executorAgentId, expect.anything());
   });
 
-  it("still rejects an agent naming a human unblock owner itself", async () => {
+  it("still rejects an agent naming a human unblock owner even with a blocker", async () => {
+    mockIssueService.getDependencyReadiness.mockResolvedValue({ unresolvedBlockerCount: 1 });
+
     const agentId = "22222222-2222-4222-8222-222222222222";
     mockIssueService.getById.mockResolvedValue(makeIssue("in_progress"));
 

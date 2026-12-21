@@ -300,8 +300,9 @@ export function registerIssueRecoveryWork(
             : undefined,
           statuses ? inArray(issues.status, statuses) : or(isNotNull(issues.checkoutRunId), isNotNull(issues.executionRunId)),
           statuses ? isNull(issues.hiddenAt) : undefined,
-          statuses ? isNull(issues.assigneeUserId) : undefined,
-          statuses ? or(isNotNull(issues.assigneeAgentId), eq(issues.status, "in_review")) : undefined,
+          statuses && isStrandedQueue ? isNull(issues.assigneeUserId) : undefined,
+          statuses ? or(isNotNull(issues.assigneeAgentId), eq(issues.status, "in_review"),
+            queue === DELIVERY_QUEUES.resolvedDependencies ? isNotNull(issues.assigneeUserId) : undefined) : undefined,
           eligible,
         )).orderBy(...(isStrandedQueue ? [asc(issues.updatedAt), asc(issues.id)] : [asc(issues.id)])).limit(PAGE_SIZE);
         const complete = rows.length < PAGE_SIZE;
@@ -433,7 +434,11 @@ export function registerIssueRecoveryWork(
       },
     }, canRun);
   }
-  const assignments = register(DELIVERY_QUEUES.strandedAssignments, ["todo", "in_progress", "in_review"], owner.stranded);
+  const assignments = register(DELIVERY_QUEUES.strandedAssignments, ["todo", "in_progress", "in_review", "blocked"], owner.stranded,
+    sql`(${issues.status} <> 'blocked' or not exists (select 1 from issue_relations r
+      join issues b on b.company_id = r.company_id and b.id = r.issue_id
+      where r.company_id = ${issues.companyId} and r.related_issue_id = ${issues.id}
+        and r.type = 'blocks' and b.status <> 'done'))`);
   const orphanBlockers = registerCompany(DELIVERY_QUEUES.orphanBlockers, "blockers", async scope => { await owner.orphanBlockers(scope); });
   const recoveryActions = registerCompany(DELIVERY_QUEUES.activeRecoveryActions, "actions", async scope => {
     const result = await owner.recoveryActions(scope);
