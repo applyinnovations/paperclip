@@ -4,18 +4,24 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, writeFile, readFile, realpath, rm, symlink } from "node:fs/promises";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { agents, createDb, executionWorkspaceRepositoryRoots, executionWorkspaceRepositoryAccess, executionWorkspaceRepositories, executionWorkspaces,
   heartbeatRuns, issues, projects, projectWorkspaces, projectAccessMembers, companyMemberships, authUsers, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { executionWorkspaceRepositoryService } from "../services/execution-workspace-repositories.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
+import * as remoteWorkspaces from "../services/remote-workspaces.js";
 import { buildGitAuthInvocation } from "../services/git-credentials.js";
 import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
 
 import { createRepositoryTrustFixture } from "./helpers/repository-trust-fixture.js";
 
+const github = vi.hoisted(() => ({ credentials: vi.fn(), probe: vi.fn() }));
+vi.mock("../services/github-operation-credentials.js", () => ({ resolveGitHubOperationCredentials: github.credentials }));
+vi.mock("../services/github-fetch.js", async original => ({
+  ...await original<typeof import("../services/github-fetch.js")>(), ghFetch: github.probe,
+}));
 const acquisition = vi.hoisted(() => ({ managedAuth: vi.fn(), materialize: vi.fn(), catalog: vi.fn() }));
 vi.mock("../services/tool-access.js", () => ({ toolAccessService: () => ({ listProjectRepositories: acquisition.catalog }) }));
 vi.mock("../services/git-credentials.js", async (original) => ({
@@ -33,9 +39,91 @@ const support = await getEmbeddedPostgresTestSupport();
   let db: ReturnType<typeof createDb>;
   let root: string;
   beforeAll(async () => { ({ db, root } = await context.setup()); }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+  beforeEach(() => {
+    github.credentials.mockReset().mockResolvedValue({ status: "absent", env: {} });
+    github.probe.mockReset().mockImplementation(async () => advertisement());
+  });
   afterEach(() => { acquisition.materialize.mockReset(); vi.clearAllMocks(); vi.restoreAllMocks(); });
   afterAll(context.cleanup);
   const { fixture, lowTrustPeer, standardPeer, privateTask, localPrivateClone } = context;
+
+  const advertisement = () => new Response(null, { headers: { "content-type": "application/x-git-upload-pack-advertisement" } });
+  const privateRepo = { kind: "url" as const, url: "https://github.com/team/hidden" };
+  function privateAccess() {
+    github.probe.mockImplementation(async (url, init) => {
+      expect(url).toBe(privateRepo.url + ".git/info/refs?service=git-upload-pack");
+      expect(init.redirect).toBe("error");
+      return new Headers(init.headers).has("authorization") ? advertisement() : new Response(null, { status: 401 });
+    });
+    github.credentials.mockResolvedValue({ status: "available", source: "app", env: { GH_TOKEN: "fixture-token" } });
+  }
+
+  it.each(["absent", "denied"])("rejects %s non-catalog access without saving an intent", async failure => {
+    const f = await fixture();
+    if (failure === "denied") privateAccess();
+    github.probe.mockImplementation(async () => new Response(null, { status: 401 }));
+    await expect(f.request(privateRepo)).rejects.toThrow(/GitHub.*access/);
+    expect(await f.service.list(f.companyId, f.workspace.id)).toEqual([]);
+    await expect(f.service.prepareForAdmission(f.admission)).resolves.toEqual([]);
+  });
+
+  it("uses fresh run credentials for private URL acquisition and denies reuse after downgrade", async () => {
+    const f = await fixture();
+    privateAccess();
+    const receipt = await f.request(privateRepo);
+    expect(JSON.stringify(receipt)).not.toContain("fixture-token");
+    expect(github.credentials).toHaveBeenCalledWith(db, { companyId: f.companyId, runId: f.runId, agentId: f.agentId });
+    github.credentials.mockResolvedValue({ status: "available", source: "dedicated", env: { GH_TOKEN: "fresh" } });
+    await localPrivateClone(f);
+    const [result] = await f.service.prepareForAdmission(f.admission);
+    expect(result.id).toBe(receipt.operationId);
+    const options = acquisition.materialize.mock.calls[0][1];
+    await expect(options.resolveGitAuth(privateRepo.url)).resolves.toMatchObject({ env: { GH_TOKEN: "fresh", GIT_CONFIG_GLOBAL: "/dev/null" } });
+    await expect(options.resolveGitAuth("https://github.com/other/project")).rejects.toThrow();
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, executionPolicy: f.policy } }).where(eq(heartbeatRuns.id, f.runId));
+    await expect(f.service.prepareForAdmission(f.admission)).rejects.toThrow(/anonymous public URLs only/);
+  });
+
+  it("checks remote private URL access again and skips an absent failed checkout", async () => {
+    const f = await fixture();
+    privateAccess();
+    const leaseId = randomUUID(), environmentId = randomUUID(), remoteCwd = "/workspaces/test";
+    await db.update(executionWorkspaces).set({ cwd: remoteCwd, providerType: "cloud_sandbox",
+      metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 1, snapshotId: null,
+        source: { kind: "empty" }, writerRunId: f.runId, dirty: true,
+        location: { leaseId, environmentId, providerLeaseId: "remote-allocation", remoteCwd } } },
+    }).where(eq(executionWorkspaces.id, f.workspace.id));
+    const admission = { ...f.admission, cwd: remoteCwd, remoteTarget: { kind: "remote", transport: "sandbox", remoteCwd } as never,
+      remoteLease: { id: leaseId, environmentId, companyId: f.companyId, providerLeaseId: "remote-allocation" } as never };
+    const receipt = await f.request(privateRepo);
+    const prepare = vi.spyOn(remoteWorkspaces, "prepareRemoteWorkspaceRepository").mockImplementation(async input => {
+      const auth = await input.resolveGitAuth!(input.repository.repoUrl);
+      expect(auth?.env.GH_TOKEN).toBe("fixture-token");
+      throw new Error("remote clone failed");
+    });
+    await expect(f.service.prepareForAdmission(admission)).rejects.toThrow("remote clone failed");
+    await expect(f.service.prepareForAdmission(admission)).resolves.toEqual([]);
+    expect(prepare).toHaveBeenCalledTimes(2);
+    await f.request(privateRepo);
+    github.credentials.mockResolvedValue({ status: "unavailable", env: {} });
+    await expect(f.service.prepareForAdmission(admission)).rejects.toThrow(/GitHub.*access/);
+    expect(prepare).toHaveBeenCalledTimes(2);
+    expect(await f.service.list(f.companyId, f.workspace.id)).toMatchObject([{ id: receipt.operationId, state: "needs_repair" }]);
+  });
+
+  it("leaves failed unpublished URL receipts dormant until an explicit retry", async () => {
+    const f = await fixture();
+    const key = randomUUID();
+    const receipt = await f.request(privateRepo, key);
+    acquisition.materialize.mockRejectedValue(new Error("clone failed"));
+    await expect(f.service.prepareForAdmission(f.admission)).rejects.toThrow("clone failed");
+    await expect(f.service.prepareForAdmission(f.admission)).resolves.toEqual([]);
+    expect(acquisition.materialize).toHaveBeenCalledTimes(1);
+    privateAccess();
+    await expect(f.request(privateRepo, key)).resolves.toMatchObject({ operationId: receipt.operationId, repository: { state: "pending" } });
+    await localPrivateClone(f);
+    await expect(f.service.prepareForAdmission(f.admission)).resolves.toMatchObject([{ id: receipt.operationId }]);
+  });
 
   it.each(["same_root", "ancestor", "descendant", "symlink"] as const)("ignores private historical filesystem owners at a %s path", async relation => {
     const f = await fixture(), peer = await standardPeer(f);
