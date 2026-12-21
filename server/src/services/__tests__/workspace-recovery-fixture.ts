@@ -186,6 +186,20 @@ export const action = async (id: string) => (await db.select().from(issueRecover
 
 export const run = async (id: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0]!;
 
+export async function seedAcceptedExport(f: { companyId: string; issueId: string; runId: string }) {
+  const contractId = randomUUID(), resultId = randomUUID();
+  await db.insert(completionContracts).values({ id: contractId, companyId: f.companyId, issueId: f.issueId,
+    revision: 1, schemaVersion: "paperclip.completion-contract.v1", policyVersion: "test", risk: "standard",
+    completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal", contractJson: {},
+    canonicalSha256: contractId, createdByActorType: "system", createdByActorId: "test" });
+  await db.update(heartbeatRuns).set({ completionContractId: contractId, resultJson: {} }).where(eq(heartbeatRuns.id, f.runId));
+  const [result] = await db.insert(nativeRunResults).values({ id: resultId, companyId: f.companyId, issueId: f.issueId, runId: f.runId,
+    completionContractId: contractId, schemaStatus: "accepted", serverFingerprint: resultId, canonicalSha256: resultId,
+    resultJson: { terminal: { runTerminalState: "succeeded" } } }).returning();
+  await db.update(nativeRunFinalizations).set({ resultId }).where(eq(nativeRunFinalizations.runId, f.runId));
+  return result;
+}
+
 export async function failedWarmSource(exportOnly = false, hops = 0) {
   const f = hops ? await warmHandoffSource(hops) : await seed("native", true, "keep_running");
   if (hops) await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.runId));
@@ -198,16 +212,7 @@ export async function failedWarmSource(exportOnly = false, hops = 0) {
     workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId: f.runId, status: "blocked", stage: "verifying_stop",
       attempt: 1, attemptLimit: 6, requestIds: [retry.requestId!] } } }).where(eq(issueRecoveryActions.id, f.actionId));
   if (exportOnly) {
-    const contractId = randomUUID(), resultId = randomUUID();
-    await db.insert(completionContracts).values({ id: contractId, companyId: f.companyId, issueId: f.issueId,
-      revision: 1, schemaVersion: "paperclip.completion-contract.v1", policyVersion: "test", risk: "standard",
-      completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal", contractJson: {},
-      canonicalSha256: contractId, createdByActorType: "system", createdByActorId: "test" });
-    await db.update(heartbeatRuns).set({ completionContractId: contractId, resultJson: {} }).where(eq(heartbeatRuns.id, f.runId));
-    await db.insert(nativeRunResults).values({ id: resultId, companyId: f.companyId, issueId: f.issueId, runId: f.runId,
-      completionContractId: contractId, schemaStatus: "accepted", serverFingerprint: resultId, canonicalSha256: resultId,
-      resultJson: { terminal: { runTerminalState: "succeeded" } } });
-    await db.update(nativeRunFinalizations).set({ resultId }).where(eq(nativeRunFinalizations.runId, f.runId));
+    await seedAcceptedExport(f);
     const evidence = { ...(await action(f.actionId)).evidence };
     delete evidence.workspaceRestoreFailure; delete evidence.workspaceRestoreRecovery;
     await db.update(issueRecoveryActions).set({ cause: "native_workspace_sync_out_retry_exhausted", evidence }).where(eq(issueRecoveryActions.id, f.actionId));
