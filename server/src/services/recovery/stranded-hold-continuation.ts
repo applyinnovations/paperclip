@@ -12,6 +12,16 @@ export const STRANDED_CONTINUATION_MAX_AGE_MS = 24 * 60 * 60_000;
 export const STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS = STALE_BLOCK_MS;
 export const STRANDED_KIND = "stranded_assigned_issue";
 
+/**
+ * How long after a failed run the automatic continuation still owns it. The
+ * stranded hold and the stranded-assigned sweep read the same bound, so the
+ * sweep never escalates a failure the continuation still owns.
+ */
+export function strandedContinuationMaxAgeMs(run: { errorCode: string | null; resultJson?: unknown }): number {
+  return isSetupFailureBeforeProviderWork({ errorCode: run.errorCode, resultJson: run.resultJson })
+    ? STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS : STRANDED_CONTINUATION_MAX_AGE_MS;
+}
+
 export type StrandedHoldRun = {
   agentId: string;
   status: string;
@@ -45,8 +55,7 @@ export function strandedHoldContinuesAutomatically(
 ): boolean {
   if (hold.kind !== STRANDED_KIND || !isStrandedHoldAutoContinuableOwner(hold)) return false;
   if (!run || !assigneeAgentId || run.agentId !== assigneeAgentId || !run.finishedAt) return false;
-  const maxAge = isSetupFailureBeforeProviderWork({ errorCode: run.errorCode, resultJson: { executionRecovery: run.executionRecovery } })
-    ? STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS : STRANDED_CONTINUATION_MAX_AGE_MS;
+  const maxAge = strandedContinuationMaxAgeMs({ errorCode: run.errorCode, resultJson: { executionRecovery: run.executionRecovery } });
   if (now.getTime() - run.finishedAt.getTime() > maxAge) return false;
   return strandedRunCauseIsTemporary(run);
 }
