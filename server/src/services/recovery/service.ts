@@ -5408,7 +5408,7 @@ export function recoveryService(
     return handled;
   }
 
-  const reconcileBlockedRoots = blockedRootReconciler(db, deps.enqueueWakeup);
+  const reconcileBlockedRoots = blockedRootReconciler(db, deps.enqueueWakeup, isCompanyPaused);
 
   async function reconcileStrandedAssignedIssues(opts?: {
     companyId?: string;
@@ -5468,6 +5468,13 @@ export function recoveryService(
       skipped: 0,
       issueIds: [] as string[],
     };
+
+    // Check pre-existing blocks before the normal pass can block a recovery
+    // task in place and count that same escalation twice.
+    const roots = await reconcileBlockedRoots(opts);
+    result.escalated += roots.escalated.length;
+    result.dispositionRepairRequeued += roots.woken.length;
+    result.issueIds.push(...roots.escalated, ...roots.woken);
 
     const pass = opts?.pass ?? (candidates.length > 1
       ? createRecoveryPassReads(candidates.filter((issue) => issue.status === "in_review").map((issue) => issue.id)) : undefined);
@@ -7162,11 +7169,6 @@ export function recoveryService(
         result.skipped += 1;
       }
     }
-
-    const roots = await reconcileBlockedRoots(opts);
-    result.escalated += roots.escalated.length;
-    result.dispositionRepairRequeued += roots.woken.length;
-    result.issueIds.push(...roots.escalated, ...roots.woken);
 
     if (!opts?.skipRelatedRecovery) {
       const orphanBlockerRecovery = await reconcileUnassignedBlockingIssues(opts);

@@ -1,6 +1,6 @@
 # Blocked roots name their wake target: `unblockDescriptor.wakeTarget`, prose-only self-wait guard, and dead-root metrics
 
-- Branch: `APP-6686-build-unblockdescriptor-wake-targets-prose-wait-guard-and-dead-root-metrics-paperclip`, `fix/qualification-f415a7f` ([#431](https://github.com/applyinnovations/paperclip/pull/431)), `APP-8009-build-eliminate-orphaned-failed-run-blocked-roots-false-blockingtreelive-true-on-0-blocker-roots-stuck-user-ass`
+- Branch: `APP-6686-build-unblockdescriptor-wake-targets-prose-wait-guard-and-dead-root-metrics-paperclip`, `fix/qualification-f415a7f` ([#431](https://github.com/applyinnovations/paperclip/pull/431)), `APP-8009-build-eliminate-orphaned-failed-run-blocked-roots-false-blockingtreelive-true-on-0-blocker-roots-stuck-user-ass` ([PR for APP-8009](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+head%3AAPP-8009-build-eliminate-orphaned-failed-run-blocked-roots-false-blockingtreelive-true-on-0-blocker-roots-stuck-user-ass))
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: upstream-pr — generic blocked-issue liveness behaviour with no deployment knowledge; additive optional field in an existing jsonb column
 

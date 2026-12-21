@@ -18,7 +18,7 @@ type Wake = Parameters<typeof recoveryService>[1]["enqueueWakeup"];
 
 // The scheduler pages by task. Direct company and instance passes also rotate
 // past durable external waits so the first page cannot starve later roots.
-export function blockedRootReconciler(db: Db, enqueue: Wake) {
+export function blockedRootReconciler(db: Db, enqueue: Wake, isCompanyPaused: (companyId: string) => Promise<boolean>) {
   const cursors = new Map<string, string>();
   return async (scope: Scope = {}) => {
     const key = scope.companyId ?? "*";
@@ -51,6 +51,7 @@ export function blockedRootReconciler(db: Db, enqueue: Wake) {
 
     const escalated: string[] = [], woken: string[] = [];
     for (const { id, companyId } of page) {
+      if (await isCompanyPaused(companyId)) continue;
       const publications: ActivityPublication[] = [];
       const repair = await db.transaction(async tx => {
         const database = tx as unknown as Db;
@@ -109,7 +110,7 @@ export function blockedRootReconciler(db: Db, enqueue: Wake) {
         issueStateGuard: { statuses: ["blocked"], assigneeAgentId: repair.agentId, statusVersion: repair.statusVersion,
           oncePerIdempotencyKey: true },
         contextSnapshot: { issueId: id, taskId: id, wakeReason: REPAIR,
-          dispositionRepairInstruction: "Recheck the blocked task. Continue if clear or record the dependency or human request that will wake it." },
+          livenessContinuationInstruction: "Recheck the blocked task. Continue if clear or record the dependency or human request that will wake it." },
       });
       if (wake) {
         await logActivity(db, { companyId, actorType: "system", actorId: "recovery", action: REPAIR,

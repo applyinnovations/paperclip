@@ -10,7 +10,8 @@ import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
-import { fixtureProcessStartedAt, processAlive, waitForCondition } from "./helpers/native-restart-fixture.js";
+import { processAlive, waitForCondition } from "./helpers/native-restart-fixture.js";
+import { readProcessStartedAt } from "../services/hot-restart.js";
 import { spawn } from "node:child_process";
 import { requestTaskRetry } from "../services/task-retry.js";
 import type { HeartbeatServiceOptions } from "../services/heartbeat.js";
@@ -42,6 +43,20 @@ import { createRunLogWriterAuthority } from "../services/heartbeat/run-log-autho
 import { resolveHotRestartIntentPath, writeHotRestartIntent } from "../services/hot-restart.js";
 import fs from "node:fs/promises";
 import { detachNativeSessionsForRestart } from "../services/native-runtime/native-session-executor.js";
+
+// Nix shells can supply getconf only on PATH. Keep the real /proc reads for
+// both the fixture and the live lease probes, using the same host tick rate.
+vi.mock("../vendor/paperclip-runner/live/linux-process-start.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../vendor/paperclip-runner/live/linux-process-start.js")>();
+  const { existsSync } = await import("node:fs");
+  if (process.platform !== "linux" || existsSync("/usr/bin/getconf") || existsSync("/bin/getconf")) return actual;
+  const { execFileSync } = await import("node:child_process");
+  const clockTicksPerSecond = Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" }));
+  return {
+    readLinuxProcessStartedAt: (pid: number, options?: Parameters<typeof actual.readLinuxProcessStartedAt>[1]) =>
+      actual.readLinuxProcessStartedAt(pid, { clockTicksPerSecond, ...options }),
+  };
+});
 
 const preparationFault = vi.hoisted(() => ({
   current: null as null | { runId: string; phase: string; act: () => Promise<void> },
@@ -324,7 +339,7 @@ describeEmbeddedPostgres("heartbeat native recovery interrupted by graceful shut
     const loseAuthority = async () => {
       if (mode === "drain") drained = await heartbeat.drainRunningRunsForShutdown("SIGTERM", new Date(), [f.runId]);
       else if (mode === "hot_restart") {
-        await writeHotRestartIntent({ previousServerPid: process.pid, previousServerStartedAt: await fixtureProcessStartedAt(process.pid), previousServerVersion: "previous" });
+        await writeHotRestartIntent({ previousServerPid: process.pid, previousServerVersion: "previous" });
         try {
           expect(await heartbeat.prepareHotRestartShutdown("SIGTERM")).toMatchObject({ mode: "hot_restart", skipDrain: true });
         } finally { await fs.rm(resolveHotRestartIntentPath(), { force: true }); }
@@ -545,7 +560,7 @@ describeEmbeddedPostgres("heartbeat native recovery interrupted by graceful shut
       // The departing server's process: alive in this PID space until it exits.
       const departing = spawn("sleep", ["60"], { stdio: "ignore" });
       try {
-        const departingStartedAt = await fixtureProcessStartedAt(departing.pid!);
+        const departingStartedAt = await readProcessStartedAt(departing.pid!);
         await claimThenShutDown(f);
         await f.db.update(nativeRunFinalizations).set({ controllerPid: departing.pid!,
           controllerProcessStartedAt: departingStartedAt ? new Date(departingStartedAt) : null })
