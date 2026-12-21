@@ -118,6 +118,18 @@ export function buildMonitorSurfaceCopy(
     };
   }
 
+  if (derived.source === "scheduled-retry" && scheduledRetryReason === "database_unavailable_wait") {
+    return {
+      bannerTitle: "Waiting for the database",
+      stripTitle: "Waiting for the database",
+      bannerMeta: ["The database is temporarily unavailable. Work continues automatically when it is back."],
+      stripMeta: ["Work continues automatically when the database is back."],
+      stripHint: "You can keep sending instructions while the agent waits.",
+      tone: "info",
+      workspaceWait: true,
+    };
+  }
+
   if (derived.source === "scheduled-retry" && scheduledRetryReason === "runtime_update_wait") {
     return {
       bannerTitle: "Waiting for computer update",

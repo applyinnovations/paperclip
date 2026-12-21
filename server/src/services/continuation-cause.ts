@@ -16,6 +16,7 @@ import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_RUNTIME_UPDATING_CODE } from "./workspace-provider-failure.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
+import { DATABASE_UNAVAILABLE_CODE } from "./database-unavailable-wait.js";
 import { NATIVE_INTERACTION_SELF_APPROVAL } from "./native-runtime/native-interaction-self-approval.js";
 
 export const PERSON_OWNED_FAILURE_CODES = [
@@ -66,6 +67,7 @@ export const DEDICATED_WAIT_RETRY_FAILURE_CODES = [
   RUNNER_REVISION_MISMATCH_CODE,
   WORKSPACE_RUNTIME_UPDATING_CODE,
   STORAGE_UNAVAILABLE_CODE,
+  DATABASE_UNAVAILABLE_CODE,
 ] as const;
 
 export const RESTART_CLASS_FAILURE_CODES = [

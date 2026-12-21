@@ -2659,6 +2659,10 @@ export function IssueProperties({
           <PropertyRow label="Sandbox">
             <span className="text-sm text-muted-foreground">Waiting for the provider</span>
           </PropertyRow>
+        ) : showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "database_unavailable_wait" ? (
+          <PropertyRow label="Database">
+            <span className="text-sm text-muted-foreground">Waiting for database</span>
+          </PropertyRow>
         ) : showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "runtime_update_wait" ? (
           <PropertyRow label="Computer">
             <span className="text-sm text-muted-foreground">Waiting for update</span>
