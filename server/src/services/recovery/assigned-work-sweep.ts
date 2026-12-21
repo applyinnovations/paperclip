@@ -38,7 +38,7 @@ import { workspaceRecoverySourceEligible } from "../workspace-recovery-source.js
 import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, createAutomaticFollowUpPacing, type AutomaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
 import { personInputAwaitsContinuation } from "./person-input-awaiting-continuation.js";
 import { PENDING_CONTINUATION_BOUND_MS } from "../recovery-continuation-pacing.js";
-import { HELD_RECOVERY_WAKE_KEYS, queuedRecoveryRunsOf } from "../recovery-queue-admission.js";
+import { heldRecoveryWakeConditionSql, pendingContinuationConditionSql } from "./pending-continuation-path.js";
 import { listPersonOriginSourceRunIds } from "../heartbeat/queued-run-line.js";
 import { aliasedRun, queuedRunStalledSql } from "./stalled-queued-run-sql.js";
 import { attributeBlock, BLOCK_ATTRIBUTION_WINDOW_MS, blockedStatusDetailsSql } from "../interruption-block-release.js";
@@ -309,18 +309,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const hasAwaitingFirstInputCandidate = issueRows.some(
       issue => issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND || issue.originKind === "chat_channel",
     );
-    const pendingContinuationCondition = and(
-      sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
-      // Recent, or waiting its turn behind the agent's queued recovery runs.
-      sql`(coalesce(${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}', ${issueRecoveryActions.resolvedAt}::text,
-        ${issueRecoveryActions.updatedAt}::text)::timestamptz
-        > ${at.toISOString()}::timestamptz - ${`${PENDING_CONTINUATION_BOUND_MS} milliseconds`}::interval
-        or exists (${queuedRecoveryRunsOf(sql`${issueRecoveryActions.companyId}`, sql`${issueRecoveryActions.returnOwnerAgentId}`)}))`,
-    )!;
-    const heldWakeCondition = and(
-      or(...HELD_RECOVERY_WAKE_KEYS.map(key => sql`${issueRecoveryActions.evidence} #>> array[${key}::text, 'wake'] = 'pending'`)),
-      sql`exists (${queuedRecoveryRunsOf(sql`${issues.companyId}`, sql`${issues.assigneeAgentId}`)})`,
-    )!;
+    // Recent, or waiting its turn behind the agent's queued recovery runs.
+    const pendingContinuationCondition = pendingContinuationConditionSql(at);
+    const heldWakeCondition = heldRecoveryWakeConditionSql();
     const [activeRuns, latestRuns, wakes, issueFlags, nativePending, goals, interactions, approvalRows,
       blockerSummaryRows, childRows, actionMap, agentRows, companyRows, blockActivity, interruptions,
       savedWorkRows, resolvedRecoveryWakes] = await Promise.all([

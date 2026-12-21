@@ -24,6 +24,10 @@ const externalDatabaseUrl = process.env.PAPERCLIP_TASK_REPOSITORIES_TEST_DATABAS
 if (externalDatabaseUrl && new URL(externalDatabaseUrl).pathname !== "/remote_workspace_repositories_test") {
   throw new Error("Remote repository tests require the disposable remote_workspace_repositories_test database");
 }
+vi.mock("../services/github-fetch.js", async original => ({
+  ...await original<typeof import("../services/github-fetch.js")>(),
+  ghFetch: async () => new Response(null, { headers: { "content-type": "application/x-git-upload-pack-advertisement" } }),
+}));
 const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("durable task repository receipts", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;

@@ -23,6 +23,10 @@ import { issueService } from "../services/issues.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
+vi.mock("../services/github-fetch.js", async original => ({
+  ...await original<typeof import("../services/github-fetch.js")>(),
+  ghFetch: async () => new Response(null, { headers: { "content-type": "application/x-git-upload-pack-advertisement" } }),
+}));
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("task-owned workspace bindings", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;

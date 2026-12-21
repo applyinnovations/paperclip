@@ -16,6 +16,10 @@ import { taskWorkspaceRoutes } from "../routes/task-workspaces.js";
 import { startEmbeddedPostgresTestDatabase, getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
 import { addPoisonedWorkspaceHistory, addReadyWorkspaceHistoryRepository, createWorkspacePreparationHistoryFixture } from "./helpers/workspace-preparation-history-fixture.js";
 
+vi.mock("../services/github-fetch.js", async original => ({
+  ...await original<typeof import("../services/github-fetch.js")>(),
+  ghFetch: async () => new Response(null, { headers: { "content-type": "application/x-git-upload-pack-advertisement" } }),
+}));
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("filesystem history is not execution authority", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
