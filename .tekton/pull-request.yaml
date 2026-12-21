@@ -58,12 +58,47 @@ spec:
         # (sized from a 14.7 GiB peak to 4 Dec, APP-2954) a pod requested
         # 16.51 GiB and a second run sat in ExceededResourceQuota.
         # The 24Gi limit keeps headroom for upstream checkpoint PRs.
-        # Two CPUs: on one, a checkpoint PR's tests starved on a busy node and
-        # hit vitest's 5 s test timeout (test-affected-x7n68, APP-2924).
+        #
+        # CPU (APP-8233). The pod's CPU request is what counts: the scheduler
+        # and ResourceQuota/ci-non-release-headroom (12 CPU for all ci-check
+        # and ci-nightly pods) add up every step container, and kubelet gives
+        # the pod cgroup a CPU weight equal to that sum. Steps run one at a
+        # time, and a step that waits uses no CPU, so the active step gets
+        # the weight of the whole pod. With nix-v1's defaults the helper steps
+        # below reserved 1.5 CPU for the whole run (about 20 minutes) but
+        # each runs for seconds. The pod requested 3560m, so two runs took
+        # 7.12 of the 12 CPU, and test-affected-pzbzp (PR #508) waited
+        # 10 minutes in ExceededResourceQuota with CPU the only resource over.
+        # Now the helpers request 10m each (the ci-default-requests default).
+        # stepSpecs merge into nix-v1's step, so their memory requests and
+        # limits do not change. run requests 2500m, so the pod requests 2630m
+        # (2500m + 13 x 10m). This is above the top of typical use (Mimir,
+        # 7 days to 21 Dec 2026: per-pod p99 of 1 to 2.5 cores for most runs)
+        # and above the 2.5 CPU pod (run 2 + clone 500m) that completed
+        # checkpoint PRs after APP-2924. A 1.5 CPU pod (run 1 + clone 500m)
+        # starved there and hit vitest's 5 s test timeout (test-affected-x7n68).
+        # Two runs now take 5.26 CPU. There is no CPU limit (nix-v1 sets none),
+        # so a cold Nix build still bursts to 6-7 cores when the node has room.
+        # A name here must be a step of nix-v1, or Tekton fails the TaskRun
+        # ("invalid StepOverride: No Step named ...").
         - name: run
           computeResources:
-            requests: { cpu: "2", memory: 11Gi }
+            requests: { cpu: 2500m, memory: 11Gi }
             limits: { memory: 24Gi }
+        - name: clone
+          computeResources: { requests: { cpu: 10m } }
+        - name: resolve-locked-inputs
+          computeResources: { requests: { cpu: 10m } }
+        - name: clone-locked-inputs
+          computeResources: { requests: { cpu: 10m } }
+        - name: restore-cache
+          computeResources: { requests: { cpu: 10m } }
+        - name: stage-image
+          computeResources: { requests: { cpu: 10m } }
+        - name: upload-cache
+          computeResources: { requests: { cpu: 10m } }
+        - name: save-cache
+          computeResources: { requests: { cpu: 10m } }
   # Tekton gave checks a 60m TaskRun timeout when it was omitted. That
   # stopped test-affected-2fpvk during passing tests. The TaskRun clock
   # includes time spent Pending, so give it the existing pipeline budget
