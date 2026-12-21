@@ -3,7 +3,7 @@ import { runsHiddenFromSupportSession, withoutAgentErrorForSupportSession, witho
 import { comparePriorityItems, decisionPrioritizationService } from "./decision-prioritization.js";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
 import { shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert, shouldInvalidateAttentionSummaryForLiveEvent } from "./attention-live-invalidation.js";
-import { ATTENTION_BUDGET_WARNING_PERCENT, hasUnresolvedUpstreamTerminalBlocker, readRunIssueId, reachableManager, requiresReviewAttention, terminalBlockerIsStranded, terminalBlockerRequiresAttention, loadTerminalBlockerAutoWakeStates, loadTerminalBlockerRouting, terminalBlockerAutoWakeWhyNow, terminalBlockerAutoWakeHoldsCard } from "./attention-source-eligibility.js";
+import { ATTENTION_BUDGET_WARNING_PERCENT, blockedOwnerCollapsesOntoRoot, readRunIssueId, reachableManager, requiresReviewAttention, terminalBlockerIsStranded, terminalBlockerRequiresAttention, loadTerminalBlockerAutoWakeStates, loadTerminalBlockerRouting, terminalBlockerAutoWakeWhyNow, terminalBlockerAutoWakeHoldsCard } from "./attention-source-eligibility.js";
 import { buildUnavailableOwnerNextAction } from "./recovery/paused-owner-delegate.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { Param, SQL, StringChunk, and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
@@ -1980,7 +1980,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             descriptor
             && humanOwnerMatches
             && isProspectiveBlockedTransition(issue)
-            && !hasUnresolvedUpstreamTerminalBlocker(issue.id, blockerAttention)
+            && !blockedOwnerCollapsesOntoRoot(issue.id, blockerAttention, (rootId) => getExecutionIssue(rootId) !== null)
           ) {
             const issueSummary = countsOnly ? null : getExecutionIssue(issue.id);
             const ownerDedupKey = `blocked-owner:${issue.id}:${issue.blockedTransitionAt.toISOString()}`;

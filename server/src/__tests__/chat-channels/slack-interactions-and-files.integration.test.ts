@@ -302,7 +302,10 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     const transactions = vi.spyOn(db, "transaction");
     try {
       expect(await resolveConnectorAssignments(db, binding)).toEqual(assignments);
-      expect(transactions).toHaveBeenCalledTimes(2);
+      // Fork (app-5375-capture-run-identity-lock-free-fast-path): a non-steered
+      // run identity capture reads without a transaction, leaving only the
+      // Slack authority transaction.
+      expect(transactions).toHaveBeenCalledTimes(1);
     } finally { transactions.mockRestore(); }
 
     await expect(resolveSlackTaskAuthority(db, binding)).resolves.toMatchObject({ conversation: null, userId: "owner-user", slackUserId: "UROUTINE" });

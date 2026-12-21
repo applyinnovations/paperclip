@@ -14,3 +14,12 @@ Changes:
 - Added regression tests in `server/src/__tests__/run-identity.test.ts`, `server/src/__tests__/run-identity-projections.test.ts`, and `server/src/__tests__/github-operation-credentials.test.ts` verifying lock-free execution (including under concurrent `FOR UPDATE` locks on `issues` and `heartbeat_runs`), bounded projection sizes on both fast and slow paths, and atomic steering reconciliation. No schema migration.
 
 Checkpoint `1aadbd1962a8`: `resolveRequestRunIdentity` now goes through upstream's `captureRunIdentityWithRetry`. When steering is pending there is one extra non-locking read before the locked path.
+
+## Footprint
+
+| File | Kind | What |
+| --- | --- | --- |
+| `server/src/services/run-identity.ts` | upstream | `captureRunIdentityFastPath` plus the shared select/where helpers; `captureRunIdentityForPurpose` tries the fast path before `captureRunIdentityLocked` |
+| `server/src/__tests__/run-identity.test.ts`, `server/src/__tests__/run-identity-projections.test.ts`, `server/src/__tests__/github-operation-credentials.test.ts` | regression tests | Lock-free capture, bounded projections, steering reconciliation |
+| `server/src/__tests__/connection-intents-service.test.ts` | upstream test file | The two probe-scope tests counted identity captures by the `issues` `for no key update` lock; they now count the lock-free `heartbeat_runs left join run_identity_contexts` read, with the same expected counts |
+| `server/src/__tests__/chat-channels/slack-interactions-and-files.integration.test.ts` | upstream test file | The routine Slack assignment test counts one `db.transaction` per resolve (the Slack authority transaction) instead of two, since the non-steered identity capture no longer opens one |

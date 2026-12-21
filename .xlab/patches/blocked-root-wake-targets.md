@@ -39,3 +39,9 @@ discovery and API search now render the input schema so that this transform
 cannot break the tool catalog. The issue detail fixture includes both
 `hasWakeTarget` and `wakeTargetKind`. The CI test map covers the catalog
 and the exact response when the corresponding sources change.
+
+## Footprint
+
+| File | Kind | What |
+| --- | --- | --- |
+| `server/src/__tests__/issue-blocker-attention.test.ts` | upstream test file | The single-query BFS parity test passes roots that carry `unblockDescriptor` and `monitorNextCheckAt`, as attention callers do, so `readBlockedRootWakeTargetKinds` adds no read and the fast path stays one SQL query |

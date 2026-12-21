@@ -303,6 +303,22 @@ export function hasUnresolvedUpstreamTerminalBlocker(
   return Boolean(attention?.terminalBlockerIssueId && attention.terminalBlockerIssueId !== issueId);
 }
 
+/**
+ * Whether a human-owned `blocked-owner:` card collapses onto its upstream root
+ * card (APP-5695). Only a stranded root the viewer can read has a root card;
+ * behind a live blocking tree or a root the viewer cannot read, the owner
+ * keeps their own card (a private blocker stays redacted on it).
+ */
+export function blockedOwnerCollapsesOntoRoot<T extends { state?: string; blockingTreeLive?: boolean; terminalBlockerIssueId?: string | null }>(
+  issueId: string,
+  attention: T | null | undefined,
+  rootReadable: (rootIssueId: string) => boolean,
+) {
+  return hasUnresolvedUpstreamTerminalBlocker(issueId, attention)
+    && terminalBlockerIsStranded(attention)
+    && rootReadable(attention.terminalBlockerIssueId!);
+}
+
 /** Activity action recorded when a stranded terminal blocker is escalated to the owner's manager (APP-2066). */
 export const TERMINAL_BLOCKER_MANAGER_ESCALATION_ACTION = "issue.terminal_blocker_manager_escalation";
 /** Default SLA before an unresolved manager-escalated terminal blocker surfaces to the board (APP-5695). */

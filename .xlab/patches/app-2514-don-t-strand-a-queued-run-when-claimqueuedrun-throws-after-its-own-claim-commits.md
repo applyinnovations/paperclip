@@ -18,3 +18,7 @@ The fix is a bug fix in upstream code (layer 2), not a feature. The guarded step
 ## Checkpoint `f91e05406d0c` (APP-1766)
 
 Upstream left the three post-commit steps of `claimQueuedRun` as they were, so the wrapper applies unchanged. Only the `crash-points` import line conflicted, and it now also keeps upstream's added imports. The regression case sits after upstream's new claim-batch and shutdown-admission tests.
+
+## Checkpoint `1aadbd1962a8`
+
+Upstream now claims the wake request and binds the issue execution lock inside the claim transaction (`wakeupAlreadyClaimedInTx`, `issueExecutionBoundInClaimTx`), hands each claim the pass's prefetched agent, and dropped the agent lookup from the post-commit execution-lock stamp. The wrapper still guards the remaining post-commit steps unchanged. In `queue.test.ts` the `execution_lock_stamp` case is gone (the claim transaction binds the assignee's lock, so the step no longer runs on that path and has no agent lookup to fail), and the APP-2222 case "still executes runs claimed earlier when a later claim hits a transient DB error" now injects its 40001 through the per-claim budget read instead of `getAgent`.

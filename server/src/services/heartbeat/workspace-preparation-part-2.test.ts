@@ -57,6 +57,14 @@ import { WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS, WorkspaceBusyDeferral } from "./r
 import { withWorkspaceSourceLocks } from "../workspace-source-lock.js";
 import { resolveManagedProjectWorkspaceDir } from "../../home-paths.js";
 
+// Fork (github-app-installation-credentials): a task repository URL request
+// probes GitHub's Git endpoint for read access before saving its receipt
+// (APP-8209). Answer the probe as readable so the test stays offline.
+vi.mock("../github-fetch.js", async original => ({
+  ...await original<typeof import("../github-fetch.js")>(),
+  ghFetch: async () => new Response(null, { headers: { "content-type": "application/x-git-upload-pack-advertisement" } }),
+}));
+
 const execFile = promisify(execFileCallback);
 import {
   configureRemotePersistence,

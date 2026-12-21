@@ -38,6 +38,7 @@ import { legacyControllerClaim } from "../legacy-controller-lease.js";
 import { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { createHeartbeatInstructionWorkingCopy } from "./instruction-working-copy.js";
 import { environmentService } from "../environments.js";
+import { grantTaskAssignment } from "../../__tests__/helpers/task-assignment.js";
 
 // Keep the real contract, session, and runtime-selection transactions. Replace only
 // filesystem materialization and sandbox synchronization at their external boundaries.
@@ -1351,6 +1352,9 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "v21-upgrade-cutover-secret");
     const deployedV21Fingerprint = "sha256:e9b5326c52c9c6831a39ee164858918e27cf6f66eb7766e3c4fa454f271c8445";
     const f = await fixture();
+    // Fork (app-786-deny-task-assignment-without-grant): create_task self-assigns, and an agent
+    // holding neither tasks:assign nor tasks:assign_scope may not assign, even to itself.
+    await grantTaskAssignment(db, f.agent.companyId, f.agent.id);
     await claimPreparation(f);
     f.input.config.codeModeEnabled = true;
     const initial = await selectHeartbeatRuntime(db, f.input);

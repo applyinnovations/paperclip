@@ -1820,10 +1820,13 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     );
     void pendingDoneChildId;
 
+    // Fork (blocked-root-wake-targets): roots carry their descriptor and monitor, as
+    // attention callers do, so the wake-target diagnostics need no extra read.
+    const wakeTargetFields = { unblockDescriptor: null, monitorNextCheckAt: null };
     const roots = [
-      { id: rootDiamondId, companyId, parentId: null, identifier: "PAR-ROOT-1", title: "Diamond root", status: "blocked", executionRunId: null, assigneeAgentId: agentId, assigneeUserId: null },
-      { id: rootPendingDoneId, companyId, parentId: null, identifier: "PAR-ROOT-2", title: "Root blocked by done workspace blockers", status: "blocked", executionRunId: null, assigneeAgentId: agentId, assigneeUserId: null },
-      { id: deepChainIds[0]!, companyId, parentId: null, identifier: "PAR-DEEP-0", title: "Deep node 0", status: "blocked", executionRunId: null, assigneeAgentId: agentId, assigneeUserId: null },
+      { id: rootDiamondId, companyId, parentId: null, identifier: "PAR-ROOT-1", title: "Diamond root", status: "blocked", executionRunId: null, assigneeAgentId: agentId, assigneeUserId: null, ...wakeTargetFields },
+      { id: rootPendingDoneId, companyId, parentId: null, identifier: "PAR-ROOT-2", title: "Root blocked by done workspace blockers", status: "blocked", executionRunId: null, assigneeAgentId: agentId, assigneeUserId: null, ...wakeTargetFields },
+      { id: deepChainIds[0]!, companyId, parentId: null, identifier: "PAR-DEEP-0", title: "Deep node 0", status: "blocked", executionRunId: null, assigneeAgentId: agentId, assigneeUserId: null, ...wakeTargetFields },
     ];
     const preloaded = {
       activeRuns: [{ id: liveRun!.id, companyId, issueId: sharedLeafId, agentId, status: "running", createdAt: t0 }],

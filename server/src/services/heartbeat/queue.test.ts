@@ -1546,8 +1546,10 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
 
   it("still executes runs claimed earlier when a later claim hits a transient DB error", async () => {
     const { company, agent: baseAgent, run } = await fixture("queued");
-    // Issue-less runs keep getAgent out of the post-commit execution-lock stamp,
-    // so the only lookup after the first run commits is the second claim's.
+    // Issue-less runs keep the post-commit execution-lock stamp out of the
+    // pass, so the only budget read after the first run commits is the second
+    // claim's (the pass hands each claim its prefetched agent, so the claim
+    // itself no longer looks the agent up).
     const [first] = await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user", contextSnapshot: {} })
       .where(eq(heartbeatRuns.id, run.id)).returning();
     const [agent] = await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 2 } } })
@@ -1559,11 +1561,12 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       cause: Object.assign(new Error("could not serialize access due to concurrent update"), { code: "40001" }),
     });
     const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(agent);
     // Fail only once the first run is claimed, i.e. while claiming the second.
-    deps.getAgent.mockImplementation(async () => {
+    deps.budgets.getInvocationBlock.mockImplementation(async () => {
       const [row] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, first.id));
       if (row?.status === "running") throw serializationFailure;
-      return agent;
+      return null;
     });
     const logged = vi.spyOn(logger, "error");
     try {
@@ -1649,7 +1652,10 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.executeRun).not.toHaveBeenCalled();
   });
 
-  it.each(["wakeup_claimed", "execution_lock_stamp"] as const)("dispatches a run whose claim committed when the %s step then fails", async (step) => {
+  // The claim transaction binds the issue execution lock for the assignee and
+  // the post-commit execution-lock stamp no longer looks the agent up, so only
+  // the wake-request step still fails after the claim commits on this path.
+  it.each(["wakeup_claimed"] as const)("dispatches a run whose claim committed when the %s step then fails", async (step) => {
     const { run, agent, issue } = await fixture("queued");
     await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user" }).where(eq(heartbeatRuns.id, run.id));
     // Drizzle wraps the driver error, so the SQLSTATE is only on `cause.code`.
@@ -1659,19 +1665,10 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     const deps = callbacks(db);
     const runIsRunning = async () =>
       (await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]?.status === "running";
-    if (step === "wakeup_claimed") {
-      deps.getAgent.mockResolvedValue(agent);
-      deps.setWakeupStatus.mockImplementation(async (_id, status) => {
-        if (status === "claimed") throw serializationFailure;
-      });
-    } else {
-      // The claim reads the agent before it commits; only the lookup for the
-      // post-commit execution-lock stamp sees the run already running.
-      deps.getAgent.mockImplementation(async () => {
-        if (await runIsRunning()) throw serializationFailure;
-        return agent;
-      });
-    }
+    deps.getAgent.mockResolvedValue(agent);
+    deps.setWakeupStatus.mockImplementation(async (_id, status) => {
+      if (status === "claimed") throw serializationFailure;
+    });
     const logged = vi.spyOn(logger, "error");
     try {
       expect(await createHeartbeatQueue(db, deps).startNextQueuedRunForAgent(agent.id))

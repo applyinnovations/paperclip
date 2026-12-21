@@ -100,6 +100,7 @@ import {
 } from "./native-session-resume.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
+import { grantTaskAssignment } from "../../__tests__/helpers/task-assignment.js";
 
 const externalTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_TEST_DATABASE_URL");
 
@@ -2418,6 +2419,9 @@ const recoveryFakeCodex = resolve(
         const followUpId = randomUUID();
         await db.insert(companies).values({ id: companyId, name: "v21 in-flight cutover", issuePrefix: "V21" });
         await db.insert(agents).values({ id: agentId, companyId, name: "Native runner", status: "running", adapterType: "paperclip_runner" });
+        // Fork (app-786-deny-task-assignment-without-grant): create_task self-assigns, and an agent
+        // holding neither tasks:assign nor tasks:assign_scope may not assign, even to itself.
+        await grantTaskAssignment(db, companyId, agentId);
         await db.insert(issues).values({
           id: issueId,
           companyId,

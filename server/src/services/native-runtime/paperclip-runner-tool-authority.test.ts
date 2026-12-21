@@ -30,6 +30,7 @@ import {
   issueWatchdogs,
   issues,
   labels,
+  principalPermissionGrants,
   projectWorkspaces,
   projects,
 } from "@paperclipai/db";
@@ -3423,6 +3424,9 @@ describe("PaperclipRunnerToolAuthority", () => {
       runtimeConfig: {},
       status: "active",
     });
+    // Fork (app-786-deny-task-assignment-without-grant): create_task self-assigns, and an agent
+    // holding neither tasks:assign nor tasks:assign_scope may not assign, even to itself.
+    await grantTaskAssignment(db, scriptCompanyId, scriptAgentId);
     await db.insert(issues).values({
       id: scriptIssueId,
       companyId: scriptCompanyId,
@@ -4033,6 +4037,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       await db.update(issues).set({ executionRunId: null, parentId: null }).where(eq(issues.companyId, scriptCompanyId));
       await db.delete(heartbeatRuns).where(eq(heartbeatRuns.companyId, scriptCompanyId));
       await db.delete(issues).where(eq(issues.companyId, scriptCompanyId));
+      await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, scriptCompanyId));
       await db.delete(agents).where(eq(agents.companyId, scriptCompanyId));
       await db.delete(companies).where(eq(companies.id, scriptCompanyId));
     }

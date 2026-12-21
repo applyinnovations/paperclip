@@ -209,8 +209,10 @@ describeEmbeddedPostgres("connectionIntentService", () => {
       for (const method of item.methods) expect(method).toHaveProperty("management.allowed");
     }
     const count = (pattern: RegExp) => recorder.statements.filter((statement) => pattern.test(statement)).length;
-    // Capturing the run identity locks the task row; one capture serves every probe.
-    expect(count(/from "issues" where .* for no key update/s)).toBe(1);
+    // Fork (app-5375-capture-run-identity-lock-free-fast-path): a run without a pending
+    // steered identity is captured by one lock-free read instead of a task-row lock.
+    // One capture serves every probe.
+    expect(count(/from "heartbeat_runs" left join "run_identity_contexts"/)).toBe(1);
     // Before probes shared their actor reads, this search issued 293 statements.
     expect(recorder.statements.length).toBeLessThan(120);
   });
@@ -222,7 +224,8 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     const scope = createCapabilityProbeScope(actor);
     const resource = (provider: string) => ({ type: "connection_management" as const, companyId: claims.company_id, purpose: "tool" as const,
       provider, operation: "configure" });
-    const identityCaptures = () => recorder.statements.filter((statement) => /from "issues" where .* for no key update/s.test(statement)).length;
+    // Fork (app-5375-capture-run-identity-lock-free-fast-path): count the lock-free capture read.
+    const identityCaptures = () => recorder.statements.filter((statement) => /from "heartbeat_runs" left join "run_identity_contexts"/.test(statement)).length;
     await management.capability(actor, "connections:configure", resource("notion"), { probeScope: scope });
     await management.capability(actor, "connections:configure", resource("linear"), { probeScope: scope });
     expect(identityCaptures()).toBe(1);

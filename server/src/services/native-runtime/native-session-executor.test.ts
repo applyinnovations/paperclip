@@ -1881,7 +1881,9 @@ describe("remote runner launch fingerprint compatibility", () => {
     expect(readTimeouts.get("ssh")).toBe(15_000);
     expect(readTimeouts.get("sandbox")).toBe(2_000);
     expect(monitorTimeouts.get("ssh")).toBe(15_000);
-    expect(monitorTimeouts.get("sandbox")).toBe(10_000);
+    // Fork (app-7831-remote-runner-monitor): sandboxes long-poll the monitor inside the pod
+    // for one 25 s window per exec instead of upstream's 10 s single check.
+    expect(monitorTimeouts.get("sandbox")).toBe(25_000);
   });
 
   it.each(["missing", "broken", "working"] as const)("checks the Node probe before creating launch state (%s)", async runtime => {

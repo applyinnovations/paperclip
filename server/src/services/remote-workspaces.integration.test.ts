@@ -55,6 +55,14 @@ import { executionControlSchedule } from "./execution-control-work.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { createSystemRecovery } from "./system-recovery-state.js";
 
+// Fork (github-app-installation-credentials): a task repository URL request
+// probes GitHub's Git endpoint for read access before saving its receipt
+// (APP-8209). Answer the probe as readable so the test stays offline.
+vi.mock("./github-fetch.js", async original => ({
+  ...await original<typeof import("./github-fetch.js")>(),
+  ghFetch: async () => new Response(null, { headers: { "content-type": "application/x-git-upload-pack-advertisement" } }),
+}));
+
 const exec = promisify(execFile);
 let databaseUrl = process.env.PAPERCLIP_REMOTE_WORKSPACE_TEST_DATABASE_URL;
 if (databaseUrl && !/^remote_workspace_[a-z_]*test$/.test(new URL(databaseUrl).pathname.slice(1))) throw new Error("Disposable workspace database required");
@@ -932,6 +940,21 @@ require('node:module').syncBuiltinESMExports();`);
       const restored = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: nextRun,
         lease: allocated as EnvironmentLease, target: remote });
       expect(await fs.readFile(path.join(restored.remoteRoot, "saved.txt"), "utf8")).toBe("saved before repository request\n");
+      if (state === "needs_repair") {
+        // Fork (github-app-installation-credentials): an unpinned failed URL
+        // request stays dormant while its checkout is absent (APP-8209), so
+        // admission leaves it alone until prepare_repository retries it.
+        const repositories = executionWorkspaceRepositoryService(db);
+        await expect(repositories.prepareForAdmission({ companyId: ids.company, issueId: ids.issue, workspaceId: local.id,
+          cwd: restored.remoteRoot, agentId: ids.agent, runId: nextRun, responsibleUserId: "local-board",
+          remoteTarget: remote, remoteLease: restored.lease })).resolves.toEqual([]);
+        expect(await db.select().from(executionWorkspaceRepositories).where(eq(executionWorkspaceRepositories.id, repository.id)))
+          .toEqual([repository]);
+        await expect(repositories.request({ companyId: ids.company, issueId: ids.issue,
+          actor: { type: "board", source: "local_implicit", userId: "local-board" },
+          request: { repository: { kind: "url", url: repoUrl }, requestKey: "pending-request" } }))
+          .resolves.toMatchObject({ operationId: repository.id, repository: { state: "pending" } });
+      }
       const secondUrl = `${repoUrl}-two`;
       const secondPath = taskRepositoryRelativePath(secondUrl);
       await db.insert(executionWorkspaceRepositories).values({ companyId: ids.company,

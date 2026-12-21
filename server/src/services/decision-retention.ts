@@ -1,5 +1,5 @@
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
-import { hasUnresolvedUpstreamTerminalBlocker, recoveryActionAttentionCondition, requiresReviewAttention, terminalBlockerRequiresAttention, ATTENTION_AGENT_ERROR_STATUS, loadTerminalBlockerAutoWakeStates, loadTerminalBlockerRouting, terminalBlockerAutoWakeHoldsCard } from "./attention-source-eligibility.js";
+import { blockedOwnerCollapsesOntoRoot, recoveryActionAttentionCondition, terminalBlockerIsStranded, requiresReviewAttention, terminalBlockerRequiresAttention, ATTENTION_AGENT_ERROR_STATUS, loadTerminalBlockerAutoWakeStates, loadTerminalBlockerRouting, terminalBlockerAutoWakeHoldsCard } from "./attention-source-eligibility.js";
 import { attentionIssueCondition } from "./issue-visibility.js";
 import { issueService } from "./issues.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
@@ -388,10 +388,12 @@ export function decisionRetentionService(
           const terminalIssueId = attention?.terminalBlockerIssueId ?? source.id;
           const autoWake = (await loadTerminalBlockerAutoWakeStates(database, input.companyId, [terminalIssueId])).get(terminalIssueId);
           const routing = (await loadTerminalBlockerRouting(database, input.companyId, [terminalIssueId])).get(terminalIssueId);
+          const rootReadable = terminalIssueId !== source.id && terminalBlockerIsStranded(attention)
+            && await canReadDecisionSource(database, input.authActor, input.companyId, "blocker_attention", terminalIssueId);
           eligible = Boolean(
             ownsDescriptor
             && isProspectiveBlockedTransition(source)
-            && !hasUnresolvedUpstreamTerminalBlocker(source.id, attention),
+            && !blockedOwnerCollapsesOntoRoot(source.id, attention, () => rootReadable),
           ) || (terminalBlockerRequiresAttention(attention, autoWake, routing) && terminalIssueId === source.id);
         }
         if (!eligible) throw notFound("Attention source not found");
