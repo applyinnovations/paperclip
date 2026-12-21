@@ -7,7 +7,7 @@ import { logger } from "../middleware/logger.js";
 import type { StorageService } from "../storage/types.js";
 import { agentGitHubTokenProfile, createIssueGitRemoteAuthProvider, type GitRemoteAuthProvider } from "./git-credentials.js";
 import { archiveSupersededAliases, expireReconstructableGitWorkspace, gitWorkspaceExpirationBlocker, isGitWorktreeCompactionSafe, type GitExpirationResult } from "./git-workspace-expiration.js";
-import { withWorkspaceSweep, workspaceSweepSkip } from "./workspace-source-lock.js";
+import { inWorkspaceSweep, isWorkspaceSourceBusy, isWorkspaceSourceGateHeld, outsideWorkspaceSourceScope, withWorkspaceSweep, workspaceSweepSkip } from "./workspace-source-lock.js";
 import { withExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
 import { findRegenerableWorkspaceDirs, isLinkedGitWorktree, removeWorkspaceDirsUnderPressure } from "./workspace-compaction.js";
 import { persistWorkspaceWip, type WorkspaceWipReason, type WorkspaceWipResult } from "./workspace-wip-persistence.js";
@@ -98,6 +98,7 @@ export async function readVolumeUsage(target: string): Promise<VolumeUsage> {
 export type WatermarkCandidate = {
   id: string;
   companyId: string;
+  projectId: string | null;
   sourceIssueId: string;
   issueStatus: string;
   issueIdentifier: string | null;
@@ -199,26 +200,47 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
   const evictionBackoff = new Map<string, number>();
   let running = false;
 
-  async function listEvictionCandidates(input: { idleBefore: Date; limit: number }) {
+  async function listEvictionCandidates(input: {
+    idleBefore: Date;
+    limit: number;
+    exclude?: string[];
+    excludeProjects?: string[];
+    onlyProjects?: string[];
+  }) {
     const nowMs = now().getTime();
     for (const [id, until] of evictionBackoff) if (until <= nowMs) evictionBackoff.delete(id);
-    const rows = await listCandidates({ statuses: Object.keys(WATERMARK_EVICTION_STATUS_RANK), idleBefore: input.idleBefore,
-      limit: input.limit, ranked: true, exclude: [...evictionBackoff.keys()] });
+    const exclude = [...new Set([...evictionBackoff.keys(), ...(input.exclude ?? [])])];
+    const rows = await listCandidates({
+      statuses: Object.keys(WATERMARK_EVICTION_STATUS_RANK),
+      idleBefore: input.idleBefore,
+      limit: input.limit,
+      ranked: true,
+      exclude,
+      excludeProjects: input.excludeProjects,
+      onlyProjects: input.onlyProjects,
+    });
     return rows;
   }
 
   async function listCandidates(input: { statuses: string[]; idleBefore: Date | null; limit: number; ranked: boolean; exclude?: string[];
+    excludeProjects?: string[]; onlyProjects?: string[];
     /** Keyset cursor (id order, exclusive). Used by the fair pass, which also lists busy rows. */
     afterId?: string | null; includeBusy?: boolean }) {
     if (input.statuses.length === 0 || input.limit <= 0) return [];
     const exclude = input.exclude?.length
       ? sql`AND NOT (ew.id = ANY(${`{${input.exclude.join(",")}}`}::uuid[]))` : sql``;
+    const excludeProjects = input.excludeProjects?.length
+      ? sql`AND NOT (ew.project_id IS NOT NULL AND (ew.company_id::text || ':' || ew.project_id::text) IN (${sql.join(input.excludeProjects.map(p => sql`${p}`), sql`, `)}))`
+      : sql``;
+    const onlyProjects = input.onlyProjects?.length
+      ? sql`AND ew.project_id IS NOT NULL AND (ew.company_id::text || ':' || ew.project_id::text) IN (${sql.join(input.onlyProjects.map(p => sql`${p}`), sql`, `)})`
+      : sql``;
     const statusList = sql.join(input.statuses.map(status => sql`${status}`), sql`, `);
     const rank = sql.raw(`CASE i.status ${Object.entries(WATERMARK_EVICTION_STATUS_RANK)
       .map(([status, value]) => `WHEN '${status}' THEN ${value}`).join(" ")} ELSE 9 END`);
-    const rows = await db.execute<{ id: string; company_id: string; source_issue_id: string; issue_status: string;
+    const rows = await db.execute<{ id: string; company_id: string; project_id: string | null; source_issue_id: string; issue_status: string;
       identifier: string | null; assignee_agent_id: string | null; busy: boolean; last_activity_at: string | Date }>(sql`
-      SELECT ew.id, ew.company_id, ew.source_issue_id, i.status AS issue_status, i.identifier, i.assignee_agent_id,
+      SELECT ew.id, ew.company_id, ew.project_id, ew.source_issue_id, i.status AS issue_status, i.identifier, i.assignee_agent_id,
         EXISTS (SELECT 1 FROM heartbeat_runs r WHERE r.company_id = ew.company_id
           AND r.id IN (i.checkout_run_id, i.execution_run_id) AND r.status IN ('queued', 'running')) AS busy,
         greatest(ew.updated_at, ew.last_used_at, i.updated_at,
@@ -240,10 +262,12 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
         ${input.idleBefore ? sql`AND greatest(ew.updated_at, ew.last_used_at, i.updated_at) <= ${input.idleBefore.toISOString()}::timestamptz` : sql``}
         ${input.afterId ? sql`AND ew.id > ${input.afterId}::uuid` : sql``}
         ${exclude}
+        ${excludeProjects}
+        ${onlyProjects}
       ORDER BY ${input.afterId !== undefined ? sql`ew.id ASC` : sql`${input.ranked ? sql`${rank}, ` : sql``}last_activity_at ASC, ew.id ASC`}
       LIMIT ${input.limit}`);
     return rows.map((row): WatermarkCandidate => ({
-      id: row.id, companyId: row.company_id, sourceIssueId: row.source_issue_id, issueStatus: row.issue_status,
+      id: row.id, companyId: row.company_id, projectId: row.project_id, sourceIssueId: row.source_issue_id, issueStatus: row.issue_status,
       issueIdentifier: row.identifier, assigneeAgentId: row.assignee_agent_id, lastActivityAt: new Date(row.last_activity_at),
       busy: row.busy === true,
     }));
@@ -272,6 +296,16 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
     signal?: AbortSignal, onSkip?: (reason: string) => void): Promise<WorkspaceWipResult | null> {
     const snapshot = await loadWorkspace(candidate.id);
     if (!snapshot?.cwd || !snapshot.repoUrl || !snapshot.branchName) return null;
+    // Fast-path before spawning git status across large worktrees when the
+    // workspace's project or issue source lock is already contended.
+    if (inWorkspaceSweep() && isWorkspaceSourceBusy(db, {
+      companyId: snapshot.companyId,
+      projectIds: snapshot.projectId ? [snapshot.projectId] : [],
+      issueIds: snapshot.sourceIssueId ? [snapshot.sourceIssueId] : [],
+    })) {
+      onSkip?.("workspace_source_busy");
+      return null;
+    }
     if (!await fs.lstat(snapshot.cwd).then(stat => stat.isDirectory(), () => false)) return null;
     // Never let git walk up into a parent managed checkout when the worktree's own .git entry is missing.
     if (!await fs.lstat(path.join(snapshot.cwd, ".git")).then(stat => stat.isFile() || stat.isDirectory(), () => false)) return null;
@@ -326,7 +360,14 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
     let skipped: string | undefined;
     const wip = await persistCandidateWip(candidate, reason, idleCutoff, signal, reason => { skipped = reason; });
     if (skipped) {
+      const retryMs = TRANSIENT_EVICTION_SKIPS.has(skipped) ? PRESSURE_RETRY_MS : EVICTION_RETRY_MS;
+      if (evictionBackoff.size >= WIP_CACHE_LIMIT) evictionBackoff.delete(evictionBackoff.keys().next().value!);
+      evictionBackoff.set(candidate.id, now().getTime() + retryMs);
       result.skipped[skipped] = (result.skipped[skipped] ?? 0) + 1;
+      logger.info({ event: "execution_workspace.disk_watermark_eviction", executionWorkspaceId: candidate.id,
+        companyId: candidate.companyId, issueId: candidate.sourceIssueId, issueStatus: candidate.issueStatus, reason,
+        dryRun: config.dryRun, wipOutcome: wip?.outcome ?? null, candidate: false, expired: false, reclaimedBytes: 0,
+        candidateBytes: 0, baseExpired: false, skipReason: skipped, restorePoint: false }, "Worktree eviction inspected");
       return { expired: false, skipReason: skipped, wip };
     }
     if (wip && !["already_on_remote", "pushed", "pushed_wip_branch"].includes(wip.outcome)) result.wipSkipped += 1;
@@ -390,6 +431,9 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
    */
   async function runPass(result: WorktreeDiskWatermarkSweepResult, signal?: AbortSignal) {
     let budget = config.maxWipPerSweep;
+    let busySkips = 0;
+    const maxBusySkips = Math.max(config.maxWipPerSweep * 10, 100);
+    const busyProjects = new Set<string>();
     for (;;) {
       const page = await listCandidates({ statuses: WIP_STATUSES, idleBefore: null, limit: PASS_PAGE_SIZE, ranked: false,
         afterId: cursor, includeBusy: true });
@@ -418,28 +462,55 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
         const evictDue = !entry.evictDone && evictAt <= nowMs;
         const wipDue = !entry.wipDone && wipAt <= nowMs;
         if (evictDue || wipDue) {
-          if (budget <= 0) {
+          if (budget <= 0 || busySkips >= maxBusySkips) {
             // Continue from this row on the next run.
             remember(candidate.id, entry);
             return false;
           }
-          budget -= 1;
+          const projectKey = candidate.projectId ? `${candidate.companyId}:${candidate.projectId}` : null;
+          if (projectKey && busyProjects.has(projectKey)) {
+            busySkips += 1;
+            entry.retryAt = nowMs + PRESSURE_RETRY_MS;
+            noteDeadline(entry.retryAt);
+            remember(candidate.id, entry);
+            cursor = candidate.id;
+            continue;
+          }
           entry.retryAt = null;
+          let transientBusy = false;
           if (evictDue) {
             const outcome = await evict(candidate, "idle_eviction", new Date(nowMs - config.idleEvictionMs), result, signal);
             if (outcome.wip) entry.wipDone ||= SETTLED_WIP_OUTCOMES.has(outcome.wip.outcome);
             if (outcome.expired || outcome.skipReason === "superseded_alias_archived") { entry.evictDone = true; entry.wipDone = true; }
-            else entry.retryAt = nowMs + (TRANSIENT_EVICTION_SKIPS.has(outcome.skipReason ?? "") ? PRESSURE_RETRY_MS : EVICTION_RETRY_MS);
+            else {
+              transientBusy = outcome.skipReason === "workspace_source_busy";
+              entry.retryAt = nowMs + (TRANSIENT_EVICTION_SKIPS.has(outcome.skipReason ?? "") ? PRESSURE_RETRY_MS : EVICTION_RETRY_MS);
+            }
           } else {
+            let wipSkipped: string | undefined;
             const wip = await persistCandidateWip(candidate, candidate.issueStatus === "blocked" ? "blocked" : "run_ended",
-              new Date(nowMs - config.wipGraceMs), signal);
-            if (wip && ["pushed", "pushed_wip_branch"].includes(wip.outcome)) result.wipPersisted += 1;
-            else if (wip && wip.outcome !== "already_on_remote") result.wipSkipped += 1;
-            if (wip && SETTLED_WIP_OUTCOMES.has(wip.outcome)) entry.wipDone = true;
-            // No result: not inspectable now (lease, finalization, missing tree) or failed.
-            else entry.retryAt = nowMs + WATERMARK_RETRY_MS;
+              new Date(nowMs - config.wipGraceMs), signal, reason => { wipSkipped = reason; });
+            if (wipSkipped) {
+              transientBusy = wipSkipped === "workspace_source_busy";
+              result.skipped[wipSkipped] = (result.skipped[wipSkipped] ?? 0) + 1;
+              entry.retryAt = nowMs + (TRANSIENT_EVICTION_SKIPS.has(wipSkipped) ? PRESSURE_RETRY_MS : WATERMARK_RETRY_MS);
+            } else {
+              if (wip && ["pushed", "pushed_wip_branch"].includes(wip.outcome)) result.wipPersisted += 1;
+              else if (wip && wip.outcome !== "already_on_remote") result.wipSkipped += 1;
+              if (wip && SETTLED_WIP_OUTCOMES.has(wip.outcome)) entry.wipDone = true;
+              // No result: not inspectable now (lease, finalization, missing tree) or failed.
+              else entry.retryAt = nowMs + WATERMARK_RETRY_MS;
+            }
           }
-          result.passProcessed += 1;
+          if (transientBusy) {
+            busySkips += 1;
+            if (projectKey && isWorkspaceSourceBusy(db, { companyId: candidate.companyId, projectIds: [candidate.projectId!] })) {
+              busyProjects.add(projectKey);
+            }
+          } else {
+            budget -= 1;
+            result.passProcessed += 1;
+          }
         }
         if (entry.retryAt !== null) noteDeadline(entry.retryAt);
         if (!entry.wipDone) noteDeadline(wipAt);
@@ -487,7 +558,9 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
         // Reclaim disposable/settled non-worktree artifacts before git worktree eviction,
         // freeing space/inodes without creating lockfiles so ENOSPC cannot deadlock eviction.
         if (deps.reclaimUnderPressure && result.usageBefore) {
-          result.pressureReclaimed = await deps.reclaimUnderPressure({ usage: result.usageBefore, signal }).catch((error: unknown) => {
+          result.pressureReclaimed = await withWorkspaceSweep(() =>
+            deps.reclaimUnderPressure!({ usage: result.usageBefore!, signal }),
+          ).catch((error: unknown) => {
             signal?.throwIfAborted();
             logger.warn({ err: error }, "disk pressure disposable artifact reclamation failed");
             return null;
@@ -496,7 +569,7 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
         if (deps.retryCleanupFailed) cleanupDueAt = startMs;
       }
       if (deps.retryCleanupFailed && cleanupDueAt !== null && cleanupDueAt <= startMs) {
-        const retried = await deps.retryCleanupFailed(10, signal).catch((error: unknown) => {
+        const retried = await withWorkspaceSweep(() => deps.retryCleanupFailed!(10, signal)).catch((error: unknown) => {
           signal?.throwIfAborted();
           logger.warn({ err: error }, "cleanup_failed workspace retry failed");
           return null;
@@ -516,19 +589,96 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
         let usage = (result.pressureReclaimed?.reclaimedBytes ?? 0) > 0
           ? ((await measure()) ?? result.usageBefore)
           : result.usageBefore;
-        const candidates = usage && usage.usedPercent < config.lowWaterPercent
-          ? []
-          : await listEvictionCandidates({ idleBefore: idleCutoff, limit: config.maxEvictionsPerSweep });
-        for (const candidate of candidates) {
-          signal?.throwIfAborted();
-          if (usage && usage.usedPercent < config.lowWaterPercent) break;
-          await evict(candidate, "watermark_eviction", idleCutoff, result, signal);
-          usage = (await measure()) ?? usage;
+        let nonBusyInspected = 0;
+        let busySkips = 0;
+        const maxBusySkips = Math.max(config.maxEvictionsPerSweep * 4, 200);
+        const seenIds = new Set<string>();
+        const busyProjects = new Set<string>();
+        const busyProjectProbeIds = new Map<string, string[]>();
+        const busyProjectsWithInProcessGate = new Set<string>();
+
+        const runPressurePass = async (onlyProjects?: Set<string>) => withWorkspaceSweep(async () => {
+          while (
+            nonBusyInspected < config.maxEvictionsPerSweep
+            && busySkips < maxBusySkips
+            && !(usage && usage.usedPercent < config.lowWaterPercent)
+          ) {
+            const activeOnlyProjects = onlyProjects ? [...onlyProjects].filter(p => !busyProjects.has(p)) : undefined;
+            if (onlyProjects && activeOnlyProjects!.length === 0) break;
+            const remaining = config.maxEvictionsPerSweep - nonBusyInspected;
+            const candidates = await listEvictionCandidates({
+              idleBefore: idleCutoff,
+              limit: Math.max(1, remaining),
+              exclude: [...seenIds],
+              ...(activeOnlyProjects ? { onlyProjects: activeOnlyProjects } : { excludeProjects: [...busyProjects] }),
+            });
+            if (candidates.length === 0) break;
+            let progressed = false;
+            for (const candidate of candidates) {
+              signal?.throwIfAborted();
+              if (
+                (usage && usage.usedPercent < config.lowWaterPercent)
+                || nonBusyInspected >= config.maxEvictionsPerSweep
+                || busySkips >= maxBusySkips
+              ) break;
+              const projectKey = candidate.projectId ? `${candidate.companyId}:${candidate.projectId}` : null;
+              if (projectKey && busyProjects.has(projectKey)) continue;
+              seenIds.add(candidate.id);
+              progressed = true;
+              const outcome = await evict(candidate, "watermark_eviction", idleCutoff, result, signal);
+              if (outcome.skipReason === "workspace_source_busy") {
+                busySkips += 1;
+                if (projectKey && isWorkspaceSourceBusy(db, { companyId: candidate.companyId, projectIds: [candidate.projectId!] })) {
+                  busyProjects.add(projectKey);
+                  const probes = busyProjectProbeIds.get(projectKey) ?? [];
+                  probes.push(candidate.id);
+                  busyProjectProbeIds.set(projectKey, probes);
+                  if (isWorkspaceSourceGateHeld(db, { companyId: candidate.companyId, projectIds: [candidate.projectId!] })) {
+                    busyProjectsWithInProcessGate.add(projectKey);
+                  }
+                }
+              } else {
+                nonBusyInspected += 1;
+                usage = (await measure()) ?? usage;
+              }
+            }
+            if (!progressed) break;
+          }
+        });
+
+        if (!(usage && usage.usedPercent < config.lowWaterPercent)) {
+          await runPressurePass();
+          if (
+            busyProjects.size > 0
+            && nonBusyInspected < config.maxEvictionsPerSweep
+            && busySkips < maxBusySkips
+            && !(usage && usage.usedPercent < config.lowWaterPercent)
+          ) {
+            const retryableProjects = new Set<string>();
+            for (const projectKey of busyProjects) {
+              const [companyId, projectId] = projectKey.split(":");
+              if (!companyId || !projectId) continue;
+              if (isWorkspaceSourceGateHeld(db, { companyId, projectIds: [projectId] })) continue;
+              if (nonBusyInspected > 0 || busyProjectsWithInProcessGate.has(projectKey)) {
+                retryableProjects.add(projectKey);
+              }
+            }
+            if (retryableProjects.size > 0) {
+              for (const projectKey of retryableProjects) {
+                busyProjects.delete(projectKey);
+                for (const probeId of busyProjectProbeIds.get(projectKey) ?? []) {
+                  seenIds.delete(probeId);
+                  evictionBackoff.delete(probeId);
+                }
+              }
+              await runPressurePass(retryableProjects);
+            }
+          }
         }
         if (usage && usage.usedPercent >= config.highWaterPercent) {
           // The volume is still over the mark: that obligation stays until it is not.
           pressureRetryAt = now().getTime() + PRESSURE_RETRY_MS;
-          if (candidates.length === 0) {
+          if (nonBusyInspected === 0 && busySkips === 0) {
             logger.warn({ event: "execution_workspace.disk_watermark_exhausted", usage, path: config.path },
               "volume is above the high-water mark and no idle worktree can be evicted");
           }
@@ -543,7 +693,7 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
           cursor = null;
         }
         nextPassAt = null;
-        if (await runPass(result, signal)) {
+        if (await withWorkspaceSweep(() => runPass(result, signal))) {
           result.passComplete = true;
           passActive = false;
           nextPassAt = passDeadline;
@@ -558,7 +708,7 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
   }
 
   return {
-    sweep: (signal?: AbortSignal) => withWorkspaceSweep(() => sweep(signal)),
+    sweep: (signal?: AbortSignal) => outsideWorkspaceSourceScope(() => sweep(signal)),
     listCandidates,
     /** A producer changed a workspace or issue: inspect the table again (fairly, from the start). */
     workChanged() {

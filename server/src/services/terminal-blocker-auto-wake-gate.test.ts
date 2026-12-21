@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   decideTerminalBlockerAutoWake,
+  DEFAULT_BLOCKER_MANAGER_ESCALATION_SLA_MS,
+  hasUnresolvedUpstreamTerminalBlocker,
+  resolveBlockerManagerEscalationSlaMs,
   TERMINAL_BLOCKER_AUTO_WAKE,
   terminalBlockerAutoWakeHoldsCard,
   terminalBlockerAutoWakeWhyNow,
+  terminalBlockerManagerEscalationSlaExpired,
   terminalBlockerRequiresAttention,
   terminalBlockerRoutesToBoard,
   type TerminalBlockerAutoWakeFacts,
@@ -112,5 +116,58 @@ describe("terminal blocker routing", () => {
     expect(terminalBlockerRoutesToBoard(routing)).toBe(board);
     const exhausted = decideTerminalBlockerAutoWake(facts({ attempts: TERMINAL_BLOCKER_AUTO_WAKE.maxAttempts }), NOW);
     expect(terminalBlockerRequiresAttention(stranded, exhausted, routing)).toBe(board);
+  });
+
+  // APP-5695: bounded manager-escalation SLA and upstream terminal-blocker collapse.
+  it("parses PAPERCLIP_BLOCKER_MANAGER_ESCALATION_SLA_MS and falls back to 24h on invalid values", () => {
+    expect(DEFAULT_BLOCKER_MANAGER_ESCALATION_SLA_MS).toBe(24 * 60 * 60 * 1000);
+    expect(resolveBlockerManagerEscalationSlaMs({})).toBe(DEFAULT_BLOCKER_MANAGER_ESCALATION_SLA_MS);
+    expect(resolveBlockerManagerEscalationSlaMs({ PAPERCLIP_BLOCKER_MANAGER_ESCALATION_SLA_MS: "0" })).toBe(DEFAULT_BLOCKER_MANAGER_ESCALATION_SLA_MS);
+    expect(resolveBlockerManagerEscalationSlaMs({ PAPERCLIP_BLOCKER_MANAGER_ESCALATION_SLA_MS: "-1000" })).toBe(DEFAULT_BLOCKER_MANAGER_ESCALATION_SLA_MS);
+    expect(resolveBlockerManagerEscalationSlaMs({ PAPERCLIP_BLOCKER_MANAGER_ESCALATION_SLA_MS: "not-a-number" })).toBe(DEFAULT_BLOCKER_MANAGER_ESCALATION_SLA_MS);
+    expect(resolveBlockerManagerEscalationSlaMs({ PAPERCLIP_BLOCKER_MANAGER_ESCALATION_SLA_MS: "3600000" })).toBe(3_600_000);
+  });
+
+  it("holds manager-escalated blockers during the SLA window and surfaces once expired without live work", () => {
+    const HOUR = 60 * MINUTE;
+    const exhausted = decideTerminalBlockerAutoWake(facts({ attempts: TERMINAL_BLOCKER_AUTO_WAKE.maxAttempts }), NOW);
+    const withinSla = route({
+      managerAgentId: managerId,
+      managerEscalation: { escalatedAt: NOW - 23 * HOUR, active: false, managerAgentName: "CTO" },
+    });
+    expect(terminalBlockerManagerEscalationSlaExpired(withinSla, NOW)).toBe(false);
+    expect(terminalBlockerRoutesToBoard(withinSla, NOW)).toBe(false);
+    expect(terminalBlockerRequiresAttention(stranded, exhausted, withinSla, NOW)).toBe(false);
+
+    const expiredActive = route({
+      managerAgentId: managerId,
+      managerEscalation: { escalatedAt: NOW - 25 * HOUR, active: true, managerAgentName: "CTO" },
+    });
+    expect(terminalBlockerManagerEscalationSlaExpired(expiredActive, NOW)).toBe(false);
+    expect(terminalBlockerRoutesToBoard(expiredActive, NOW)).toBe(false);
+
+    const expiredIdle = route({
+      managerAgentId: managerId,
+      managerEscalation: { escalatedAt: NOW - 25 * HOUR, active: false, managerAgentName: "CTO" },
+    });
+    expect(terminalBlockerManagerEscalationSlaExpired(expiredIdle, NOW)).toBe(true);
+    expect(terminalBlockerRoutesToBoard(expiredIdle, NOW)).toBe(true);
+    expect(terminalBlockerRequiresAttention(stranded, exhausted, expiredIdle, NOW)).toBe(true);
+    expect(terminalBlockerAutoWakeWhyNow(exhausted, expiredIdle, NOW))
+      .toBe("Manager escalation (CTO) unresolved for 25h.");
+
+    const expiredMultiDay = route({
+      managerAgentId: managerId,
+      managerEscalation: { escalatedAt: NOW - 49 * HOUR, active: false, managerAgentName: "CTO" },
+    });
+    expect(terminalBlockerAutoWakeWhyNow(exhausted, expiredMultiDay, NOW))
+      .toBe("Manager escalation (CTO) unresolved for 2d 1h.");
+  });
+
+  it("identifies unresolved upstream terminal blockers distinct from the issue itself", () => {
+    expect(hasUnresolvedUpstreamTerminalBlocker("issue-1", null)).toBe(false);
+    expect(hasUnresolvedUpstreamTerminalBlocker("issue-1", { terminalBlockerIssueId: null })).toBe(false);
+    expect(hasUnresolvedUpstreamTerminalBlocker("issue-1", { terminalBlockerIssueId: "issue-1" })).toBe(false);
+    expect(hasUnresolvedUpstreamTerminalBlocker("issue-1", { terminalBlockerIssueId: "root-1" })).toBe(true);
   });
 });

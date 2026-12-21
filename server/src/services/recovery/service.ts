@@ -137,11 +137,12 @@ import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
 import {
   isStrandedHoldAutoContinuableOwner,
-  STRANDED_CONTINUATION_MAX_AGE_MS,
   STRANDED_KIND,
+  strandedContinuationMaxAgeMs,
   strandedRunCauseIsTemporary,
   type StrandedHoldRun,
 } from "./stranded-hold-continuation.js";
+import { heldRecoveryWakePendingSql, livePendingContinuationSql } from "./pending-continuation-path.js";
 import {
   buildStrandedRuntimeRecoveryNextAction,
   classifyStrandedRuntimeFailure,
@@ -250,6 +251,7 @@ import { getExecutionBlocker } from "../execution-blocker.js";
 import { readWorkspaceProviderFailure, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
+import { autoHealResolvedDependencyBlockedIssue } from "./resolved-dependency-auto-heal.js";
 import {
   buildUnavailableOwnerNoticeSeed,
   resolveUnavailableOwnerDelegate,
@@ -663,7 +665,10 @@ function assignedWorkSweepOwnsFailedRun(
 ) {
   return Boolean(latestRun && (issue.status === "todo" || issue.status === "in_progress") && !issue.assigneeUserId
     && issue.assigneeAgentId === agentId && latestRun.agentId === agentId
-    && Date.now() - (latestRun.finishedAt ?? latestRun.createdAt).getTime() <= STRANDED_CONTINUATION_MAX_AGE_MS
+    // The same bound as the stranded hold: a setup failure before provider
+    // work stays the sweep's for as long as it continues blocks at all.
+    && Date.now() - (latestRun.finishedAt ?? latestRun.createdAt).getTime()
+      <= strandedContinuationMaxAgeMs({ errorCode: latestRun.errorCode, resultJson: latestRun.resultJson })
     && canContinueRecoveryRunAutomatically({ status: latestRun.status, errorCode: latestRun.errorCode, error: latestRun.error,
       retryOfRunId: latestRun.retryOfRunId ?? null, scheduledRetryReason: latestRun.scheduledRetryReason ?? null,
       contextSnapshot: latestRun.contextSnapshot as Record<string, unknown> | null, runnerProfileJson: latestRun.runnerProfileJson }));
@@ -1407,7 +1412,7 @@ export function recoveryService(
     issueId: string,
     agentId?: string | null,
   ) {
-    const [run, deferredWake, nativeRecovery] = await Promise.all([
+    const [run, deferredWake, nativeRecovery, pendingContinuation] = await Promise.all([
       db
         .select({ id: heartbeatRuns.id })
         .from(heartbeatRuns)
@@ -1474,9 +1479,35 @@ export function recoveryService(
         )
         .limit(1)
         .then((rows) => rows[0] ?? null),
+      // A recorded continuation waiting its turn behind the assignee's paced
+      // recovery queue, or a restored task's held wake, is the task's path:
+      // the same bounded predicate the assigned-work sweep reads.
+      db
+        .select({ id: issueRecoveryActions.id })
+        .from(issueRecoveryActions)
+        .innerJoin(issues, and(
+          eq(issues.companyId, issueRecoveryActions.companyId),
+          eq(issues.id, issueRecoveryActions.sourceIssueId),
+        ))
+        .where(
+          and(
+            eq(issueRecoveryActions.companyId, companyId),
+            eq(issueRecoveryActions.sourceIssueId, issueId),
+            or(
+              and(
+                livePendingContinuationSql(new Date()),
+                eq(issueRecoveryActions.returnOwnerAgentId, issues.assigneeAgentId),
+              ),
+              heldRecoveryWakePendingSql(),
+            ),
+            agentId ? eq(issues.assigneeAgentId, agentId) : sql`true`,
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
     ]);
 
-    return Boolean(run || deferredWake || nativeRecovery);
+    return Boolean(run || deferredWake || nativeRecovery || pendingContinuation);
   }
 
   async function wasBlockedByAssigneeAgent(
@@ -5581,9 +5612,20 @@ export function recoveryService(
         const [repairRun] = await db.select().from(heartbeatRuns).where(and(
           eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, latestRun.id),
         ));
-        if (repairRun && await escalateExhaustedIssueReviewPathRecovery(db, { run: repairRun, issueId: issue.id })) {
+        const settled = repairRun
+          ? await escalateExhaustedIssueReviewPathRecovery(db, {
+            run: repairRun, issueId: issue.id, enqueueWakeup: (agentId, wakeOpts) => deps.enqueueWakeup(agentId, wakeOpts),
+          })
+          : null;
+        if (settled?.kind === "escalated") {
           result.escalated += 1;
           result.issueIds.push(issue.id);
+          continue;
+        }
+        if (settled) {
+          // A bounded transient repair was queued, or a linked PR settled the
+          // review: either way this issue now has its next step.
+          result.skipped += 1;
           continue;
         }
       }
@@ -7175,8 +7217,11 @@ export function recoveryService(
       candidateLimitSkipped: 0,
       deferredOrFailed: 0,
       enqueueFailed: 0,
+      /** Moved back to `todo` before the wake (resolved-dependency-auto-heal.ts). */
+      autoHealed: 0,
       issueIds: [] as string[],
       repeatedFailureIssueIds: [] as string[],
+      autoHealedIssueIds: [] as string[],
     };
 
     const source = opts?.source ?? "issue_graph_liveness.backstop";
@@ -7215,6 +7260,7 @@ export function recoveryService(
             identifier: issues.identifier,
             assigneeAgentId: issues.assigneeAgentId,
             blockedTransitionAt: issues.blockedTransitionAt,
+            unblockDescriptor: issues.unblockDescriptor,
             totalCount: sql<number>`count(*) over()::int`,
           })
           .from(issueRelations)
@@ -7231,6 +7277,7 @@ export function recoveryService(
           identifier: issues.identifier,
           assigneeAgentId: issues.assigneeAgentId,
           blockedTransitionAt: issues.blockedTransitionAt,
+          unblockDescriptor: issues.unblockDescriptor,
           totalCount: sql<number>`count(*) over()::int`,
         })
         .from(issues)
@@ -7332,16 +7379,19 @@ export function recoveryService(
             blockerIssueIds: readiness.blockerIssueIds,
             blockedTransitionAt: candidate.blockedTransitionAt,
           });
-        if (existingWake) {
-          result.existingWakeSkipped += 1;
-          continue;
-        }
+        // The wake for this ready state already went out. The issue can still
+        // be stranded `blocked` (its run ended without moving it), so it may
+        // still be healed below, under the same guards, but is not woken again.
+        // Its skips keep counting as existing-wake skips.
+        const skip = (counter: "selfBlockedSkipped" | "livePathSkipped" | "interactionSkipped" | "pauseHoldSkipped" | "failedWakeBackoffSkipped") => {
+          result[existingWake ? "existingWakeSkipped" : counter] += 1;
+        };
         // The assignee agent opened this blocked cycle itself, knowing its recorded
         // blockers were resolved: it is waiting on something outside the blocker
         // graph. Re-waking it here made it re-block on every sweep (each re-block
         // stamps a new cycle, so the ready-state key never repeats).
         if (await wasBlockedByAssigneeAgent(companyId, candidate.id, agentId, candidate.blockedTransitionAt, readiness.blockerIssueIds)) {
-          result.selfBlockedSkipped += 1;
+          skip("selfBlockedSkipped");
           continue;
         }
 
@@ -7349,12 +7399,12 @@ export function recoveryService(
           (await hasActiveExecutionPath(companyId, candidate.id, agentId)) ||
           (await hasQueuedIssueWake(companyId, candidate.id, agentId))
         ) {
-          result.livePathSkipped += 1;
+          skip("livePathSkipped");
           continue;
         }
 
         if (await hasPendingWakeInteraction(db, companyId, candidate.id)) {
-          result.interactionSkipped += 1;
+          skip("interactionSkipped");
           continue;
         }
 
@@ -7366,7 +7416,7 @@ export function recoveryService(
             treeControlSvc,
           )
         ) {
-          result.pauseHoldSkipped += 1;
+          skip("pauseHoldSkipped");
           continue;
         }
 
@@ -7380,7 +7430,7 @@ export function recoveryService(
           blockerIssueIds: readiness.blockerIssueIds,
         });
         if (circuit.state === "backoff") {
-          result.failedWakeBackoffSkipped += 1;
+          skip("failedWakeBackoffSkipped");
           if (circuit.consecutiveFailures >= DEPENDENCY_WAKE_REPEATED_FAILURE_STREAK) {
             result.repeatedFailureIssueIds.push(candidate.id);
           }
@@ -7389,6 +7439,28 @@ export function recoveryService(
         }
 
         try {
+          // Every blocker is done and nothing above keeps the issue blocked on
+          // purpose: move it back to `todo` before the wake, unless it declared
+          // an external wait or a recovery hold has it.
+          const heal = await autoHealResolvedDependencyBlockedIssue(db, issuesSvc.update as never, {
+            companyId,
+            issueId: candidate.id,
+            agentId,
+            blockedTransitionAt: candidate.blockedTransitionAt,
+            unblockDescriptor: candidate.unblockDescriptor,
+            blockerIssueIds: readiness.blockerIssueIds,
+            source,
+            triggerRunId: opts?.runId ?? null,
+          });
+          if (heal === "healed") {
+            result.autoHealed += 1;
+            result.autoHealedIssueIds.push(candidate.id);
+          }
+          if (existingWake) {
+            result.existingWakeSkipped += 1;
+            continue;
+          }
+          if (heal === "raced") continue;
           const wake = await deps.enqueueWakeup(agentId, {
             source: "automation",
             triggerDetail: "system",
@@ -7398,6 +7470,7 @@ export function recoveryService(
               resolvedBlockerIssueId,
               blockerIssueIds: readiness.blockerIssueIds,
               backstop: payloadBackstop,
+              ...(heal === "healed" ? { autoHealed: true } : {}),
             },
             idempotencyKey,
             requestedByActorType: "system",
@@ -7456,6 +7529,7 @@ export function recoveryService(
         {
           healed: result.healed,
           issueIds: result.issueIds,
+          autoHealedIssueIds: result.autoHealedIssueIds,
           source,
           blockerIssueId: opts?.blockerIssueId ?? null,
         },

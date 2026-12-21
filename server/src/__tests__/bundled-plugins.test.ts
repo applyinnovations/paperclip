@@ -457,12 +457,17 @@ describe("ensureBundledPlugins", () => {
     expect(installPlugin).not.toHaveBeenCalled();
   });
 
-  it("updates an installed Kubernetes driver that had no acquisition budget on boot", async () => {
+  it.each(["0.1.0-alpha.2", "0.1.0-alpha.3"])("upgrades Kubernetes %s with acquisition and recovery support on boot", async version => {
     const manifest = pluginManifestValidator().parseOrThrow(kubernetes);
     const previous = JSON.parse(JSON.stringify(manifest));
-    previous.version = "0.1.0-alpha.2";
-    delete previous.environmentDrivers[0].defaultAcquireTimeoutMs;
-    delete previous.environmentDrivers[0].configSchema.properties.timeoutMs;
+    expect(manifest.version).toBe("0.1.0-alpha.4");
+    expect(manifest.environmentDrivers?.[0]?.creationOperationVersion).toBe(1);
+    previous.version = version;
+    delete previous.environmentDrivers[0].creationOperationVersion;
+    if (version === "0.1.0-alpha.2") {
+      delete previous.environmentDrivers[0].defaultAcquireTimeoutMs;
+      delete previous.environmentDrivers[0].configSchema.properties.timeoutMs;
+    }
     const { deps, loadManifest, update, installPlugin } = makeDeps({ rows: { [K8S.pluginKey]: {
       id: "row-kubernetes", pluginKey: K8S.pluginKey, status: "ready", version: previous.version, manifestJson: previous,
     } } });

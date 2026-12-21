@@ -1,6 +1,6 @@
 /**
- * Owner assertions from the interactive Claude Code status line. Its JSON has
- * no proof of account identity. Keep these observations completely separate
+ * Owner assertions from Claude Code's status line or a local SDK usage read.
+ * Neither proves account identity. Keep these observations completely separate
  * from AI usage, account selection, quota holds, credential access and billing.
  */
 import { Gauge, type Registry } from "@prometheus-io/client";
@@ -23,11 +23,15 @@ const reading = z.object({
 export const claudeOwnerReportSchema = z.object({
   grantId: z.string().uuid(),
   observedAt: z.number().int().positive(),
+  // Only an explicit owner read can re-confirm an unchanged percentage.
+  // Legacy status lines omit this field and may redraw old values at any time.
+  source: z.literal("claude_sdk_usage").optional(),
   five_hour: reading.optional(),
   seven_day: reading.optional(),
 }).strict().refine((value) => value.five_hour || value.seven_day);
 type Period = keyof typeof WINDOW_SECONDS;
-type Reading = z.infer<typeof reading> & { observedAt: number };
+type Value = z.infer<typeof reading>;
+type Reading = Value & { observedAt: number; lastDraw?: Value };
 type Binding = { companyId: string; connectionId: string; grantId: string; userId: string };
 type Target = Binding & { version: string; companySlug: string };
 type Report = Target & { windows: Partial<Record<Period, Reading>> };
@@ -94,6 +98,10 @@ function isCurrent(window: Reading, now: number) {
   return window.observedAt > now - MAX_AGE_SECONDS && (window.resets_at == null || window.resets_at > now);
 }
 
+function sameValue(a: Value | undefined, b: Value) {
+  return a?.used_percentage === b.used_percentage && a.resets_at === b.resets_at;
+}
+
 export async function recordClaudeOwnerReport(
   db: Db, actor: Omit<Binding, "grantId">, input: unknown, now = Math.floor(Date.now() / 1000),
 ): Promise<boolean> {
@@ -101,7 +109,7 @@ export async function recordClaudeOwnerReport(
   if (!parsed.success || !z.string().uuid().safeParse(actor.connectionId).success
     || !z.string().uuid().safeParse(actor.companyId).success) throw unprocessable("Invalid Claude usage report");
   const { grantId, observedAt } = parsed.data;
-  if (observedAt > now || observedAt < now - 60) throw unprocessable("The status line observation must be current");
+  if (observedAt > now || observedAt < now - 60) throw unprocessable("The Claude observation must be current");
   for (const period of periods) {
     const reset = parsed.data[period]?.resets_at;
     if (reset != null && (reset <= now || reset > observedAt + WINDOW_SECONDS[period] + 60)) {
@@ -117,9 +125,12 @@ export async function recordClaudeOwnerReport(
   for (const period of periods) {
     const value = parsed.data[period];
     const previous = windows[period];
-    if (!value || (previous && (observedAt <= previous.observedAt
-      || (previous.used_percentage === value.used_percentage && previous.resets_at === value.resets_at)))) continue;
-    windows[period] = { ...value, observedAt };
+    if (!value || (previous && observedAt <= previous.observedAt)) continue;
+    // Remember the last redraw separately. An unchanged terminal can repaint
+    // after a newer SDK read, even after the local five-minute cache expires.
+    const sdk = parsed.data.source === "claude_sdk_usage";
+    if (!sdk && (sameValue(previous, value) || sameValue(previous?.lastDraw, value))) continue;
+    windows[period] = { ...value, observedAt, lastDraw: sdk ? previous?.lastDraw : value };
     changed = true;
   }
   if (!changed) return false;
@@ -157,7 +168,7 @@ export function registerOwnerReportMetrics(registry: Registry, db: Db) {
   let pending: ReturnType<typeof currentReports> | undefined;
   for (const [name, field, help] of [
     ["paperclip_ai_owner_report_used_percent", "used_percentage", "Percentage supplied by the connection owner, for display only."],
-    ["paperclip_ai_owner_report_observed_timestamp_seconds", "observedAt", "Time of the owner's last distinct status-line reading."],
+    ["paperclip_ai_owner_report_observed_timestamp_seconds", "observedAt", "Time of the owner's last SDK read or distinct status-line reading."],
     ["paperclip_ai_owner_report_reset_timestamp_seconds", "resets_at", "Window reset time supplied by the connection owner."],
   ] as const) {
     new Gauge({

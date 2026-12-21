@@ -33,6 +33,71 @@ describe("workspace restore merge", () => {
     }
   });
 
+  async function mergeFixture(count: number) {
+    const root = await mkdtemp(path.join(os.tmpdir(), "parallel-restore-"));
+    cleanupDirs.push(root);
+    const targetDir = path.join(root, "host"), sourceDir = path.join(root, "source");
+    await mkdir(targetDir);
+    await mkdir(sourceDir);
+    const baseline = await captureDirectorySnapshot(targetDir);
+    await Promise.all(Array.from({ length: count }, (_, i) => writeFile(path.join(sourceDir, String(i)), "new")));
+    return { baseline, sourceDir, targetDir };
+  }
+
+  it("bounds independent copies, remembers unsupported clones and skips default-policy replays", async () => {
+    const input = await mergeFixture(64);
+    await symlink("1", path.join(input.sourceDir, "link"));
+    const copy = fsPromises.copyFile;
+    let active = 0, peak = 0, clones = 0;
+    const spy = vi.spyOn(fsPromises, "copyFile").mockImplementation(async (from, to, flags) => {
+      if (flags) {
+        clones++;
+        throw Object.assign(new Error("cross-device"), { code: "EXDEV" });
+      }
+      peak = Math.max(peak, ++active);
+      try { await copy(from, to); } finally { active--; }
+    });
+    const link = vi.spyOn(fsPromises, "symlink");
+    try {
+      await mergeDirectoryWithBaseline(input);
+      expect(await readdir(input.targetDir)).toHaveLength(65);
+      spy.mockClear();
+      link.mockClear();
+      await mergeDirectoryWithBaseline(input);
+      expect(spy).not.toHaveBeenCalled();
+      expect(link).not.toHaveBeenCalled();
+      expect(peak).toBeGreaterThan(1);
+      expect(peak).toBeLessThanOrEqual(32);
+      expect(clones).toBe(1);
+    } finally { spy.mockRestore(); link.mockRestore(); }
+  });
+
+  it("joins copies and removes unpublished temporary files on lease loss", async () => {
+    const input = await mergeFixture(64);
+    const controller = new AbortController();
+    const copy = fsPromises.copyFile;
+    const spy = vi.spyOn(fsPromises, "copyFile").mockImplementation(async (...args) => {
+      await copy(...args);
+      controller.abort(new Error("fenced"));
+    });
+    try {
+      await expect(mergeDirectoryWithBaseline({ ...input, signal: controller.signal })).rejects.toThrow("fenced");
+      expect(await readdir(input.targetDir)).toEqual([]);
+      expect(spy.mock.calls.length).toBeLessThanOrEqual(32);
+    } finally { spy.mockRestore(); }
+  });
+
+  it("cancels while waiting for another merge to release the target", async () => {
+    const input = await mergeFixture(1);
+    const controller = new AbortController();
+    await withDirectoryMergeLock(input.targetDir, async () => {
+      const timer = setTimeout(() => controller.abort(new Error("lost lock")), 60);
+      try {
+        await expect(mergeDirectoryWithBaseline({ ...input, signal: controller.signal })).rejects.toThrow("lost lock");
+      } finally { clearTimeout(timer); }
+    });
+  });
+
   it("locks absent publications independently while sharing the published target's merge lock", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-publication-lock-"));
     cleanupDirs.push(root);

@@ -53,6 +53,27 @@ describe("LCA-05 explicit native work mode", () => {
   });
 });
 
+describe("native stalled dependency guidance", () => {
+  it.each([
+    ["issue_blocker_stalled", "board", "active", true],
+    ["issue_blocker_stalled", "agent", "escalated", true],
+    ["issue_blocker_stalled", "agent", "active", false],
+    ["issue_assigned", "board", "active", false],
+  ] as const)("routes %s with %s/%s recovery", (reason, ownerType, status, upstream) => {
+    const issue = { id: "issue-1", title: "Release", identifier: "QA-1", description: null, workMode: "standard" };
+    const { task } = buildNativeExecutionInput({
+      companyId: "company-1", runId: "run-1", agentId: "agent-1", issue, taskPrompt: "Release the build.",
+      workspace: { id: "workspace-1", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+      normalizedSessionId: null, provider: "codex", runtimeContext: nativeRuntimeContextFixture(),
+      completionContract: { id: "contract-1", sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+        contract: { revision: "1", objective: "Release", criteria: [{ id: "output", requirement: "Release" }] } },
+      wakePayload: { reason, issue, blockerStall: { stalledIssueId: "build", relation: "blocker", recoveryAction: { ownerType, status } } },
+    });
+    expect(task.prompt.includes("Before reporting a human-owned blocker, save the exact question or choices")).toBe(!upstream);
+    if (upstream) expect(task.prompt).toContain("Do not call request_human_input to duplicate");
+  });
+});
+
 describe("native execution input external-chat framing", () => {
   it.each([false, true])(
     "projects the authoritative selected answer into an attested native chat prompt (resumed: %s)",

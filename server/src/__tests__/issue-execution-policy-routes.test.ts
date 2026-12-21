@@ -24,6 +24,14 @@ const mockIssueService = vi.hoisted(() => ({
 const mockProjectService = vi.hoisted(() => ({
   getById: vi.fn(),
 }));
+type MockAgent = { id: string; companyId: string; status: string; permissions: null };
+const defaultAgentById = (agentId: string): MockAgent | null => ({
+  id: agentId,
+  companyId: "company-1",
+  status: "idle",
+  permissions: null,
+});
+const mockAgentGetById = vi.hoisted(() => vi.fn<(agentId: string) => Promise<MockAgent | null>>());
 
 const mockHeartbeatService = vi.hoisted(() => ({
   wakeup: vi.fn(async () => undefined),
@@ -131,11 +139,7 @@ function registerModuleMocks() {
     }),
     accessService: () => mockAccessService,
     agentService: () => ({
-      getById: vi.fn(async (agentId: string) => ({
-        id: agentId,
-        companyId: "company-1",
-        permissions: null,
-      })),
+      getById: mockAgentGetById,
       resolveByReference: vi.fn(async (_companyId: string, reference: string) => ({
         ambiguous: false,
         agent: {
@@ -266,6 +270,7 @@ describe("issue execution policy routes", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockAgentGetById.mockImplementation(async (agentId: string) => defaultAgentById(agentId));
     mockIssueService.assertCheckoutOwner.mockResolvedValue({ adoptedFromRunId: null });
     mockIssueService.getByIdForUpdate.mockImplementation(async () => mockIssueService.getById());
     mockIssueService.findMentionedAgents.mockResolvedValue([]);
@@ -869,6 +874,85 @@ describe("issue execution policy routes", () => {
       }),
       expect.anything(),
     );
+  });
+
+  describe("review stages without an active participant", () => {
+    const reviewerId = "44444444-4444-4444-8444-444444444444";
+    function overrideReviewer(override: (agent: MockAgent) => MockAgent | null): void {
+      mockAgentGetById.mockImplementation(async (agentId: string): Promise<MockAgent | null> => {
+        const agent = defaultAgentById(agentId)!;
+        return agentId === reviewerId ? override(agent) : agent;
+      });
+    }
+    const terminated = (agent: MockAgent): MockAgent | null => ({ ...agent, status: "terminated" });
+    const reviewPolicy = (participants: unknown[]) => ({
+      stages: [{ id: "11111111-1111-4111-8111-111111111111", type: "review", participants }],
+    });
+    const reviewer = [{ type: "agent", agentId: reviewerId }];
+
+    it.each([
+      ["no participants", null, []],
+      ["only terminated agents", terminated, reviewer],
+      ["only agents outside the company", (agent: MockAgent): MockAgent | null => ({ ...agent, companyId: "company-2" }), reviewer],
+      ["only unknown agents", (): MockAgent | null => null, reviewer],
+    ] as const)("rejects creating or updating a policy whose review stage has %s", async (_label, override, participants) => {
+      if (override) overrideReviewer(override);
+      const created = await request(await createApp())
+        .post("/api/companies/company-1/issues")
+        .send({ title: "Review task", executionPolicy: reviewPolicy([...participants]) });
+      expect(created.status, JSON.stringify(created.body)).toBe(422);
+      expect(created.body.details).toMatchObject({ code: "review_stage_no_active_participants", stageIndex: 0 });
+      expect(mockIssueService.create).not.toHaveBeenCalled();
+
+      mockIssueService.getById.mockResolvedValue({
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", companyId: "company-1", status: "todo",
+        assigneeAgentId: "33333333-3333-4333-8333-333333333333", assigneeUserId: null,
+        createdByUserId: "local-board", identifier: "PAP-1006", title: "Review task",
+        executionPolicy: null, executionState: null,
+      });
+      const updated = await request(await createApp())
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({ executionPolicy: reviewPolicy([...participants]) });
+      expect(updated.status, JSON.stringify(updated.body)).toBe(422);
+      expect(updated.body.details).toMatchObject({ code: "review_stage_no_active_participants" });
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("accepts a review stage with at least one active participant", async () => {
+      overrideReviewer(terminated);
+      const res = await request(await createApp())
+        .post("/api/companies/company-1/issues")
+        .send({
+          title: "Review task",
+          executionPolicy: reviewPolicy([
+            { type: "agent", agentId: reviewerId },
+            { type: "agent", agentId: "66666666-6666-4666-8666-666666666666" },
+          ]),
+        });
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+    });
+
+    it("refuses to enter a saved review stage whose only reviewer was terminated since", async () => {
+      const policy = normalizeIssueExecutionPolicy(reviewPolicy([{ type: "agent", agentId: reviewerId }]))!;
+      mockIssueService.getById.mockResolvedValue({
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", companyId: "company-1", status: "in_progress",
+        assigneeAgentId: "33333333-3333-4333-8333-333333333333", assigneeUserId: null,
+        createdByUserId: "local-board", identifier: "PAP-1007", title: "Review task",
+        executionPolicy: policy, executionState: null,
+      });
+      overrideReviewer(terminated);
+      const res = await request(await createApp({
+        type: "agent", agentId: "33333333-3333-4333-8333-333333333333", companyId: "company-1",
+        runId: "55555555-5555-4555-8555-555555555555",
+      }))
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({ status: "in_review" });
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.details).toMatchObject({
+        code: "review_stage_no_active_participants", reason: "no_active_participants", inactiveAgentIds: [reviewerId],
+      });
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
   });
 
   it("allows an agent-authored in_review transition with a scheduled monitor", async () => {
@@ -1522,7 +1606,13 @@ describe("issue execution policy routes", () => {
     expect(mockIssueService.update).toHaveBeenCalledWith(
       "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       expect.objectContaining({
-        executionPolicy: policy,
+        executionPolicy: {
+          ...policy,
+          stages: policy.stages.map((stage) => ({
+            ...stage,
+            addedBy: { type: "user", id: "local-board" },
+          })),
+        },
         actorAgentId: null,
         actorUserId: "local-board",
       }),

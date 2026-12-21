@@ -45,6 +45,36 @@ function checkResult(input: Partial<AiConnectionUsage> & { status: AiConnectionU
 }
 
 describe("AI usage Prometheus metrics on /metrics", () => {
+  it("only labels fresh, allowlisted Codex plans and removes superseded series", async () => {
+    let now = Date.parse("2026-12-13T00:00:00Z");
+    const store = createAiUsageStore({ now: () => now });
+    const registry = createProcessMetricsRegistry({ aiUsageStore: store });
+    const name = "paperclip_ai_usage_plan_info";
+    const record = (provider: "openai" | "anthropic", planType: string) =>
+      store.recordRunObservation({ provider, accountId: "conn", companySlug: "one",
+        snapshot: { ...runSnapshot(provider, new Date(now).toISOString(), []), planType } });
+    record("anthropic", "pro");
+    record("openai", "customer_1234");
+    expect(await registry.metrics()).not.toContain(name + "{");
+    expect(JSON.stringify(store.checkpoint())).not.toContain("customer_1234");
+    record("openai", "plus");
+    expect(await registry.metrics()).toContain(name + '{provider="openai",account_id="conn",company_slug="one",plan_type="plus"} 1');
+    now += 60_000;
+    record("openai", "pro");
+    const text = await registry.metrics();
+    expect(text).toContain('plan_type="pro"');
+    expect(text).not.toContain('plan_type="plus"');
+    expect(text).not.toContain("paperclip_ai_usage_used_percent{");
+    now += 60_000;
+    store.recordCheckObservation({ provider: "openai", accountId: "conn", companySlug: "one",
+      usage: { status: "ok", checkedAt: new Date(now).toISOString(), planType: "promax", limits: [] } });
+    const upgraded = await registry.metrics();
+    expect(upgraded).toContain('plan_type="promax"');
+    expect(upgraded).not.toContain('plan_type="pro"');
+    now += HOUR;
+    expect(await registry.metrics()).not.toContain(name + "{");
+  });
+
   it("exports owner activity independently of quota and clears missing, expired or removed observations", async () => {
     let now = Date.parse("2026-12-13T00:00:00Z");
     const store = createAiUsageStore({ now: () => now });

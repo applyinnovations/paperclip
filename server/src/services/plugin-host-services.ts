@@ -44,7 +44,12 @@ import { agentService } from "./agents.js";
 import { projectService } from "./projects.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { issueService } from "./issues.js";
+import {
+  applyExecutionPolicyStageProvenance,
+  normalizeIssueExecutionPolicy,
+} from "./issue-execution-policy.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
+import { enterReviewStage } from "./plugin-enter-review-stage.js";
 import { listIssueExecutionDecisions } from "./issue-execution-decisions.js";
 import { goalService } from "./goals.js";
 import { documentService } from "./documents.js";
@@ -885,10 +890,11 @@ export function buildHostServices(
   });
   const pluginCanReadIssue = async (
     issue: Parameters<typeof toIssuePrivacyRow>[0] | null | undefined,
+    reader: Db = db,
   ): Promise<boolean> => {
     if (!issue) return false;
     if (issuePrivacyMode() !== "enforce") return true;
-    return canActorReadIssuePrivacy(db, pluginIssuePrivacyActor, toIssuePrivacyRow(issue));
+    return canActorReadIssuePrivacy(reader, pluginIssuePrivacyActor, toIssuePrivacyRow(issue));
   };
   const pluginReadableIssueIds = async (
     issueList: Array<Parameters<typeof toIssuePrivacyRow>[0]>,
@@ -1359,6 +1365,57 @@ export function buildHostServices(
       entityId: input.entityId,
       details: pluginActivityDetails(input.details, input.actor),
     });
+  };
+
+  const requestPluginWake = async (
+    issue: { id: string; identifier: string | null },
+    assigneeAgentId: string,
+    params: Parameters<HostServices["issues"]["requestWakeup"]>[0],
+  ) => {
+    const { companyId } = params;
+    const contextSource = params.contextSource ?? "plugin.issue.requestWakeup";
+    const run = await wakeIssueAssigneeForPlugin(issue, assigneeAgentId, {
+      source: "assignment",
+      triggerDetail: "system",
+      reason: params.reason ?? "plugin_issue_wakeup_requested",
+      payload: {
+        issueId: issue.id,
+        mutation: "plugin_wakeup",
+        pluginId,
+        pluginKey,
+        contextSource,
+      },
+      idempotencyKey: params.idempotencyKey ?? null,
+      requestedByActorType: "system",
+      requestedByActorId: pluginId,
+      contextSnapshot: {
+        issueId: issue.id,
+        taskId: issue.id,
+        wakeReason: params.reason ?? "plugin_issue_wakeup_requested",
+        source: contextSource,
+        pluginId,
+        pluginKey,
+      },
+    });
+    await logPluginActivity({
+      companyId,
+      action: "issue.assignment_wakeup_requested",
+      entityType: "issue",
+      entityId: issue.id,
+      actor: {
+        actorAgentId: params.actorAgentId,
+        actorUserId: params.actorUserId,
+        actorRunId: params.actorRunId,
+      },
+      details: {
+        identifier: issue.identifier,
+        assigneeAgentId,
+        runId: run?.id ?? null,
+        reason: params.reason ?? "plugin_issue_wakeup_requested",
+        contextSource,
+      },
+    });
+    return { queued: Boolean(run), runId: run?.id ?? null };
   };
 
   const collectIssueSubtreeIds = async (companyId: string, rootIssueId: string) => {
@@ -2342,8 +2399,20 @@ export function buildHostServices(
             await requirePluginReadableIssue(sourceRun.issueId, companyId);
           }
         }
+        const rawCreateExecutionPolicy = (issueInput as Record<string, unknown>).executionPolicy;
+        const stampedCreateExecutionPolicy =
+          rawCreateExecutionPolicy !== undefined
+            ? applyExecutionPolicyStageProvenance({
+                previousPolicy: null,
+                nextPolicy: normalizeIssueExecutionPolicy(rawCreateExecutionPolicy),
+                actor: { type: "plugin", id: pluginId },
+              })
+            : undefined;
         const issue = (await issues.create(companyId, {
           ...(issueInput as any),
+          ...(stampedCreateExecutionPolicy !== undefined
+            ? { executionPolicy: stampedCreateExecutionPolicy }
+            : {}),
           originKind: normalizedOriginKind,
           originId: params.originId ?? null,
           originRunId: params.originRunId ?? actorRunId ?? null,
@@ -2383,6 +2452,13 @@ export function buildHostServices(
         delete patch.actorRunId;
         if (patch.originKind !== undefined) {
           patch.originKind = normalizePluginOriginKind(patch.originKind);
+        }
+        if (patch.executionPolicy !== undefined) {
+          patch.executionPolicy = applyExecutionPolicyStageProvenance({
+            previousPolicy: normalizeIssueExecutionPolicy(existing.executionPolicy ?? null),
+            nextPolicy: normalizeIssueExecutionPolicy(patch.executionPolicy),
+            actor: { type: "plugin", id: pluginId },
+          });
         }
         const updated = (await issues.update(params.issueId, {
           ...(patch as any),
@@ -2612,49 +2688,23 @@ export function buildHostServices(
         await ensurePluginAvailableForCompany(companyId);
         const issue = requireInCompany("Issue", await issues.getById(params.issueId), companyId);
         const assigneeAgentId = await assertIssueWakeable(companyId, issue);
-        const contextSource = params.contextSource ?? "plugin.issue.requestWakeup";
-        const run = await wakeIssueAssigneeForPlugin(issue, assigneeAgentId, {
-          source: "assignment",
-          triggerDetail: "system",
-          reason: params.reason ?? "plugin_issue_wakeup_requested",
-          payload: {
-            issueId: issue.id,
-            mutation: "plugin_wakeup",
-            pluginId,
-            pluginKey,
-            contextSource,
-          },
-          idempotencyKey: params.idempotencyKey ?? null,
-          requestedByActorType: "system",
-          requestedByActorId: pluginId,
-          contextSnapshot: {
-            issueId: issue.id,
-            taskId: issue.id,
-            wakeReason: params.reason ?? "plugin_issue_wakeup_requested",
-            source: contextSource,
-            pluginId,
-            pluginKey,
+        return requestPluginWake(issue, assigneeAgentId, params);
+      },
+      async enterReviewStage(params) {
+        const companyId = ensureCompanyId(params.companyId);
+        await ensurePluginAvailableForCompany(companyId);
+        const issue = await requirePluginReadableIssue(params.issueId, companyId);
+        return enterReviewStage(db, { ...params, companyId, issueId: issue.id }, {
+          pluginId,
+          readable: pluginCanReadIssue,
+          activityDetails: pluginActivityDetails,
+          wake: async (target, reviewer, reason, contextSource) => {
+            const wake = await requestPluginWake(target, reviewer, {
+              issueId: target.id, companyId, reason, contextSource, idempotencyKey: params.idempotencyKey,
+            });
+            return wake.runId;
           },
         });
-        await logPluginActivity({
-          companyId,
-          action: "issue.assignment_wakeup_requested",
-          entityType: "issue",
-          entityId: issue.id,
-          actor: {
-            actorAgentId: params.actorAgentId,
-            actorUserId: params.actorUserId,
-            actorRunId: params.actorRunId,
-          },
-          details: {
-            identifier: issue.identifier,
-            assigneeAgentId,
-            runId: run?.id ?? null,
-            reason: params.reason ?? "plugin_issue_wakeup_requested",
-            contextSource,
-          },
-        });
-        return { queued: Boolean(run), runId: run?.id ?? null };
       },
       async requestWakeups(params) {
         const companyId = ensureCompanyId(params.companyId);

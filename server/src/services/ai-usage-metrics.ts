@@ -9,6 +9,7 @@ import { Counter, Gauge, type Registry } from "@prometheus-io/client";
 import { aiUsageStore, sanitizeOpaqueAccountId, type AiUsageStore } from "./ai-usage-store.js";
 
 export const AI_USAGE_METRIC_NAMES = [
+  "paperclip_ai_usage_plan_info",
   "paperclip_ai_usage_used_percent",
   "paperclip_ai_usage_remaining_amount",
   "paperclip_ai_usage_window_disabled",
@@ -30,6 +31,23 @@ const toEpochSeconds = (iso: string | null): number | null => {
 };
 
 export function registerAiUsageMetrics(registry: Registry, store: AiUsageStore = aiUsageStore): void {
+  new Gauge({
+    name: "paperclip_ai_usage_plan_info",
+    help: "Current Codex plan reported by the client. Omitted when unavailable or stale.",
+    labelNames: ["provider", "account_id", "company_slug", "plan_type"],
+    registers: [registry],
+    collect() {
+      this.reset();
+      for (const account of store.listAccounts({ provider: "openai" })) {
+        if (!account.planType) continue;
+        this.set({
+          provider: account.provider, account_id: account.accountId,
+          company_slug: account.companySlug, plan_type: account.planType,
+        }, 1);
+      }
+    },
+  });
+
   for (const [name, help] of [
     ["paperclip_ai_usage_remaining_amount", "Provider-reported units remaining in this quota window."],
     ["paperclip_ai_usage_window_disabled", "One when the provider explicitly disables this quota window."],

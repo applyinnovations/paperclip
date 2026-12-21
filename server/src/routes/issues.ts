@@ -1,3 +1,4 @@
+import { canResolveRecovery, decideIssueAccessForActor, managesCheckout } from "../services/issue-recovery-access.js";
 import { describeDownload } from "../middleware/download-context.js";
 import { loggableUuid, loggableOpaqueId } from "../middleware/loggable-id.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
@@ -92,6 +93,12 @@ import {
 } from "../services/unblock-wake-target.js";
 import { inspectWorkspaceSource } from "../services/workspace-source-inspection.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import {
+  cancelChainDependents,
+  logCancelDependentDisposition,
+  planCancelDependentDisposition,
+  validateCancelDependentDispositionRequest,
+} from "../services/issue-cancel-dependent-disposition.js";
 import { linkedPullRequestsForReviewedShaWaiver } from "../services/issue-linked-pull-requests.js";
 import { EXECUTION_POLICY_STAGE_WAIVED_ACTION } from "../services/execution-policy-stage-waiver.js";
 import { REVIEWED_SHA_RELAXED_ACTIVITY_ACTION } from "../services/reviewed-sha-relax.js";
@@ -448,6 +455,7 @@ import {
   type CompanySearchRateLimiter,
 } from "../services/company-search-rate-limit.js";
 import {
+  applyExecutionPolicyStageProvenance,
   applyIssueExecutionPolicyTransition,
   FINAL_APPROVAL_HAND_BACK_ALLOWED_ACTIONS,
   completionReviewStageEntry,
@@ -455,17 +463,24 @@ import {
   getRequiredExecutionStages,
   hasRemovedRequiredExecutionStages,
   assertExpectedExecutionStageMatch,
+  isBoardApprovalStage,
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
   redactIssueMonitorExternalRef,
   setIssueExecutionPolicyMonitorScheduledBy,
   withRecordedExecutionDecision,
 } from "../services/issue-execution-policy.js";
+import {
+  assertEnteredReviewStageHasActiveParticipants,
+  assertReviewStagesHaveActiveParticipants,
+} from "../services/review-stage-participants.js";
 import { configuredReviewGuidance } from "../services/native-runtime/configured-review-guidance.js";
 import {
+  assertAgentBoardApprovalStagesAllowed,
   assertAgentExecutionPolicyStagesNotRemoved,
   assertAgentExecutionPolicyStagesSatisfied,
   loadHydratedLegacyCycleDecisionIds,
+  type WaivedExecutionPolicyStage,
 } from "../services/issue-execution-policy-guards.js";
 import {
   attestIssueExecutionDecisionReviewedSha,
@@ -4033,6 +4048,7 @@ export function issueRoutes(
     opts.searchRateLimiter ?? defaultCompanySearchRateLimiter;
   const instanceSettings = instanceSettingsService(db);
   const agentsSvc = agentService(db);
+  const reviewStageAgentLookup = (agentId: string) => agentsSvc.getById(agentId);
   const projectsSvc = projectService(db);
   const goalsSvc = goalService(db);
   const issueApprovalsSvc = issueApprovalService(db);
@@ -4618,8 +4634,18 @@ export function issueRoutes(
     projectId: string | null,
     requestedPolicy: unknown,
   ) {
-    const policy = normalizeIssueExecutionPolicy(requestedPolicy);
+    const actor = getActorInfo(req);
+    const policy = applyExecutionPolicyStageProvenance({
+      previousPolicy: null,
+      nextPolicy: normalizeIssueExecutionPolicy(requestedPolicy),
+      actor: { type: actor.actorType, id: actor.actorId },
+    });
     if (req.actor.type !== "agent") return policy;
+    await assertAgentBoardApprovalStagesAllowed(db, {
+      companyId,
+      previousPolicy: null,
+      nextPolicy: policy,
+    });
     const trust = await resolveAgentTrustForIssue(
       { agentId: req.actor.agentId, runId: req.actor.runId },
       companyId,
@@ -5672,40 +5698,12 @@ export function issueRoutes(
     await assertCanAssignTasks(req, companyId, assignmentScope);
   }
 
-  async function decideIssueAccess(
+  function decideIssueAccess(
     req: Request,
-    issue: {
-      id: string;
-      companyId: string;
-      projectId: string | null;
-      parentId: string | null;
-      assigneeAgentId: string | null;
-      assigneeUserId: string | null;
-      status: string;
-    },
+    issue: Parameters<typeof decideIssueAccessForActor>[2],
     action: "issue:comment" | "issue:read" | "issue:mutate",
   ) {
-    return access.decide({
-      actor: req.actor,
-      action,
-      resource: {
-        type: "issue",
-        companyId: issue.companyId,
-        issueId: issue.id,
-        projectId: issue.projectId,
-        parentIssueId: issue.parentId,
-        assigneeAgentId: issue.assigneeAgentId,
-        assigneeUserId: issue.assigneeUserId,
-        status: issue.status,
-      },
-      scope: {
-        issueId: issue.id,
-        projectId: issue.projectId,
-        parentIssueId: issue.parentId,
-        assigneeAgentId: issue.assigneeAgentId,
-        assigneeUserId: issue.assigneeUserId,
-      },
-    });
+    return decideIssueAccessForActor(access, req.actor, issue, action);
   }
 
   async function canUseIssueBreakGlass(req: Request, issue: { companyId: string }) {
@@ -6315,18 +6313,7 @@ export function issueRoutes(
     return null;
   }
 
-  async function hasActiveCheckoutManagementOverride(
-    actorAgentId: string,
-    companyId: string,
-    assigneeAgentId: string,
-  ) {
-    const decision = await access.decide({
-      actor: { type: "agent", agentId: actorAgentId, companyId },
-      action: "tasks:manage_active_checkouts",
-      resource: { type: "issue", companyId, assigneeAgentId },
-    });
-    return decision.allowed;
-  }
+  const hasActiveCheckoutManagementOverride = managesCheckout.bind(null, access);
 
   async function assertAgentIssueMutationAllowed(
     req: Request,
@@ -7825,28 +7812,7 @@ export function issueRoutes(
     if (!actorAgentId) {
       throw forbidden("Agent authentication required");
     }
-    if (issue.assigneeAgentId === actorAgentId) return true;
-    if (
-      issue.assigneeAgentId &&
-      (await hasActiveCheckoutManagementOverride(
-        actorAgentId,
-        issue.companyId,
-        issue.assigneeAgentId,
-      ))
-    ) {
-      return true;
-    }
-    if (activeRecoveryAction.ownerAgentId === actorAgentId) return true;
-    if (
-      activeRecoveryAction.ownerAgentId &&
-      (await hasActiveCheckoutManagementOverride(
-        actorAgentId,
-        issue.companyId,
-        activeRecoveryAction.ownerAgentId,
-      ))
-    ) {
-      return true;
-    }
+    if (await canResolveRecovery(access, actorAgentId, issue, activeRecoveryAction)) return true;
 
     throw forbidden("Agent cannot resolve another owner's recovery action", {
       issueId: issue.id,
@@ -14370,6 +14336,10 @@ export function issueRoutes(
         ),
         actor.actorType,
       );
+      await assertReviewStagesHaveActiveParticipants(reviewStageAgentLookup, {
+        companyId,
+        policy: createBody.executionPolicy,
+      });
       await assertCanManageIssueMonitor(
         access,
         req,
@@ -14827,6 +14797,10 @@ export function issueRoutes(
         ),
         actor.actorType,
       );
+      await assertReviewStagesHaveActiveParticipants(reviewStageAgentLookup, {
+        companyId: parent.companyId,
+        policy: createBody.executionPolicy,
+      });
       await assertCanManageIssueMonitor(
         access,
         req,
@@ -15073,9 +15047,20 @@ export function issueRoutes(
       const normalizedChildren = [];
       for (const child of requestedChildren) {
         const executionPolicy = applyActorMonitorScheduledBy(
-          normalizeIssueExecutionPolicy(child.executionPolicy),
+          applyExecutionPolicyStageProvenance({
+            previousPolicy: null,
+            nextPolicy: normalizeIssueExecutionPolicy(child.executionPolicy),
+            actor: { type: actor.actorType, id: actor.actorId },
+          }),
           actor.actorType,
         );
+        if (req.actor.type === "agent") {
+          await assertAgentBoardApprovalStagesAllowed(db, {
+            companyId: sourceIssue.companyId,
+            previousPolicy: null,
+            nextPolicy: executionPolicy,
+          });
+        }
         await assertCanManageIssueMonitor(
           access,
           req,
@@ -15893,6 +15878,25 @@ export function issueRoutes(
         }
         if (!(await assertIssueReadAllowed(req, res, replacement))) return;
       }
+      // `dependentDisposition` on a cancel: decide here which dependents the
+      // caller may change (issue-cancel-dependent-disposition.ts).
+      const cancelDisposition = validateCancelDependentDispositionRequest(req.body, existing);
+      if (cancelDisposition === "repoint") {
+        const target = await svc.getById(req.body.repointBlockerIssueId!);
+        if (!target || target.companyId !== existing.companyId) {
+          throw unprocessable("repointBlockerIssueId must name an issue in the same company");
+        }
+        if (!(await assertIssueReadAllowed(req, res, target))) return;
+        if (target.status === "cancelled") throw unprocessable("repointBlockerIssueId must not name a cancelled issue");
+      }
+      const cancelDispositionPlan = cancelDisposition && cancelDisposition !== "keep_blocked" && req.body.replacementIssueId === undefined
+        ? await planCancelDependentDisposition(db, {
+          existing,
+          disposition: cancelDisposition,
+          repointBlockerIssueId: req.body.repointBlockerIssueId ?? null,
+          canMutate: async (dependent) => (await decideIssueAccess(req, dependent, "issue:mutate")).allowed,
+        })
+        : null;
       if (req.body.expectedStatusVersion !== undefined && (
         existing.statusVersion !== req.body.expectedStatusVersion || existing.status !== "backlog"
       )) {
@@ -15991,6 +15995,8 @@ export function issueRoutes(
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
         onBehalfOfUserId: _requestedOnBehalfOfUserId,
+        dependentDisposition: _dependentDisposition,
+        repointBlockerIssueId: _repointBlockerIssueId,
         ...updateFields
       } = req.body;
       if (expectedExecutionStageAttemptId !== undefined && expectedExecutionStageId === undefined) {
@@ -16237,7 +16243,8 @@ export function issueRoutes(
         (reopenRequested === true ||
           resumeRequested === true ||
           Array.isArray(req.body.blockedByIssueIds) ||
-          req.body.replacementIssueId !== undefined) &&
+          req.body.replacementIssueId !== undefined ||
+          req.body.dependentDisposition !== undefined) &&
         (await assertLowTrustControlPlaneDenied(
           req,
           res,
@@ -16499,36 +16506,53 @@ export function issueRoutes(
           }
         }
       }
+      const previousExecutionPolicy = normalizeIssueExecutionPolicy(
+        existing.executionPolicy ?? null,
+      );
+      let monitorOnlyPolicy = false;
       if (req.body.executionPolicy !== undefined) {
         // A body that only carries `monitor` schedules or clears a wait. It
         // merges onto the stored policy, as the native set_task_monitor tool
         // does, so a review participant can wait on CI without replacing the
         // policy and dissolving the review stage it is pending on. A
         // snapshot-guarded update keeps its full-replacement contract.
-        const monitorOnlyPolicy =
+        monitorOnlyPolicy =
           expectedExecutionPolicy === undefined &&
           isMonitorOnlyExecutionPolicyBody(req.body.executionPolicy);
-        updateFields.executionPolicy = applyActorMonitorScheduledBy(
-          normalizeIssueExecutionPolicy(
-            monitorOnlyPolicy && existing.executionPolicy
-              ? { ...existing.executionPolicy, monitor: req.body.executionPolicy.monitor }
-              : req.body.executionPolicy,
+        // A monitor-only body keeps the stored stages, so it is not a stage edit.
+        if (!monitorOnlyPolicy) {
+          await assertReviewStagesHaveActiveParticipants(reviewStageAgentLookup, {
+            companyId: existing.companyId,
+            policy: req.body.executionPolicy,
+          });
+        }
+        updateFields.executionPolicy = applyExecutionPolicyStageProvenance({
+          previousPolicy: previousExecutionPolicy,
+          nextPolicy: applyActorMonitorScheduledBy(
+            normalizeIssueExecutionPolicy(
+              monitorOnlyPolicy && existing.executionPolicy
+                ? { ...existing.executionPolicy, monitor: req.body.executionPolicy.monitor }
+                : req.body.executionPolicy,
+            ),
+            actor.actorType,
           ),
-          actor.actorType,
-        );
+          actor: { type: actor.actorType, id: actor.actorId },
+        });
       }
-      const previousExecutionPolicy = normalizeIssueExecutionPolicy(
-        existing.executionPolicy ?? null,
-      );
       const nextExecutionPolicy =
         updateFields.executionPolicy !== undefined
           ? (updateFields.executionPolicy as NormalizedExecutionPolicy | null)
           : previousExecutionPolicy;
+      const removedStagesById = (previousExecutionPolicy?.stages ?? []).filter(
+        (stage) => !nextExecutionPolicy?.stages.some((nextStage) => nextStage.id === stage.id),
+      );
       if (
         req.body.executionPolicy !== undefined &&
         req.actor.type !== "board" &&
-        previousExecutionPolicy?.stages.some(
-          (stage) => !nextExecutionPolicy?.stages.some((nextStage) => nextStage.id === stage.id),
+        removedStagesById.length > 0 &&
+        !(
+          req.actor.type === "agent" &&
+          removedStagesById.every((stage) => isBoardApprovalStage(stage))
         )
       ) {
         res.status(403).json({
@@ -16564,34 +16588,53 @@ export function issueRoutes(
       const currentCycleExecutionState = reopeningFromTerminal
         ? null
         : existingExecutionState;
+      const agentUpdatingExecutionPolicy =
+        req.actor.type === "agent" && req.body.executionPolicy !== undefined;
       const agentRemovingExecutionPolicyStages =
-        req.actor.type === "agent" &&
-        req.body.executionPolicy !== undefined &&
+        agentUpdatingExecutionPolicy &&
         hasRemovedRequiredExecutionStages(
           previousExecutionPolicy,
           nextExecutionPolicy,
         ).length > 0;
+      const agentMutatingBoardApprovalOrRef =
+        agentUpdatingExecutionPolicy &&
+        !monitorOnlyPolicy &&
+        (nextExecutionPolicy?.stages ?? []).some(
+          (stage) => isBoardApprovalStage(stage) || Boolean(stage.boardDecisionRef),
+        );
       // APP-3751: a manager may turn requireReviewedSha off on an issue that
       // owns no PR; the guard decides and returns the relaxed stage ids.
       let reviewedShaRelaxedStageIds: string[] | null = null;
-      if (req.actor.type === "agent" && req.body.executionPolicy !== undefined) {
-        reviewedShaRelaxedStageIds =
-          (await assertAgentExecutionPolicyStagesNotRemoved(db, {
-            companyId: existing.companyId,
-            issueId: existing.id,
-            previousPolicy: previousExecutionPolicy,
-            nextPolicy: nextExecutionPolicy,
-            executionState: currentCycleExecutionState,
-            stageWaiver: { actorAgentId: actor.agentId, commentBody },
-            reviewedShaRelax: actor.agentId
-              ? {
-                  actorAgentId: actor.agentId,
-                  reason: commentBody,
-                  assigneeAgentId: existing.assigneeAgentId ?? null,
-                  returnAssignee: currentCycleExecutionState?.returnAssignee ?? null,
-                }
-              : undefined,
-          })).relaxedStageIds;
+      if (agentUpdatingExecutionPolicy) {
+        const preCheckGuard = await assertAgentExecutionPolicyStagesNotRemoved(db, {
+          companyId: existing.companyId,
+          issueId: existing.id,
+          previousPolicy: previousExecutionPolicy,
+          nextPolicy: nextExecutionPolicy,
+          executionState: currentCycleExecutionState,
+          stageWaiver: { actorAgentId: actor.agentId, commentBody },
+          reviewedShaRelax: actor.agentId
+            ? {
+                actorAgentId: actor.agentId,
+                reason: commentBody,
+                assigneeAgentId: existing.assigneeAgentId ?? null,
+                returnAssignee: currentCycleExecutionState?.returnAssignee ?? null,
+              }
+            : undefined,
+        });
+        if (removedStagesById.length > 0 && preCheckGuard.waivedStages.length === 0) {
+          res.status(403).json({
+            error: "Only the board can remove execution policy stages. To change the monitor, send every current stage with its id.",
+            code: "execution_stage_removal_locked",
+          });
+          return;
+        }
+        reviewedShaRelaxedStageIds = preCheckGuard.relaxedStageIds;
+        await assertAgentBoardApprovalStagesAllowed(db, {
+          companyId: existing.companyId,
+          previousPolicy: previousExecutionPolicy,
+          nextPolicy: nextExecutionPolicy,
+        });
       }
 
       const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
@@ -16632,6 +16675,27 @@ export function issueRoutes(
         monitorExplicitlyUpdated: monitorPresentInBody || monitorChanged,
         administrativeClose: skipExecutionPolicy === true,
       });
+      // Stage-entry guard: participants valid when the policy was saved may
+      // all have been terminated since. Refuse to enter a dead review stage.
+      const enteredExecutionState = transition.patch.executionState === undefined
+        ? null
+        : parseIssueExecutionState(transition.patch.executionState);
+      if (
+        enteredExecutionState?.status === "pending" &&
+        enteredExecutionState.currentStageType === "review" &&
+        enteredExecutionState.currentStageId &&
+        (existingExecutionState?.status !== "pending" ||
+          existingExecutionState.currentStageId !== enteredExecutionState.currentStageId)
+      ) {
+        await assertEnteredReviewStageHasActiveParticipants(reviewStageAgentLookup, {
+          companyId: existing.companyId,
+          policy: nextExecutionPolicy,
+          stageId: enteredExecutionState.currentStageId,
+          executorAgentId: enteredExecutionState.returnAssignee?.type === "agent"
+            ? enteredExecutionState.returnAssignee.agentId ?? null
+            : null,
+        });
+      }
       const decisionId = transition.decision ? randomUUID() : null;
       if (decisionId) {
         const nextExecutionState = transition.patch.executionState;
@@ -17326,6 +17390,7 @@ export function issueRoutes(
         actorRunStopId: actor.agentId && interruptedRunId === actor.runId ? issueMutationStopId : null,
         actorRunHandsOffIssue: ownRunStageHandoff,
         actorUserId: actor.actorType === "user" ? actor.actorId : null,
+        ...(cancelDispositionPlan ? { cancelDependentDisposition: cancelDispositionPlan } : {}),
       };
       const shouldCollectCompletionPublication =
         actor.actorType === "user" &&
@@ -17334,6 +17399,10 @@ export function issueRoutes(
       const shouldCollectTerminalIssueActions =
         updateFields.status === "done" || updateFields.status === "cancelled";
       const updateIssue = (tx?: Parameters<typeof svc.update>[2]) => {
+        if (existing.status === "blocked" && updateFields.status === "todo") {
+          return svc.update(id, issueUpdateData, tx ?? db, postCommitActivityPublications, postCommitIssueActions,
+            { settleStrandedOnUnblock: true });
+        }
         if (tx) {
           if (shouldCollectCompletionPublication) {
             return svc.update(
@@ -17470,7 +17539,7 @@ export function issueRoutes(
         transition.decision && decisionId ? transition.decision : null;
       let transactionalComment: Awaited<ReturnType<typeof svc.addComment>> | null =
         null;
-      let waivedExecutionPolicyStageIds: string[] = [];
+      let waivedExecutionPolicyStages: WaivedExecutionPolicyStage[] = [];
       const commentWithAdapterOverrides = Boolean(
         commentBody && updateFields.assigneeAdapterOverrides !== undefined,
       );
@@ -17495,7 +17564,8 @@ export function issueRoutes(
         persistReviewActivityTransactionally ||
         reviewPolicySensitiveMutationRequested ||
         agentCompletingGatedIssue ||
-        agentRemovingExecutionPolicyStages;
+        agentRemovingExecutionPolicyStages ||
+        agentMutatingBoardApprovalOrRef;
       try {
         if (shouldUseTransactionalIssueUpdate) {
           issue = await db.transaction(async (tx) => {
@@ -17516,7 +17586,8 @@ export function issueRoutes(
               return null;
             if (
               agentCompletingGatedIssue ||
-              agentRemovingExecutionPolicyStages
+              agentRemovingExecutionPolicyStages ||
+              agentMutatingBoardApprovalOrRef
             ) {
               const lockedIssue = await svc.getByIdForUpdate(id, tx);
               if (!lockedIssue) return null;
@@ -17525,8 +17596,16 @@ export function issueRoutes(
               );
               const lockedNextPolicy =
                 updateFields.executionPolicy !== undefined
-                  ? normalizeIssueExecutionPolicy(updateFields.executionPolicy)
+                  ? applyExecutionPolicyStageProvenance({
+                      previousPolicy: lockedPreviousPolicy,
+                      nextPolicy: normalizeIssueExecutionPolicy(updateFields.executionPolicy),
+                      actor: { type: actor.actorType, id: actor.actorId },
+                    })
                   : lockedPreviousPolicy;
+              if (updateFields.executionPolicy !== undefined) {
+                updateFields.executionPolicy = lockedNextPolicy;
+                issueUpdateData.executionPolicy = lockedNextPolicy;
+              }
               const lockedReopeningFromTerminal =
                 (lockedIssue.status === "done" ||
                   lockedIssue.status === "cancelled") &&
@@ -17536,7 +17615,19 @@ export function issueRoutes(
               const lockedCycleExecutionState = lockedReopeningFromTerminal
                 ? null
                 : parseIssueExecutionState(lockedIssue.executionState);
-              if (agentRemovingExecutionPolicyStages) {
+              if (agentUpdatingExecutionPolicy) {
+                const lockedRemovedStagesById = (lockedPreviousPolicy?.stages ?? []).filter(
+                  (stage) => !lockedNextPolicy?.stages.some((nextStage) => nextStage.id === stage.id),
+                );
+                if (
+                  lockedRemovedStagesById.length > 0 &&
+                  !lockedRemovedStagesById.every((stage) => isBoardApprovalStage(stage))
+                ) {
+                  throw forbidden(
+                    "Only the board can remove execution policy stages. To change the monitor, send every current stage with its id.",
+                    { code: "execution_stage_removal_locked" },
+                  );
+                }
                 const guardResult = await assertAgentExecutionPolicyStagesNotRemoved(
                   tx as unknown as Db,
                   {
@@ -17556,8 +17647,19 @@ export function issueRoutes(
                       : undefined,
                   },
                 );
-                waivedExecutionPolicyStageIds = guardResult.waivedStageIds;
+                if (lockedRemovedStagesById.length > 0 && guardResult.waivedStages.length === 0) {
+                  throw forbidden(
+                    "Only the board can remove execution policy stages. To change the monitor, send every current stage with its id.",
+                    { code: "execution_stage_removal_locked" },
+                  );
+                }
+                waivedExecutionPolicyStages = guardResult.waivedStages;
                 reviewedShaRelaxedStageIds = guardResult.relaxedStageIds;
+                await assertAgentBoardApprovalStagesAllowed(tx as unknown as Db, {
+                  companyId: lockedIssue.companyId,
+                  previousPolicy: lockedPreviousPolicy,
+                  nextPolicy: lockedNextPolicy,
+                });
               }
               if (agentCompletingGatedIssue) {
                 const lockedRequiredPolicy =
@@ -17635,7 +17737,7 @@ export function issueRoutes(
             }
 
             await persistReviewTransitionActivity(tx, updated);
-            if (waivedExecutionPolicyStageIds.length > 0) {
+            if (waivedExecutionPolicyStages.length > 0) {
               await logActivity(
                 tx as unknown as Db,
                 {
@@ -17650,8 +17752,10 @@ export function issueRoutes(
                   entityId: updated.id,
                   details: {
                     identifier: updated.identifier,
-                    stageIds: waivedExecutionPolicyStageIds,
+                    stageIds: waivedExecutionPolicyStages.map((stage) => stage.id),
+                    stages: waivedExecutionPolicyStages,
                     commentId: transactionalComment?.id ?? null,
+                    reason: commentBody?.trim() ?? null,
                   },
                 },
                 postCommitActivityPublications,
@@ -17890,8 +17994,12 @@ export function issueRoutes(
         existing.status === "blocked" &&
         issue.status === "todo" &&
         (req.body.status !== undefined || reopened);
-      const revalidatedRecoveryAction =
-        await revalidateActiveSourceRecoveryAfterCommittedWrite({
+      // The unblock transaction handled stranded cards. Never cancel a new
+      // recovery created after commit by replaying the pre-update snapshot.
+      const revalidatedRecoveryAction = statusChangedFromBlockedToTodo &&
+        (!activeRecoveryActionBeforeUpdate || activeRecoveryActionBeforeUpdate.kind === "stranded_assigned_issue")
+        ? await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id)
+        : await revalidateActiveSourceRecoveryAfterCommittedWrite({
           issue,
           trigger: "issue_update",
           actor,
@@ -18726,6 +18834,25 @@ export function issueRoutes(
           }
         }
 
+        // `dependentDisposition: "clear"`: a dependent left with only done
+        // blockers, or none, is woken as if its last blocker finished.
+        for (const cleared of cancelDispositionPlan?.summary.affected ?? []) {
+          if (cleared.action !== "cleared" || typeof dependencyReadinessSvc.getDependencyReadiness !== "function") continue;
+          const dependent = await svc.getById(cleared.issueId);
+          if (!dependent?.assigneeAgentId || ["backlog", "done", "cancelled"].includes(dependent.status)) continue;
+          const readiness = await dependencyReadinessSvc.getDependencyReadiness(dependent.id);
+          if (!readiness.isDependencyReady) continue;
+          await addDependencyResolvedWakeup({
+            agentId: dependent.assigneeAgentId,
+            dependentIssueId: dependent.id,
+            resolvedBlockerIssueId: issue.id,
+            blockerIssueIds: readiness.blockerIssueIds,
+            blockedTransitionAt: dependent.blockedTransitionAt,
+            source: "issue.blocker_cleared",
+            mutation: "blocker_cleared",
+          });
+        }
+
         const becameDone =
           existing.status !== "done" && issue.status === "done";
         if (becameDone) {
@@ -18924,6 +19051,29 @@ export function issueRoutes(
         }
       })();
 
+      if (cancelDispositionPlan && issue.status === "cancelled") {
+        const dispositionActor = {
+          agentId: actor.agentId ?? null,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+          runId: actor.agentId ? actor.runId : null,
+        };
+        if (cancelDispositionPlan.disposition === "cancel_chain") {
+          await cancelChainDependents(db, {
+            cancelled: issue,
+            plan: cancelDispositionPlan,
+            actor: dispositionActor,
+            cancelIssue: (dependentId) => svc.update(dependentId, {
+              status: "cancelled",
+              actorAgentId: dispositionActor.agentId,
+              actorRunId: dispositionActor.runId,
+              actorUserId: dispositionActor.userId,
+              workspaceSelectionActor: req.actor,
+            }),
+            addComment: svc.addComment as never,
+          });
+        }
+        await logCancelDependentDisposition(db, { cancelled: issue, plan: cancelDispositionPlan, actor: dispositionActor });
+      }
       await queueTaskWatchdogEvaluation(issue, actor.runId);
       const changes = issueResponse.changes ?? {};
       if (prefersMinimalIssueUpdateResponse(req)) {
@@ -18935,6 +19085,7 @@ export function issueRoutes(
           changes,
           comment,
           ...(parentAdjusted ? { parentAdjusted } : {}),
+          ...(cancelDispositionPlan ? { dependentDisposition: cancelDispositionPlan.summary } : {}),
         });
         return;
       }
@@ -18945,6 +19096,7 @@ export function issueRoutes(
         changes,
         comment,
         ...(parentAdjusted ? { parentAdjusted } : {}),
+        ...(cancelDispositionPlan ? { dependentDisposition: cancelDispositionPlan.summary } : {}),
       });
     },
   );

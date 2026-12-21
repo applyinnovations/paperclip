@@ -39,6 +39,8 @@ export const DELIVERY_QUEUES = {
   runEvidenceMigration: "run-evidence-migration",
   providerTraceRetention: "provider-trace-retention",
   heartbeatRunRetention: "heartbeat-run-retention",
+  heartbeatRunEventRetention: "heartbeat-run-event-retention",
+  runUsageReceiptRetention: "run-usage-receipt-retention",
   nativeRunnerEvidenceRetention: "native-runner-evidence-retention",
   skillVersionRetention: "skill-version-retention",
   externalObjectRefresh: "external-object-refresh",

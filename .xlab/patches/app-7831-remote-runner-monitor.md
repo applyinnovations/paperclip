@@ -1,0 +1,22 @@
+# Bound remote runner supervision inside each sandbox exec
+
+- Branch: APP-7831-long-poll-paperclip-runner-monitor-inside-the-sandbox-instead-of-exec-polling-every-1-s
+- Upstream status: Not yet offered. Generic native runner optimization.
+- Disposition: upstream-pr
+- Review-by: 2027-03-15
+- Why-not-Layer-0: The native session launcher owns the process check, exit proof and retry deadline. Providers cannot safely delay arbitrary shell requests or change the controller timeout. Existing patches for pod leases and callback traffic do not own this loop.
+
+APP-7831 reduces Kubernetes audit traffic by running the existing identity and
+process verifier locally between execs. The monitor checks before and after
+each of 22 short sleeps. Only a verified live process finishes the window
+with zero. The launcher still requires code 45 to collect exit diagnostics.
+
+A full window gets 25 seconds. If a retry has less time left, the probe uses
+the original single check within the remaining recovery budget. Keep recovery
+and signal commands one-shot. Drop this patch when upstream provides equivalent
+bounded supervision with prompt exit and identity failure reporting.
+
+In the affected executor suite, the hot-restart fixtures use the real host
+clock rate from PATH when a non-root Nix shell lacks a system getconf. This
+keeps the actual process start check in the local gate without changing
+production command lookup.

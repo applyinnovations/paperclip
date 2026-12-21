@@ -85,6 +85,8 @@ import type {
 import { validateProjectSnapshotRequest } from "./protocol.js";
 
 export interface TestHarnessOptions {
+  /** Supply the host outcome without emulating the server's execution policy. */
+  enterReviewStage?: PluginContext["issues"]["enterReviewStage"];
   /** Plugin manifest used to seed capability checks and metadata. */
   manifest: PaperclipPluginManifestV1;
   /** Optional capability override. Defaults to `manifest.capabilities`. */
@@ -1865,6 +1867,19 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         return (issueComments.get(issueId) ?? []).map((comment) =>
           comment.deletedAt ? { ...comment, body: "", presentation: null, metadata: null } : comment
         );
+      },
+      async enterReviewStage(input) {
+        requireCapability(manifest, capabilitySet, "issues.update");
+        requireCapability(manifest, capabilitySet, "issues.wakeup");
+        const issue = issues.get(input.issueId);
+        if (!isInCompany(issue, input.companyId)) throw new Error("Issue not found");
+        if (options.enterReviewStage) {
+          const result = await options.enterReviewStage(input);
+          if (result.outcome === "entered") issues.set(input.issueId, result.issue);
+          return result;
+        }
+        if (issue.status === "in_review") return { outcome: "already_in_review", issue };
+        throw new Error("Provide TestHarnessOptions.enterReviewStage for this transition");
       },
       async listExecutionDecisions(issueId, companyId) {
         requireCapability(manifest, capabilitySet, "issues.read");

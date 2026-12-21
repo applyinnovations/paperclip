@@ -3428,9 +3428,17 @@ describe("renderPaperclipWakePrompt", () => {
     expect(prompt).toContain("CHA-8 Ship the migration (blocked)");
     expect(prompt).toContain("execution_recovery_budget_exhausted");
     expect(prompt).toContain("Retry the run or reassign the task");
-    expect(prompt).toContain("reassign its existing task");
-    expect(prompt).toMatch(/escalate/i);
-    expect(prompt).toMatch(/block this issue/i);
+    expect(prompt).toContain("Reassign or supersede CHA-8");
+    const downstream = renderPaperclipWakePrompt({ ...payload, blockerStall: { ...payload.blockerStall,
+      relation: "blocker", recoveryAction: { ownerType: "board", status: "active" } } });
+    expect(downstream).toContain("notify the parent manager");
+    expect(downstream).toContain("Do not ask the Board to retry CHA-8");
+    for (const text of [prompt, downstream]) {
+      expect(text).toContain("Do not call request_human_input");
+      expect(text).toContain("request_confirmation");
+      expect(text).toContain('blocker.owner.kind: "agent"');
+      expect(text).not.toContain("until a user acts");
+    }
   });
 
   it("tells the agent to re-point, clear or close when a blocker is cancelled", () => {
@@ -3456,6 +3464,26 @@ describe("renderPaperclipWakePrompt", () => {
     expect(prompt).toMatch(/clear/i);
     expect(prompt).toContain("`cancelled` or `done`");
     expect(renderPaperclipWakePrompt({ ...payload, blockerCancelled: undefined })).not.toContain("A blocker was cancelled");
+  });
+
+  it("tells an escalated manager whose cancelled blocker it is deciding on", () => {
+    const prompt = renderPaperclipWakePrompt({
+      reason: "issue_blocker_cancelled",
+      issue: { id: "dependent-1", identifier: "APP-849", title: "Wire the export", status: "blocked", priority: "high" },
+      blockerCancelled: {
+        cancelledBlockerIssueId: "blocker-1",
+        cancelledBlockerIssueIdentifier: "APP-868",
+        cancelledBlockerIssueTitle: "Old export plan",
+        cancelledBlockerStatusVersion: 4,
+        blockerIssueIds: ["blocker-1"],
+        escalation: { ownerAgentId: "owner-1", ownerAgentName: "Builder", ownerUserId: null,
+          noticedAt: "2026-12-15T00:00:00.000Z", target: "manager" },
+      },
+    });
+    expect(prompt).toContain("## A cancelled blocker was left unresolved");
+    expect(prompt).toContain("Builder has not acted on it");
+    expect(prompt).toContain("the owner's manager");
+    expect(prompt).not.toContain("## A blocker was cancelled");
   });
 
   it("includes continuation and child issue summaries in structured wake context", () => {

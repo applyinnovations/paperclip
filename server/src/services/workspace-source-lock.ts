@@ -52,6 +52,42 @@ export function withWorkspaceSweep<T>(work: () => Promise<T>): Promise<T> {
   }));
 }
 
+/** Runs independent work outside any inherited source-lock or sweep scope while
+ * preserving `sourceLockAncestry` so reentrancy checks still apply. */
+export function outsideWorkspaceSourceScope<T>(work: () => T): T {
+  return sourceLocks.exit(() => sweepScope.exit(work));
+}
+
+function workspaceSourceLockKeys(input: { companyId: string; issueIds?: readonly string[]; projectIds?: readonly string[] }): string[] {
+  return [...new Set([
+    ...(input.issueIds ?? []).map(id => `isolated_repository_source:${input.companyId}:${id}`),
+    ...(input.projectIds ?? []).map(id => `managed_project_source:${input.companyId}:${id}`),
+  ])].sort();
+}
+
+/** True when any source key in `input` is currently held by an in-process gate. */
+export function isWorkspaceSourceGateHeld(
+  db: Db,
+  input: { companyId: string; issueIds?: readonly string[]; projectIds?: readonly string[] },
+): boolean {
+  const gates = gatesByDb.get(db);
+  if (!gates || gates.size === 0) return false;
+  return workspaceSourceLockKeys(input).some(key => gates.has(key));
+}
+
+/** True when any source key in `input` is already known busy in the active
+ * sweep scope or currently held by an in-process gate (O(1), no DB work). */
+export function isWorkspaceSourceBusy(
+  db: Db,
+  input: { companyId: string; issueIds?: readonly string[]; projectIds?: readonly string[] },
+): boolean {
+  const keys = workspaceSourceLockKeys(input);
+  const skipped = inWorkspaceSweep() ? sweepScope.getStore()?.busy : undefined;
+  if (skipped && keys.some(key => skipped.has(key))) return true;
+  const gates = gatesByDb.get(db);
+  return Boolean(gates && gates.size > 0 && keys.some(key => gates.has(key)));
+}
+
 export function workspaceSweepSkip(error: unknown) {
   return error instanceof Error && ["workspace_source_busy", "workspace_source_company_mismatch", "lifecycle_busy"].includes(error.message)
     ? error.message : null;
@@ -66,7 +102,7 @@ async function claimHold(scope: SourceLockScope, key: string) {
   // The advisory lock is ours; an earlier holder that lost it may still be
   // running, and then the source is not.
   assertActive(scope);
-  const claim = await claimWorkspaceSourceHold(key, scope.holderId, scope.writes);
+  const claim = await claimWorkspaceSourceHold(key, scope.holderId, scope.writes, scope.db);
   assertActive(scope);
   if (!claim.claimed) {
     logger.warn({ key, reason: claim.reason, previous: claim.previous }, "workspace source is quarantined: an earlier holder lost its lock and has not stopped");
@@ -302,10 +338,7 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
   action: (transaction: SourceTransaction) => Promise<T>, tryOnly = false, wait?: WorkspaceSourceLockWait): Promise<T> {
   if (wait && (!Number.isSafeInteger(wait.waitMs) || wait.waitMs < 1 || wait.waitMs > 2_147_483_647))
     throw new Error("workspace_source_wait_invalid");
-  const keys = [...new Set([
-    ...(input.issueIds ?? []).map(id => `isolated_repository_source:${input.companyId}:${id}`),
-    ...(input.projectIds ?? []).map(id => `managed_project_source:${input.companyId}:${id}`),
-  ])].sort();
+  const keys = workspaceSourceLockKeys(input);
   if (keys.length > WORKSPACE_SOURCE_KEY_LIMIT) throw new Error("workspace_source_scope_limit");
   assertNotFenced();
   const held = heldScope();

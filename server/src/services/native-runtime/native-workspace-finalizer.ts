@@ -248,7 +248,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
         try {
           const saved = await saveRemoteWorkspace({
             db: input.db, workspace, runId: input.runId, lease, target,
-            assertOwned: ownership.assertHeld,
+            signal: ownership.signal, assertOwned: ownership.assertHeld,
           });
           await ownership.assertHeld();
           return { status: "succeeded", exitCode: 0,
@@ -319,7 +319,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
             runId: input.runId,
             assertOwnership: ownership.assertHeld,
             restore: () => resumeNativeWorkspaceSync({
-              db: input.db, runId: input.runId, target, assertOwnership: ownership.assertHeld,
+              db: input.db, runId: input.runId, target, signal: ownership.signal, assertOwnership: ownership.assertHeld,
               onPhase: measureWorkspaceSyncPhase,
             }),
           });

@@ -312,6 +312,16 @@ PATCH /api/issues/{issueId}
 
 If the policy is removed (`null`) while a review is in progress, the execution state is cleared and the issue is returned to the original executor.
 
+### Stage provenance, Board approval guard, and CTO stage removal
+
+- **Server-recorded provenance (`addedBy`)**: Every newly added stage records `addedBy: { type: "agent" | "user" | "plugin", id }` server-side from the authenticated actor. Existing preserved stages keep their stored `addedBy`, and any client-supplied `addedBy` is ignored so agents cannot forge plugin or user provenance. Stages applied by `defaultIssueExecutionPolicy` or predating provenance tracking have no `addedBy` and fail closed for CTO removal (board users can still remove them).
+- **Agent Board approval stage guard (`422 board_approval_stage_not_allowed`)**: Agents cannot directly add a new `approval` stage with `user` participants on create or `PATCH`. Either let `paperclip-plugin-github` add the Board stage automatically for sensitive paths, or set `boardDecisionRef` on the stage to the ID of an `approved` approval in the same company. Invalid, foreign-company, or unapproved `boardDecisionRef` values return `422 invalid_board_decision_ref`. Board users, plugin actors, and project `defaultIssueExecutionPolicy` stages are unaffected.
+- **CTO removal of misrouted stages (`issue.execution_policy_stage_waived`)**: Agents cannot drop unsatisfied stages (`422 execution_policy_stages_protected`), except that a company CTO agent (`role: "cto"`) may drop them in a `PATCH` that includes a non-empty `comment` when every removed unsatisfied stage is either:
+  - a `review` stage with `requireReviewedSha: true` on an issue with no attached pull request, or
+  - a Board `approval` stage (`user` participants) with `addedBy.type === "agent"` and no `boardDecisionRef` (allowed even if the issue has an attached pull request).
+
+  Refusals return `422 execution_policy_stages_protected` with `details.reason` set to `not_cto`, `reason_required`, `stage_not_sha_review`, `stage_not_agent_added` (for user-, plugin-, project-default-, unknown-provenance, or `boardDecisionRef`-carrying stages), or `has_pull_request`. Accepted waivers log `issue.execution_policy_stage_waived` with `stageIds`, `stages` (`id`, `type`, `addedBy`), `commentId`, and `reason`.
+
 ### Advancing a stage (reviewer/approver approves)
 
 The active reviewer or approver transitions the issue to `done` with a comment. On the final stage this closes the issue only when the executor marked the work `done`; otherwise the issue returns to the executor in `in_progress` (see [Review Before Delivery Is Done](#review-before-delivery-is-done)):

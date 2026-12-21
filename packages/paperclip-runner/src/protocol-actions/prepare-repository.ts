@@ -83,7 +83,7 @@ export const prepareRepositoryAction = {
                   "url": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Existing HTTPS GitHub repository URL; uncataloged URLs use public anonymous access only."
+                    "description": "Existing HTTPS GitHub repository URL. Private URLs outside the catalog require GitHub read access for this trusted run."
                   }
                 },
                 "required": [

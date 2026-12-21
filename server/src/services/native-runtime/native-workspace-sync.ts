@@ -99,7 +99,7 @@ export interface NativeWorkspaceSyncReference {
 export interface PreparedNativeWorkspaceSync {
   mode: WorkspaceInboundMode;
   reference: NativeWorkspaceSyncReference;
-  restoreWorkspace(assertOwnership?: () => Promise<void>): Promise<void>;
+  restoreWorkspace(assertOwnership?: () => Promise<void>, signal?: AbortSignal): Promise<void>;
   cleanup(): Promise<void>;
 }
 
@@ -854,17 +854,25 @@ async function finalizePreparedRuntime(input: {
   runtime: PreparedAdapterExecutionTargetRuntime;
   descriptor: NativeWorkspaceSyncDescriptor;
   assertOwnership?: () => Promise<void>;
+  signal?: AbortSignal;
   onPhase?: RuntimeSpanRunner;
   onCheckpoint?: (metrics: WorkspaceCheckpointMetrics) => Promise<void>;
 }): Promise<NativeWorkspaceSyncReference> {
-  if (input.onPhase) await input.onPhase("workspace.restore", () => input.runtime.restoreWorkspace());
-  else await input.runtime.restoreWorkspace();
+  const restore = () => {
+    input.signal?.throwIfAborted();
+    return input.runtime.restoreWorkspace(undefined, input.signal);
+  };
+  if (input.onPhase) await input.onPhase("workspace.restore", restore);
+  else await restore();
   return measureRunPhase("execution.workspace_commit", async () => {
+    input.signal?.throwIfAborted();
     await input.assertOwnership?.();
+    input.signal?.throwIfAborted();
     const finalSnapshot =
       await import("@paperclipai/adapter-utils/workspace-restore-merge").then(
         ({ captureDirectorySnapshotOffThread: captureDirectorySnapshot }) =>
           captureDirectorySnapshot(input.descriptor.binding.localCwd, {
+            signal: input.signal,
             exclude: input.runtime.workspaceSyncSnapshot?.baseline.exclude ?? [],
             ignoredPaths: input.runtime.workspaceSyncSnapshot?.baseline.ignoredPaths,
             diskBacked: true,
@@ -876,6 +884,7 @@ async function finalizePreparedRuntime(input: {
       descriptor: input.descriptor,
       hostSha256: finalHostSha256,
     });
+    input.signal?.throwIfAborted();
     await writeRemoteStamp({ target: input.target, stamp });
     const finalizedDescriptor: NativeWorkspaceSyncDescriptor = {
       ...input.descriptor,
@@ -883,9 +892,13 @@ async function finalizePreparedRuntime(input: {
       finalizedAt: new Date().toISOString(),
       finalHostSha256,
     };
+    input.signal?.throwIfAborted();
     await input.assertOwnership?.();
+    input.signal?.throwIfAborted();
     const reference = await writeDescriptor(finalizedDescriptor);
+    input.signal?.throwIfAborted();
     await persistRunReference(input.db, input.runId, reference);
+    input.signal?.throwIfAborted();
     await persistLeaseStamp({
       db: input.db,
       leaseId: input.descriptor.binding.leaseId,
@@ -1143,7 +1156,7 @@ export async function prepareNativeWorkspaceSync(input: {
     get reference() {
       return reference;
     },
-    restoreWorkspace: async (assertOwnership) => {
+    restoreWorkspace: async (assertOwnership, signal) => {
       if (!restorePromise) {
         restorePromise = finalizePreparedRuntime({
           db: input.db,
@@ -1152,6 +1165,7 @@ export async function prepareNativeWorkspaceSync(input: {
           runtime: preparedRuntime,
           descriptor,
           assertOwnership,
+          signal,
           onPhase: input.onPhase,
           onCheckpoint: input.onCheckpoint,
         })
@@ -1201,9 +1215,11 @@ export async function resumeNativeWorkspaceSync(input: {
   runId: string;
   target: AdapterExecutionTarget;
   assertOwnership?: () => Promise<void>;
+  signal?: AbortSignal;
   onPhase?: RuntimeSpanRunner;
   onCheckpoint?: (metrics: WorkspaceCheckpointMetrics) => Promise<void>;
 }): Promise<boolean> {
+  input.signal?.throwIfAborted();
   if (input.target.kind !== "remote" || input.target.transport !== "sandbox") {
     throw new Error("workspace_sync_out_unrecoverable");
   }
@@ -1219,6 +1235,7 @@ export async function resumeNativeWorkspaceSync(input: {
   if (!reference) return false;
   if (run && await hasMigratedLegacyWorkspaceSource(input.db, { companyId: run.companyId, runId: input.runId, reference }))
     throw new Error("native_workspace_sync_source_migrated");
+  input.signal?.throwIfAborted();
   const existing = await readDescriptor({ runId: input.runId, reference });
   const providerLeaseId =
     input.target.sandboxLeaseAcquisition?.providerLeaseId ??
@@ -1229,6 +1246,7 @@ export async function resumeNativeWorkspaceSync(input: {
   ) {
     throw new Error("workspace_sync_out_unrecoverable");
   }
+  input.signal?.throwIfAborted();
   await input.assertOwnership?.();
   if (
     existing.descriptor.state === "finalized" &&
@@ -1241,8 +1259,10 @@ export async function resumeNativeWorkspaceSync(input: {
     if (
       !(await remoteStampMatches({ target: input.target, expected: stamp }))
     ) {
+      input.signal?.throwIfAborted();
       await writeRemoteStamp({ target: input.target, stamp });
     }
+    input.signal?.throwIfAborted();
     await persistLeaseStamp({
       db: input.db,
       leaseId: existing.descriptor.binding.leaseId,
@@ -1250,6 +1270,7 @@ export async function resumeNativeWorkspaceSync(input: {
     });
     return true;
   }
+  input.signal?.throwIfAborted();
   const runtime = await prepareRuntime({
     runId: input.runId,
     target: input.target,
@@ -1268,6 +1289,7 @@ export async function resumeNativeWorkspaceSync(input: {
     runtime,
     descriptor: existing.descriptor,
     assertOwnership: input.assertOwnership,
+    signal: input.signal,
     onPhase: input.onPhase,
     onCheckpoint: input.onCheckpoint,
   });

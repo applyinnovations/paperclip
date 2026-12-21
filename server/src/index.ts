@@ -26,6 +26,10 @@ import { registerGooglePendingRevocationWork } from "./services/google-pending-r
 import { registerGoogleTechnicalInformationWork } from "./services/google-technical-information-work.js";
 import { registerHeartbeatRunRetentionWork } from "./services/heartbeat-run-retention-work.js";
 import { heartbeatRunRetentionService } from "./services/heartbeat-run-retention.js";
+import { registerHeartbeatRunEventRetentionWork } from "./services/heartbeat-run-event-retention-work.js";
+import { registerRunUsageReceiptRetentionWork } from "./services/run-usage-receipt-retention-work.js";
+import { heartbeatRunEventRetentionService } from "./services/heartbeat-run-event-retention.js";
+import { runUsageReceiptRetentionService } from "./services/run-usage-receipt-retention.js";
 import { registerRunEvidenceMigrationWork } from "./services/run-evidence-migration-work.js";
 import { registerSkillVersionRetentionWork } from "./services/skill-version-retention-work.js";
 import { registerDatabaseBackupWork } from "./services/database-backup-work.js";
@@ -1636,6 +1640,35 @@ async function startServerWithDatabaseTeardown(
     trackHeartbeatSchedulerWork(heartbeatRunRetentionWork.ready);
     server.on("close", heartbeatRunRetentionWork.stop);
   }
+  const heartbeatRunEventRetentionWork = config.heartbeatRunEventRetentionDays > 0
+    ? registerHeartbeatRunEventRetentionWork(
+      deliveryWork,
+      heartbeatRunEventRetentionService(db as any, {
+        retentionDays: config.heartbeatRunEventRetentionDays,
+        verboseRetentionHours: config.heartbeatRunEventVerboseRetentionHours,
+      }),
+      () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby(),
+    )
+    : null;
+  if (heartbeatRunEventRetentionWork) {
+    trackHeartbeatSchedulerWork(heartbeatRunEventRetentionWork.ready);
+    server.on("close", heartbeatRunEventRetentionWork.stop);
+  }
+  const runUsageReceiptRetentionWork = config.runUsageReceiptRetentionEnabled
+    ? registerRunUsageReceiptRetentionWork(
+      deliveryWork,
+      runUsageReceiptRetentionService(db as any, {
+        dryRun: config.runUsageReceiptRetentionDryRun,
+        tierADays: config.runUsageReceiptRetentionTierADays,
+        tierBDays: config.runUsageReceiptRetentionTierBDays,
+      }),
+      () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby(),
+    )
+    : null;
+  if (runUsageReceiptRetentionWork) {
+    trackHeartbeatSchedulerWork(runUsageReceiptRetentionWork.ready);
+    server.on("close", runUsageReceiptRetentionWork.stop);
+  }
   const executionSchedule = executionControlSchedule(db);
   const workspaceRecoveryRuntime = environmentRuntimeService(db, { pluginWorkerManager });
   const nativeRunnerEvidenceRetentionWorker = config.nativeHarnessBackupExpirationEnabled
@@ -2647,6 +2680,8 @@ async function startServerWithDatabaseTeardown(
     await preDrain.run("google_pending_revocation_stop", () => googlePendingRevocationWork.stop());
     await preDrain.run("google_technical_information_stop", () => googleTechnicalInformationWork.stop());
     if (heartbeatRunRetentionWork) await preDrain.run("heartbeat_run_retention_stop", () => heartbeatRunRetentionWork.stop());
+    if (heartbeatRunEventRetentionWork) await preDrain.run("heartbeat_run_event_retention_stop", () => heartbeatRunEventRetentionWork.stop());
+    if (runUsageReceiptRetentionWork) await preDrain.run("run_usage_receipt_retention_stop", () => runUsageReceiptRetentionWork.stop());
     await preDrain.run("skill_version_retention_dispose", async () => {
       await skillVersionRetentionWorker?.dispose();
     });

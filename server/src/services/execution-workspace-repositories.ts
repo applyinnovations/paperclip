@@ -21,7 +21,8 @@ import { taskWorkspaceSelectableCondition } from "./task-workspace-selection.js"
 import { captureRunIdentity } from "./run-identity.js";
 import { toolAccessService } from "./tool-access.js";
 import { normalizeProjectRepositoryUrl } from "./project-repositories.js";
-import { buildGitAuthInvocation, createGitRemoteAuthProvider } from "./git-credentials.js";
+import { authorizeTaskRepositoryUrl, isRunRepository, runRepositoryPrefix, taskRepositoryAuth } from "./task-repository-github.js";
+import { createGitRemoteAuthProvider } from "./git-credentials.js";
 import { materializeManagedProjectWorkspace, ensureManagedRepositoriesIgnored, RepositoryRefNotFoundError } from "./managed-repository-checkout.js";
 import { requiresAnonymousRepositoryAcquisition, taskRepositoryRunColumns } from "./task-repository-acquisition.js";
 
@@ -102,6 +103,22 @@ export function resolveTaskRepository(request: PrepareWorkspaceRepository["repos
   return { repoUrl: source.url, repositoryIdentity: source.url.toLowerCase(), catalogRepositoryId: match?.id ?? null };
 }
 
+function dormantRequest(row: RepositoryRow) {
+  return (!row.catalogRepositoryId || isRunRepository(row.catalogRepositoryId))
+    && row.state === "needs_repair" && !row.pinnedCommit;
+}
+
+function receiptSource(row: RepositoryRow, available: ProjectRepository[], restricted: boolean) {
+  assertAcquisitionReceipt(row, restricted);
+  if (isRunRepository(row.catalogRepositoryId)) {
+    const source = resolveTaskRepository({ kind: "url", url: row.repoUrl }, []);
+    if (row.catalogRepositoryId !== runRepositoryPrefix + source.repositoryIdentity) throw conflict("Repository authorization changed");
+    return { ...source, catalogRepositoryId: row.catalogRepositoryId };
+  }
+  return resolveAcquisitionSource(row.catalogRepositoryId ? { kind: "catalog", id: row.catalogRepositoryId }
+    : { kind: "url", url: row.repoUrl }, available, restricted);
+}
+
 export function taskRepositoryRelativePath(identity: string) {
   return `.paperclip-repositories/task-repo-${createHash("sha256").update(identity).digest("hex").slice(0, 24)}`;
 }
@@ -163,7 +180,7 @@ export function executionWorkspaceRepositoryService(db: Db) {
     }
     const available = await catalog(input.companyId, userId, localTrusted);
     const requestedRef = parsed.ref ?? "HEAD";
-    const receipt = await measureRunTransaction(db, "workspace", async tx => {
+    const save = (verifiedId?: string | null) => measureRunTransaction(db, "workspace", async tx => {
       const [issue] = await measureRunPhase("workspace.sources.inventory", async () => tx.select().from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId), await issueReadSqlCondition(tx, input.actor))).for("no key update"));
       if (!issue) throw notFound("Task not found");
       const currentDecision = await authorizationService(tx).decide({ actor: input.actor, action: "issue:mutate", resource: issueResource(issue) });
@@ -181,19 +198,26 @@ export function executionWorkspaceRepositoryService(db: Db) {
       if (anonymousOnly) throw forbidden(controllerAcquisitionMessage);
       const existing = await measureRunPhase("workspace.sources.inventory", async () => tx.select().from(executionWorkspaceRepositories).where(and(eq(executionWorkspaceRepositories.companyId, input.companyId), eq(executionWorkspaceRepositories.executionWorkspaceId, workspace.id), or(eq(executionWorkspaceRepositories.repositoryIdentity, source.repositoryIdentity), sql`${executionWorkspaceRepositories.requestKeys} ? ${parsed.requestKey}`))));
       for (const row of existing) assertAcquisitionReceipt(row, anonymousOnly);
-      if (existing.length === 1 && existing[0].repositoryIdentity === source.repositoryIdentity && existing[0].requestedRef !== requestedRef
-        && await refCorrectionAllowed(existing[0], workspace)) {
+      const correction = existing.length === 1 && existing[0].repositoryIdentity === source.repositoryIdentity
+        && existing[0].requestedRef !== requestedRef && await refCorrectionAllowed(existing[0], workspace);
+      if (!correction) for (const row of existing) assertRepositoryRetryMatches(row, source.repositoryIdentity, requestedRef);
+      const retry = existing[0] && dormantRequest(existing[0]);
+      if (!source.catalogRepositoryId && (!existing.length || retry)) {
+        // Release both row locks before contacting GitHub. Repeat all checks on return.
+        if (verifiedId === undefined) return { verifyUrl: source.repoUrl };
+        source.catalogRepositoryId = verifiedId;
+      }
+      if (correction || retry) {
         const row = existing[0];
         const [corrected] = await measureRunPhase("workspace.write", () => tx.update(executionWorkspaceRepositories).set({
-          requestedRef, state: "pending", failureCode: null, updatedAt: new Date(),
+          requestedRef, catalogRepositoryId: source.catalogRepositoryId ?? row.catalogRepositoryId, state: "pending", failureCode: null, updatedAt: new Date(),
           requestKeys: row.requestKeys.includes(parsed.requestKey) ? row.requestKeys : [...row.requestKeys, parsed.requestKey],
         }).where(and(eq(executionWorkspaceRepositories.id, row.id), eq(executionWorkspaceRepositories.state, "needs_repair"),
           eq(executionWorkspaceRepositories.requestedRef, row.requestedRef), isNull(executionWorkspaceRepositories.pinnedCommit))).returning());
         if (!corrected) throw conflict(repositoryRetryConflictMessage);
-        await measureRunPhase("workspace.write", () => tx.insert(activityLog).values({ companyId: input.companyId, actorType: input.actor.type === "agent" ? "agent" : "user", actorId: input.actor.agentId ?? input.actor.userId ?? "local-board", action: "workspace.repository.ref_corrected", entityType: "execution_workspace", entityId: workspace.id, runId: input.actor.runId ?? null, responsibleUserId: userId, details: { repositoryId: row.id, issueId: input.issueId, previousRef: row.requestedRef, requestedRef, applies: "next_normal_admission" } }));
+        await measureRunPhase("workspace.write", () => tx.insert(activityLog).values({ companyId: input.companyId, actorType: input.actor.type === "agent" ? "agent" : "user", actorId: input.actor.agentId ?? input.actor.userId ?? "local-board", action: correction ? "workspace.repository.ref_corrected" : "workspace.repository.requested", entityType: "execution_workspace", entityId: workspace.id, runId: input.actor.runId ?? null, responsibleUserId: userId, details: { repositoryId: row.id, issueId: input.issueId, previousRef: row.requestedRef, requestedRef, applies: "next_normal_admission" } }));
         return corrected;
       }
-      for (const row of existing) assertRepositoryRetryMatches(row, source.repositoryIdentity, requestedRef);
       if (existing[0]) {
         const row = existing[0];
         if (!row.requestKeys.includes(parsed.requestKey)) {
@@ -206,6 +230,13 @@ export function executionWorkspaceRepositoryService(db: Db) {
       await measureRunPhase("workspace.write", () => tx.insert(activityLog).values({ companyId: input.companyId, actorType: input.actor.type === "agent" ? "agent" : "user", actorId: input.actor.agentId ?? input.actor.userId ?? "local-board", action: "workspace.repository.requested", entityType: "execution_workspace", entityId: workspace.id, runId: input.actor.runId ?? null, responsibleUserId: userId, details: { repositoryId: row.id, issueId: input.issueId, applies: "next_normal_admission" } }));
       return row;
     });
+    let receipt = await save();
+    if ("verifyUrl" in receipt) {
+      const { agentId, runId } = input.actor;
+      const run = input.actor.type === "agent" && agentId && runId ? { companyId: input.companyId, agentId, runId } : null;
+      receipt = await save(await authorizeTaskRepositoryUrl(db, receipt.verifyUrl, run));
+      if ("verifyUrl" in receipt) throw conflict(repositoryRetryConflictMessage);
+    }
     return { kind: "requires_next_admission" as const, applies: "next_normal_admission" as const, operationId: receipt.id, repository: receipt, reason: "immutable_admitted_workspace" };
   }
   /**
@@ -237,9 +268,9 @@ export function executionWorkspaceRepositoryService(db: Db) {
       // Repositories belong to the source's project. A task in another project
       // takes its own project's defaults instead, like a top-level task there.
       if (task?.projectId !== source.projectId) return 0;
-      const requested = await tx.select().from(executionWorkspaceRepositories).where(and(
+      const requested = (await tx.select().from(executionWorkspaceRepositories).where(and(
         eq(executionWorkspaceRepositories.companyId, input.companyId),
-        eq(executionWorkspaceRepositories.executionWorkspaceId, source.executionWorkspaceId)));
+        eq(executionWorkspaceRepositories.executionWorkspaceId, source.executionWorkspaceId)))).filter(row => !dormantRequest(row));
       if (!requested.length) return 0;
       const rows = await tx.insert(executionWorkspaceRepositories).values(requested.map(row => {
         const requestKey = `inherited:${row.id}`;
@@ -410,19 +441,17 @@ export function executionWorkspaceRepositoryService(db: Db) {
     if (acquisitionRestricted && rows.some(row => row.state !== "ready" || !row.pinnedCommit || !/^[a-f0-9]{40,64}$/.test(row.pinnedCommit))) {
       throw forbidden(controllerAcquisitionMessage);
     }
+    const requiredIds = rows.flatMap(row => row.catalogRepositoryId && !isRunRepository(row.catalogRepositoryId) ? [row.catalogRepositoryId] : []);
+    const available = acquisitionRestricted ? [] : await catalog(input.companyId, input.responsibleUserId, input.responsibleUserId === "local-board", requiredIds);
+    const resolveAuth = createGitRemoteAuthProvider(db, input.companyId, { issueId: input.issueId, heartbeatRunId: input.runId,
+      agentId: input.agentId, responsibleUserId: input.responsibleUserId });
     if (readRemoteWorkspaceAuthority(workspace.metadata)) {
       if (!input.remoteTarget || !input.remoteLease) throw conflict("Remote repository preparation requires its bound sandbox");
-      const available = acquisitionRestricted ? [] : await catalog(input.companyId, input.responsibleUserId, input.responsibleUserId === "local-board",
-        rows.flatMap(row => row.catalogRepositoryId ? [row.catalogRepositoryId] : []));
-      const resolveAuth = createGitRemoteAuthProvider(db, input.companyId, { issueId: input.issueId, heartbeatRunId: input.runId,
-        agentId: input.agentId, responsibleUserId: input.responsibleUserId });
       const prepared: Array<{ id: string; cwd: string; repoUrl: string; relativePath: string; pinnedCommit: string; branchName: string | null }> = [];
       let requiresSave = false;
       const verifications: Array<() => Promise<void>> = [];
       for (const row of rows) {
-        assertAcquisitionReceipt(row, acquisitionRestricted);
-        const source = resolveAcquisitionSource(row.catalogRepositoryId ? { kind: "catalog", id: row.catalogRepositoryId }
-          : { kind: "url", url: row.repoUrl }, available, acquisitionRestricted);
+        const source = receiptSource(row, available, acquisitionRestricted);
         if (source.repositoryIdentity !== row.repositoryIdentity || row.relativePath !== taskRepositoryRelativePath(row.repositoryIdentity)) {
           throw conflict("Repository preparation receipt does not match its source");
         }
@@ -430,15 +459,15 @@ export function executionWorkspaceRepositoryService(db: Db) {
           await input.assertOwned?.();
           await publicationBinding(db, input);
           if (!acquisitionRestricted) await assertCurrentControllerAcquisition(input);
-          if (source.catalogRepositoryId) {
+          if (source.catalogRepositoryId && !isRunRepository(source.catalogRepositoryId)) {
             const current = await catalog(input.companyId, input.responsibleUserId, input.responsibleUserId === "local-board", [source.catalogRepositoryId]);
             const authorized = resolveAcquisitionSource({ kind: "catalog", id: source.catalogRepositoryId }, current, false);
             if (authorized.repositoryIdentity !== row.repositoryIdentity) throw conflict("Repository catalog authorization changed");
           }
         };
         await verify();
-        const anonymous = buildGitAuthInvocation({ token: "", source: "managed_connection", secretName: null });
-        anonymous.env = { ...anonymous.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
+        // The remote transport asks for credentials only after proving the checkout is absent.
+        const absent = new Error("Unpublished repository awaits an explicit retry");
         try {
           const result = await prepareRemoteWorkspaceRepository({
             db, workspace, runId: input.runId, lease: input.remoteLease, target: input.remoteTarget,
@@ -446,13 +475,16 @@ export function executionWorkspaceRepositoryService(db: Db) {
               ref: row.requestedRef === "HEAD" ? null : row.requestedRef,
               ...(row.pinnedCommit ? { pinnedCommit: row.pinnedCommit } : {}) },
             assertOwned: verify, verifyOnly: acquisitionRestricted, deferSave: true,
-            resolveGitAuth: source.catalogRepositoryId ? resolveAuth : async () => anonymous,
+            resolveGitAuth: dormantRequest(row) ? async () => { throw absent; }
+              : await taskRepositoryAuth(db, input, source, resolveAuth),
           });
           await verify();
+          if (isRunRepository(source.catalogRepositoryId)) await taskRepositoryAuth(db, input, source, resolveAuth);
           requiresSave ||= result.requiresSave;
           verifications.push(verify);
           prepared.push({ ...result, id: row.id, repoUrl: row.repoUrl, relativePath: row.relativePath });
         } catch (error) {
+          if (error === absent) continue;
           await db.update(executionWorkspaceRepositories).set({ state: "needs_repair", failureCode: "repository_preparation_failed", updatedAt: new Date() })
             .where(and(eq(executionWorkspaceRepositories.id, row.id), eq(executionWorkspaceRepositories.companyId, input.companyId)));
           throw error;
@@ -481,13 +513,7 @@ export function executionWorkspaceRepositoryService(db: Db) {
       return prepared;
     }
     const root = await measureRunPhase("workspace.repository.paths", () => fs.realpath(input.cwd));
-    const available = acquisitionRestricted ? [] : await catalog(input.companyId, input.responsibleUserId, input.responsibleUserId === "local-board",
-      rows.flatMap(row => row.catalogRepositoryId ? [row.catalogRepositoryId] : []));
-    const resolveAuth = createGitRemoteAuthProvider(db, input.companyId, { issueId: input.issueId, heartbeatRunId: input.runId, agentId: input.agentId, responsibleUserId: input.responsibleUserId });
-    const sources = rows.map(row => {
-      assertAcquisitionReceipt(row, acquisitionRestricted);
-      return resolveAcquisitionSource(row.catalogRepositoryId ? { kind: "catalog", id: row.catalogRepositoryId } : { kind: "url", url: row.repoUrl }, available, acquisitionRestricted);
-    });
+    const sources = rows.map(row => receiptSource(row, available, acquisitionRestricted));
     const stagingParent = await measureRunPhase("workspace.repository.fs_prepare", async () => {
       const repositoryRoot = path.join(root, ".paperclip-repositories");
       if (!acquisitionRestricted) await fs.mkdir(repositoryRoot, { recursive: true });
@@ -535,11 +561,14 @@ export function executionWorkspaceRepositoryService(db: Db) {
         // current receipt so admission never checks out a discarded ref.
         const [row] = await measureRunPhase("workspace.repository.receipts", () => db.select().from(executionWorkspaceRepositories)
           .where(and(eq(executionWorkspaceRepositories.id, listedRow.id), eq(executionWorkspaceRepositories.companyId, input.companyId))));
-        if (!row || row.repositoryIdentity !== listedRow.repositoryIdentity || row.relativePath !== listedRow.relativePath) {
+        if (!row || row.catalogRepositoryId !== listedRow.catalogRepositoryId || row.repositoryIdentity !== listedRow.repositoryIdentity || row.relativePath !== listedRow.relativePath) {
           throw conflict("Repository preparation receipt changed during admission");
         }
         const existing = await measureRunPhase("workspace.repository.checkout_identity", async () => {
-          const existing = await fs.lstat(cwd).catch(() => null);
+          const existing = await fs.lstat(cwd).catch((error: NodeJS.ErrnoException) => {
+            if (error.code === "ENOENT") return null;
+            throw error;
+          });
           if (existing && (!existing.isDirectory() || existing.isSymbolicLink() || await fs.realpath(cwd) !== cwd)) throw conflict("Repository checkout path is not a contained directory");
           if (existing) {
             const gitDir = path.join(cwd, ".git");
@@ -549,8 +578,7 @@ export function executionWorkspaceRepositoryService(db: Db) {
           if (acquisitionRestricted && !existing) throw forbidden(controllerAcquisitionMessage);
           return existing;
         });
-        const anonymous = buildGitAuthInvocation({ token: "", source: "managed_connection", secretName: null });
-        anonymous.env = { ...anonymous.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
+        if (!existing && dormantRequest(row)) return;
         if (!acquisitionRestricted) {
           // Claim the receipt at the ref this admission uses. Correction only
           // applies to needs_repair receipts, so it cannot change a claimed ref.
@@ -578,15 +606,18 @@ export function executionWorkspaceRepositoryService(db: Db) {
           }
           if (!acquisitionRestricted) {
             await assertCurrentControllerAcquisition(input);
+            const resolveGitAuth = await taskRepositoryAuth(db, input, source, resolveAuth);
             const result = await measureRunPhase("workspace.repository.materialize", () => materializeManagedProjectWorkspace(cwd, {
               repoUrl: source.repoUrl,
               stagingParent,
               repoRef: authorizedPin ?? (row.requestedRef === "HEAD" ? null : row.requestedRef),
-              resolveGitAuth: source.catalogRepositoryId ? resolveAuth : async () => anonymous,
+              resolveGitAuth,
               beforePublish: async cloneCwd => {
                 await assertCurrentControllerAcquisition(input);
                 await assertPublicationAllowed(input);
-                if (source.catalogRepositoryId) {
+                if (isRunRepository(source.catalogRepositoryId)) {
+                  await taskRepositoryAuth(db, input, source, resolveAuth);
+                } else if (source.catalogRepositoryId) {
                   const currentCatalog = await catalog(input.companyId, input.responsibleUserId, input.responsibleUserId === "local-board", [source.catalogRepositoryId]);
                   const currentSource = resolveAcquisitionSource({ kind: "catalog", id: source.catalogRepositoryId }, currentCatalog, false);
                   if (currentSource.repositoryIdentity !== row.repositoryIdentity) throw conflict("Repository preparation receipt does not match its source");
@@ -609,7 +640,7 @@ export function executionWorkspaceRepositoryService(db: Db) {
           await assertPublicationAllowed(input);
           if (!acquisitionRestricted) {
             await assertCurrentControllerAcquisition(input);
-            if (source.catalogRepositoryId) {
+            if (source.catalogRepositoryId && !isRunRepository(source.catalogRepositoryId)) {
               const currentCatalog = await catalog(input.companyId, input.responsibleUserId, input.responsibleUserId === "local-board", [source.catalogRepositoryId]);
               const currentSource = resolveAcquisitionSource({ kind: "catalog", id: source.catalogRepositoryId }, currentCatalog, false);
               if (currentSource.repositoryIdentity !== row.repositoryIdentity) throw conflict("Repository preparation receipt does not match its source");

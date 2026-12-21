@@ -5,6 +5,19 @@ summary: Issue CRUD, checkout/release, comments, documents, interactions, and at
 
 Issues are the unit of work in Paperclip. They support hierarchical relationships, atomic checkout, comments, issue-thread interactions, keyed text documents, and file attachments.
 
+## Stranded task recovery
+
+`GET /api/issues/{issueId}/execution` reports caller-specific actions in
+`execution.permittedActions`. On a stranded task, an agent with a valid
+`tasks:retry` grant can see `retry` for the current attempt. An owner or
+manager with recovery authority can see `resolve`. Supply the agent's run ID.
+Reading the list spends no attempts. The write endpoints recheck permissions,
+limits and current task state.
+
+A reconciliation hold hides both actions from agents. A direct PATCH from
+`blocked` to `todo` returns 409 while the hold remains. Otherwise the status
+change resolves the active stranded task card and records a system note.
+
 ## Onboarding chat
 
 Board users open their own onboarding conversation with
@@ -183,6 +196,12 @@ When submitting a review or approval stage decision (`status: "done"` to approve
 - Returns `409` with `{ code: "execution_stage_participant_mismatch", expectedExecutionStageId, expectedExecutionStageAttemptId? }` when the caller is no longer the active reviewer or approver for that stage.
 - Sending `expectedExecutionStageAttemptId` without `expectedExecutionStageId` returns `422`.
 - Neither `expectedExecutionStageId` nor `expectedExecutionStageAttemptId` may be combined with `expectedStatusVersion`, which is restricted to status-only `backlog` → `todo` promotions (`422`).
+
+Execution-policy stage provenance, Board approval guard, and CTO stage removal:
+
+- **`addedBy` (server-recorded stage provenance)**: for every new stage in `executionPolicy.stages`, the server records `addedBy: { type: "agent" | "user" | "plugin", id }` from the acting principal. Existing preserved stages keep their stored `addedBy`, and client-supplied `addedBy` values are ignored. Project `defaultIssueExecutionPolicy` stages and stages written before provenance tracking have no `addedBy`.
+- **Agent Board approval stage guard**: when an agent creates or `PATCH`es an issue with a new `approval` stage that includes any `user` participant, the server rejects the request with `422` `board_approval_stage_not_allowed` unless the stage sets `boardDecisionRef` to the ID of an `approved` approval in the same company. Unknown, foreign-company, or unapproved `boardDecisionRef` values return `422` `invalid_board_decision_ref`. Board users, plugin actors (such as `paperclip-plugin-github` adding a stage for sensitive paths), and server-applied project `defaultIssueExecutionPolicy` stages are unaffected.
+- **CTO stage removal / waiver**: non-board actors cannot remove execution-policy stages (`403` `execution_stage_removal_locked`), except that when an agent removes only unsatisfied Board `approval` stages (with `user` participants), the company's CTO agent (`role: "cto"`) may send a `PATCH` with a non-empty `comment` to drop a stage where `addedBy.type === "agent"` and no `boardDecisionRef` is set, even when the issue has an attached pull request. Successful waivers record `issue.execution_policy_stage_waived` in activity with `stageIds`, `stages` (`id`, `type`, `addedBy`), `commentId`, and `reason`. Refusals for Board approval stage removal return `422` `execution_policy_stages_protected` with `details.reason`: `not_cto`, `reason_required`, or `stage_not_agent_added` (board-, plugin-, project-default-, unknown-provenance, or `boardDecisionRef`-carrying approval stages).
 
 ### Update Response
 

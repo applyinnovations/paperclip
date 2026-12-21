@@ -1036,6 +1036,9 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
           return callHost("issues.listComments", { issueId, companyId });
         },
 
+        async enterReviewStage(input) {
+          return callHost("issues.enterReviewStage", input);
+        },
         async listExecutionDecisions(issueId: string, companyId: string) {
           return callHost("issues.listExecutionDecisions", { issueId, companyId });
         },

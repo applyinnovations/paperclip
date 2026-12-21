@@ -147,3 +147,33 @@ describe("issues.listExecutionDecisions host handler", () => {
     expect(listExecutionDecisions).toHaveBeenCalledWith({ issueId: "issue-1", companyId: "company-1" });
   });
 });
+
+describe("issues.enterReviewStage", () => {
+  const input = { issueId: "issue-1", companyId: "company-1", metadata: { headSha: SHA } };
+  const record = issue(input.issueId, input.companyId);
+  const result = { outcome: "already_in_review" as const, issue: record };
+
+  it("requires both capabilities and enforces invocation scope before dispatch", async () => {
+    const enterReviewStage = vi.fn(async () => result);
+    const services = { issues: { enterReviewStage } } as unknown as HostServices;
+    const handler = (capabilities: PaperclipPluginManifestV1["capabilities"]) =>
+      createHostClientHandlers({ pluginId: "paperclip.test", capabilities, services })["issues.enterReviewStage"];
+    await expect(handler(["issues.update"])(input)).rejects.toBeInstanceOf(CapabilityDeniedError);
+    await expect(handler(["issues.wakeup"])(input)).rejects.toBeInstanceOf(CapabilityDeniedError);
+    const allowed = handler(["issues.update", "issues.wakeup"]);
+    await expect(allowed(input, { invocationScope: { companyId: "foreign" } })).rejects.toBeInstanceOf(InvocationScopeDeniedError);
+    expect(enterReviewStage).not.toHaveBeenCalled();
+    await expect(allowed(input, { invocationScope: { companyId: input.companyId } })).resolves.toEqual(result);
+    expect(enterReviewStage).toHaveBeenCalledWith(input);
+  });
+
+  it("checks the seed's company before calling a harness override", async () => {
+    const enterReviewStage = vi.fn(async () => result);
+    const harness = createTestHarness({ manifest: manifest(["issues.update", "issues.wakeup"]), enterReviewStage });
+    harness.seed({ issues: [record] });
+    await expect(harness.ctx.issues.enterReviewStage({ ...input, companyId: "other" })).rejects.toThrow(/not found/);
+    expect(enterReviewStage).not.toHaveBeenCalled();
+    await expect(harness.ctx.issues.enterReviewStage(input)).resolves.toEqual(result);
+    expect(enterReviewStage).toHaveBeenCalledWith(input);
+  });
+});

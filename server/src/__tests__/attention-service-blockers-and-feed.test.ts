@@ -38,6 +38,7 @@ import { attentionRoutes } from "../routes/attention.js";
 import { attentionService } from "../services/attention.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { decisionHistoryService } from "../services/decision-history.js";
+import { decisionRetentionService } from "../services/decision-retention.js";
 import { listAttentionExhaustedRuns } from "../services/attention-exhausted-runs.js";
 import { agentService } from "../services/agents.js";
 import { ROUTABLE_BLOCKED_ROLLOUT_AT } from "../services/routable-blocked.js";
@@ -930,5 +931,139 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
       expect(byKey.get(key)).toMatchObject({ shelf: true, retentionDays: 30, archivedAt: null });
     }
     expect(byKey.get(`approval:${queueApprovalId}`)).toMatchObject({ shelf: true, retentionDays: 10 });
+  });
+
+  // APP-5695: 3+ hop blocked chain with intermediate unblockDescriptors collapses onto 1 root card.
+  it("collapses a 3-hop blocked chain with intermediate unblockDescriptors onto 1 root blocker card across feed, summaryOnly, and retention", async () => {
+    const { companyId } = await seedCompany("ACH");
+    const transitionAt = new Date(ROUTABLE_BLOCKED_ROLLOUT_AT.getTime() + 60_000);
+    const rootId = await insertIssue({
+      companyId,
+      identifier: "ACH-1",
+      title: "Root blocker",
+      status: "todo",
+    });
+    const buildId = await insertIssue({
+      companyId,
+      identifier: "ACH-2",
+      title: "Build child",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Unblock build" },
+      blockedTransitionAt: transitionAt,
+    });
+    const releaseId = await insertIssue({
+      companyId,
+      identifier: "ACH-3",
+      title: "Release child",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Unblock release" },
+      blockedTransitionAt: transitionAt,
+    });
+    const verifyId = await insertIssue({
+      companyId,
+      identifier: "ACH-4",
+      title: "Verify child",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Unblock verify" },
+      blockedTransitionAt: transitionAt,
+    });
+    await db.insert(issueRelations).values([
+      { companyId, issueId: rootId, relatedIssueId: buildId, type: "blocks" },
+      { companyId, issueId: buildId, relatedIssueId: releaseId, type: "blocks" },
+      { companyId, issueId: releaseId, relatedIssueId: verifyId, type: "blocks" },
+    ]);
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+    const feedBlockers = feed.items.filter((item) => item.sourceKind === "blocker_attention");
+    expect(feedBlockers).toHaveLength(1);
+    expect(feedBlockers[0]).toMatchObject({
+      dedupKey: `blocker:${rootId}`,
+      subject: { id: rootId, identifier: "ACH-1" },
+      whyNow: "Blocks 3 tasks and needs human attention.",
+      detail: { kind: "blocker", blockedTaskCount: 3 },
+    });
+    expect(feed.countsBySourceKind.blocker_attention).toBe(1);
+
+    const summaryOnly = await attentionService(db).list(companyId, { userId: "board-user", summaryOnly: true });
+    const summaryBlockers = summaryOnly.items.filter((item) => item.sourceKind === "blocker_attention");
+    expect(summaryBlockers).toHaveLength(1);
+    expect(summaryBlockers[0]).toMatchObject({
+      dedupKey: `blocker:${rootId}`,
+      subject: { id: rootId },
+      whyNow: "Blocks 3 tasks and needs human attention.",
+      detail: { kind: "blocker", blockedTaskCount: 3 },
+    });
+    expect(summaryOnly.countsBySourceKind.blocker_attention).toBe(1);
+
+    const badgeSummary = await attentionService(db).summary(companyId, { userId: "board-user" });
+    expect(badgeSummary.countsBySourceKind.blocker_attention).toBe(1);
+    expect(badgeSummary.totalCount).toBe(feed.totalCount);
+
+    // Decision retention agrees: intermediate blocked issues behind an upstream root are not eligible.
+    const authActor = { type: "board" as const, source: "local_implicit" as const, userId: "board-user", companyIds: [companyId], isInstanceAdmin: true };
+    const actor = { actorType: "user" as const, actorId: "board-user", agentId: null, userId: "board-user", runId: null, agentApiKeyId: null, responsibleUserId: "board-user" };
+    for (const intermediateId of [buildId, releaseId, verifyId]) {
+      await expect(decisionRetentionService(db).setKeep({
+        companyId, sourceKind: "blocker_attention", sourceId: intermediateId, keep: true, authActor, actor,
+      })).rejects.toMatchObject({ status: 404 });
+    }
+    // Root blocker card materialized by feed remains keepable.
+    await expect(decisionRetentionService(db).setKeep({
+      companyId, sourceKind: "blocker_attention", sourceId: rootId, keep: true, authActor, actor,
+    })).resolves.toMatchObject({ keep: true });
+  });
+
+  // APP-5695: multiple dependents of one cancelled blocker collapse into 1 card with transitive count.
+  it("collapses multiple dependents of a cancelled blocker into one cancelled-blocker card with Blocks N tasks", async () => {
+    const { companyId } = await seedCompany("ACC");
+    const cancelledId = await insertIssue({
+      companyId,
+      identifier: "ACC-1",
+      title: "Cancelled dependency",
+      status: "cancelled",
+    });
+    const depOneId = await insertIssue({
+      companyId,
+      identifier: "ACC-2",
+      title: "First dependent",
+      status: "blocked",
+    });
+    const depTwoId = await insertIssue({
+      companyId,
+      identifier: "ACC-3",
+      title: "Second dependent",
+      status: "todo",
+    });
+    const downstreamId = await insertIssue({
+      companyId,
+      identifier: "ACC-4",
+      title: "Downstream task",
+      status: "blocked",
+    });
+    await db.insert(issueRelations).values([
+      { companyId, issueId: cancelledId, relatedIssueId: depOneId, type: "blocks" },
+      { companyId, issueId: cancelledId, relatedIssueId: depTwoId, type: "blocks" },
+      { companyId, issueId: depOneId, relatedIssueId: downstreamId, type: "blocks" },
+    ]);
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+    const feedBlockers = feed.items.filter((item) => item.sourceKind === "blocker_attention");
+    expect(feedBlockers).toHaveLength(1);
+    expect(feedBlockers[0]).toMatchObject({
+      dedupKey: `cancelled-blocker:${cancelledId}`,
+      subject: { id: cancelledId, identifier: "ACC-1" },
+      detail: { kind: "blocker", blockedTaskCount: 3, blockingIssue: { id: cancelledId, identifier: "ACC-1" } },
+    });
+    expect(feedBlockers[0]!.whyNow).toContain("Blocks 3 tasks");
+
+    const summaryOnly = await attentionService(db).list(companyId, { userId: "board-user", summaryOnly: true });
+    const summaryBlockers = summaryOnly.items.filter((item) => item.sourceKind === "blocker_attention");
+    expect(summaryBlockers).toHaveLength(1);
+    expect(summaryBlockers[0]).toMatchObject({
+      dedupKey: `cancelled-blocker:${cancelledId}`,
+      detail: { kind: "blocker", blockedTaskCount: 3 },
+    });
+    expect(summaryBlockers[0]!.whyNow).toContain("Blocks 3 tasks");
+    expect(summaryOnly.countsBySourceKind.blocker_attention).toBe(1);
   });
 });
