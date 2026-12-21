@@ -173,8 +173,7 @@ export function retainedSourceFallbackPendingCondition() {
         and exists (select 1 from heartbeat_runs source where source.company_id = ${issueRecoveryActions.companyId}
           and source.id = ${sourceRunId}
           and (source.runner_profile_json#>>'{remoteWorkspace,state}' = 'prepared'
-            or (${issueRecoveryActions.cause} = ${NATIVE_NO_REPLAY_HOLD_CAUSE}
-              and source.runner_profile_json->'remoteWorkspace' is null
+            or (source.runner_profile_json->>'remoteWorkspace' is null
               and source.runner_profile_json#>>'{nativeWorkspaceSync,state}' = 'prepared'
               and ${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,code}' = 'source_unavailable'
               and ${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,retryClass}' = 'use_alternative_strategy'))))

@@ -6,6 +6,7 @@ import {
   readProcRssBytes,
   startProcessMetricsServer,
 } from "./process-metrics.js";
+import { recordNativeExportFallback } from "./services/workspace-recovery-metrics.js";
 import { setOidcProviderReady } from "./auth/oidc-status.js";
 import {
   environmentProviderWaitReason,
@@ -14,6 +15,12 @@ import {
 } from "./services/environment-provider-wait-metrics.js";
 
 describe("process metrics", () => {
+  it("counts native export fallback attempts with only the outcome label", async () => {
+    const registry = createProcessMetricsRegistry();
+    recordNativeExportFallback({ runId: "run", actionId: "action" }, "native_workspace_sync_out_retry_exhausted", "continued");
+    expect(await registry.metrics()).toContain('paperclip_workspace_recovery_native_export_fallback_total{outcome="continued"} 1');
+  });
+
   it("is off unless PAPERCLIP_METRICS_PORT is set", () => {
     expect(processMetricsConfigFromEnv({})).toBeNull();
     expect(processMetricsConfigFromEnv({ PAPERCLIP_METRICS_PORT: "9464" })).toEqual({ port: 9464, host: "0.0.0.0" });
