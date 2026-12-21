@@ -36,6 +36,7 @@ const DEFAULT_RESERVED_METRICS: ReadonlySet<string> = new Set([
   "paperclip_issues_assignee_oldest_stale_seconds",
   "paperclip_runs_active",
   "paperclip_runs_total",
+  "paperclip_runs_cancelled_total",
   "paperclip_agents",
   "paperclip_runs_oldest_queued_age_seconds",
   "paperclip_agent_max_concurrent_runs",

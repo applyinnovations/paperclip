@@ -79,6 +79,7 @@ describe("PluginMetricsBridge", () => {
   });
 
   it.each([
+    "paperclip_runs_cancelled_total",
     "paperclip_pending_connection_interactions",
     "paperclip_pending_connection_interactions_newest_created_timestamp_seconds",
     "paperclip_connection_requests_suppressed_total",

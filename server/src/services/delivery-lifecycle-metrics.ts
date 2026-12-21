@@ -32,7 +32,11 @@
  * `scheduled_retry` rather than a terminal status, and `paperclip_runs_total`
  * enforces a per-series monotonic floor on terminal statuses so PromQL
  * `increase()` never observes false counter resets when a run is resumed or
- * reopened.
+ * reopened. `paperclip_runs_cancelled_total` partitions cancelled runs by
+ * low-cardinality `reason_class` (`operator_lifecycle` vs `dispatcher`),
+ * zero-filled per non-terminated agent with the same monotonic floor, so
+ * run-loop alerts can exclude intentional pause/operator stops without losing
+ * visibility into dispatcher loop cancellations.
  *
  * Backlog health: `paperclip_issues_blocked_by_attention` classifies open
  * `blocked` issues by blocker attention state (`zombie`, `covered`,
@@ -57,6 +61,13 @@
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { Counter, Gauge, type Registry } from "@prometheus-io/client";
+import {
+  AGENT_LIFECYCLE_STOP_REASON,
+  AGENT_PAUSE_STOP_REASON,
+  AGENT_TERMINATED_STOP_REASON,
+  BUDGET_PAUSE_STOP_REASON,
+  COMPANY_ARCHIVED_STOP_REASON,
+} from "./governance-pause-stop.js";
 import { parseHeartbeatPolicy } from "./heartbeat/timer-policy.js";
 import { executionIssueCondition } from "./issue-visibility.js";
 import { logger as defaultLogger } from "../middleware/logger.js";
@@ -104,6 +115,18 @@ export interface RunStatusRow {
   cnt: number;
   /** Seconds the oldest run in this group has been runnable; only meaningful for `queued`. */
   oldest_queued_age_seconds?: number;
+}
+
+export const RUN_CANCELLATION_REASON_CLASSES = ["operator_lifecycle", "dispatcher"] as const;
+export type RunCancellationReasonClass = (typeof RUN_CANCELLATION_REASON_CLASSES)[number];
+
+export interface RunCancellationRow {
+  company_id: string;
+  company: string;
+  role: string;
+  agent: string;
+  reason_class: RunCancellationReasonClass;
+  cnt: number;
 }
 
 export interface AgentStatusRow {
@@ -175,6 +198,8 @@ export interface DeliveryLifecycleSnapshot {
   issueThroughput: IssueThroughputRow[];
   issueAssignees: IssueAssigneeRow[];
   runStatuses: RunStatusRow[];
+  /** Cumulative cancelled runs classified by cause (`operator_lifecycle` vs `dispatcher`). Optional for older snapshot sources. */
+  runCancellations?: RunCancellationRow[];
   /** Non-terminated agents with their current status. Optional for older snapshot sources. */
   agents?: AgentStatusRow[];
   /** Open blocked issues grouped by blocker attention state. Optional for older snapshot sources. */
@@ -270,6 +295,47 @@ export const ISSUE_THROUGHPUT_QUERY = sql`
  */
 export const RUN_QUEUED_SINCE_SQL = sql.raw("greatest(r.created_at, r.scheduled_retry_at)");
 
+export const OPERATOR_LIFECYCLE_CANCEL_ERROR_CODES = [
+  "agent_paused",
+  "operator_cancelled",
+  "operator_interrupted",
+  "issue_paused",
+  "slack_session_stopped",
+] as const;
+
+export const OPERATOR_LIFECYCLE_CANCEL_REASONS = [
+  AGENT_PAUSE_STOP_REASON,
+  AGENT_LIFECYCLE_STOP_REASON,
+  BUDGET_PAUSE_STOP_REASON,
+  AGENT_TERMINATED_STOP_REASON,
+  COMPANY_ARCHIVED_STOP_REASON,
+  "Cancelled because the agent is not invokable: paused",
+  "Cancelled because the agent is not invokable: terminated",
+  "Cancelled by a board operator",
+] as const;
+
+function sqlStringList(values: readonly string[]) {
+  return sql.join(values.map((value) => sql`${value}`), sql`, `);
+}
+
+/**
+ * Classifies a `heartbeat_runs` row with `status = 'cancelled'` as caused by an
+ * operator or agent/governance lifecycle action (`operator_lifecycle`) rather
+ * than a dispatcher/control-plane cancellation (`dispatcher`).
+ *
+ * Excludes generic `"Cancelled by control plane"` defaults (used for
+ * comment-superseded scheduled retries and `issue_status_cancelled`) unless
+ * operator attribution is explicitly stamped in `result_json`.
+ */
+export const OPERATOR_LIFECYCLE_CANCELLATION_SQL = sql`(
+  r.error_code IN (${sqlStringList(OPERATOR_LIFECYCLE_CANCEL_ERROR_CODES)})
+  OR r.result_json->'cancellation'->>'source' = 'operator'
+  OR r.result_json->>'cancelledByActorType' IN ('user', 'board')
+  OR r.error IN (${sqlStringList(OPERATOR_LIFECYCLE_CANCEL_REASONS)})
+  OR r.error LIKE 'Cancelled by a board operator%'
+  OR r.result_json->'cancellation'->>'reason' IN (${sqlStringList(OPERATOR_LIFECYCLE_CANCEL_REASONS)})
+)`;
+
 /**
  * Per-agent run counts grouped by effective lifecycle status.
  *
@@ -279,6 +345,10 @@ export const RUN_QUEUED_SINCE_SQL = sql.raw("greatest(r.created_at, r.scheduled_
  * is not terminal yet and moves back to `'running'` on resume, so classifying
  * it as `'scheduled_retry'` keeps terminal run counts from bumping early and
  * dipping on resume.
+ *
+ * Also folds `operator_lifecycle_cancelled_cnt` into the same single scan so
+ * `paperclip_runs_cancelled_total` adds no extra DB query; non-cancelled rows
+ * short-circuit the outer `CASE` and never read `result_json`.
  */
 export const RUN_STATUSES_QUERY = sql`
   SELECT
@@ -295,7 +365,12 @@ export const RUN_STATUSES_QUERY = sql`
     END AS status,
     count(*)::int AS cnt,
     coalesce(max(greatest(extract(epoch FROM now() - ${RUN_QUEUED_SINCE_SQL}), 0))
-      FILTER (WHERE r.status = 'queued'), 0)::float8 AS oldest_queued_age_seconds
+      FILTER (WHERE r.status = 'queued'), 0)::float8 AS oldest_queued_age_seconds,
+    coalesce(sum(
+      CASE WHEN r.status = 'cancelled' THEN
+        CASE WHEN ${OPERATOR_LIFECYCLE_CANCELLATION_SQL} THEN 1 ELSE 0 END
+      ELSE 0 END
+    ), 0)::int AS operator_lifecycle_cancelled_cnt
   FROM heartbeat_runs r
   JOIN companies c ON c.id = r.company_id
   LEFT JOIN agents a ON a.id = r.agent_id
@@ -851,6 +926,26 @@ export async function queryDeliveryLifecycleSnapshot(
     db.execute(BLOCKED_ROOTS_WITHOUT_WAKE_TARGET_QUERY),
   ]);
   const policyNow = now();
+  const rawRunRows = extractRows<RunStatusRow & { operator_lifecycle_cancelled_cnt?: unknown }>(runRes);
+  const runCancellations: RunCancellationRow[] = [];
+  for (const r of rawRunRows) {
+    if (String(r.status) !== "cancelled") continue;
+    const total = Number(r.cnt) || 0;
+    const operatorLifecycle = Math.min(total, Math.max(0, Number(r.operator_lifecycle_cancelled_cnt) || 0));
+    const dispatcher = Math.max(0, total - operatorLifecycle);
+    const base = {
+      company_id: String(r.company_id),
+      company: String(r.company),
+      role: String(r.role),
+      agent: String(r.agent),
+    };
+    if (operatorLifecycle > 0) {
+      runCancellations.push({ ...base, reason_class: "operator_lifecycle", cnt: operatorLifecycle });
+    }
+    if (dispatcher > 0) {
+      runCancellations.push({ ...base, reason_class: "dispatcher", cnt: dispatcher });
+    }
+  }
 
   return {
     issuePhases: extractRows<IssuePhaseRow>(phaseRes).map((r) => ({
@@ -877,7 +972,7 @@ export async function queryDeliveryLifecycleSnapshot(
       cnt: Number(r.cnt) || 0,
       oldest_stale_seconds: Number(r.oldest_stale_seconds) || 0,
     })),
-    runStatuses: extractRows<RunStatusRow>(runRes).map((r) => ({
+    runStatuses: rawRunRows.map((r) => ({
       company_id: String(r.company_id),
       company: String(r.company),
       role: String(r.role),
@@ -886,6 +981,7 @@ export async function queryDeliveryLifecycleSnapshot(
       cnt: Number(r.cnt) || 0,
       oldest_queued_age_seconds: Number(r.oldest_queued_age_seconds) || 0,
     })),
+    runCancellations,
     agents: extractRows<AgentPolicyRow>(agentRes).map((r) => ({
       company_id: String(r.company_id),
       company: String(r.company),
@@ -1285,6 +1381,113 @@ export function registerDeliveryLifecycleMetrics(
     },
   });
 
+  const cancelledRunHighWater = new Map<
+    string,
+    {
+      company_id: string;
+      company: string;
+      role: string;
+      agent: string;
+      reason_class: RunCancellationReasonClass;
+      value: number;
+    }
+  >();
+
+  const runsCancelledTotal = new Counter({
+    name: "paperclip_runs_cancelled_total",
+    help: "Monotonic count of cancelled agent heartbeat runs by company, role, agent, and reason_class (operator_lifecycle|dispatcher), zero-filled for non-terminated agents.",
+    labelNames: ["company_id", "company", "role", "agent", "reason_class"],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap) return;
+      const series = new Map<
+        string,
+        {
+          company_id: string;
+          company: string;
+          role: string;
+          agent: string;
+          reason_class: RunCancellationReasonClass;
+          value: number;
+        }
+      >();
+      const keyOf = (r: {
+        company_id: string;
+        company: string;
+        role: string;
+        agent: string;
+        reason_class: RunCancellationReasonClass;
+      }) => `${r.company_id}\0${r.company}\0${r.role}\0${r.agent}\0${r.reason_class}`;
+
+      for (const row of snap.agents ?? []) {
+        for (const reason_class of RUN_CANCELLATION_REASON_CLASSES) {
+          const entry = {
+            company_id: row.company_id,
+            company: row.company,
+            role: row.role,
+            agent: row.agent,
+            reason_class,
+            value: 0,
+          };
+          series.set(keyOf(entry), entry);
+        }
+      }
+
+      for (const row of snap.runCancellations ?? []) {
+        const reason_class = boundedLabel(
+          row.reason_class,
+          RUN_CANCELLATION_REASON_CLASSES,
+          "dispatcher",
+        ) as RunCancellationReasonClass;
+        const entry = {
+          company_id: row.company_id,
+          company: row.company,
+          role: row.role,
+          agent: row.agent,
+          reason_class,
+          value: Math.max(0, Number(row.cnt) || 0),
+        };
+        const key = keyOf(entry);
+        const existing = series.get(key);
+        if (existing) {
+          existing.value += entry.value;
+        } else {
+          series.set(key, entry);
+        }
+      }
+
+      for (const [key, entry] of series) {
+        const prev = cancelledRunHighWater.get(key)?.value ?? 0;
+        const value = Math.max(prev, entry.value);
+        entry.value = value;
+        if (value > 0) {
+          cancelledRunHighWater.set(key, { ...entry, value });
+        }
+      }
+
+      for (const [key, entry] of cancelledRunHighWater) {
+        if (!series.has(key)) {
+          series.set(key, { ...entry });
+        }
+      }
+
+      for (const entry of series.values()) {
+        this.inc(
+          {
+            company_id: entry.company_id,
+            company: entry.company,
+            role: entry.role,
+            agent: entry.agent,
+            reason_class: entry.reason_class,
+          },
+          entry.value,
+        );
+      }
+    },
+  });
+
   const runsOldestQueuedAge = new Gauge({
     name: "paperclip_runs_oldest_queued_age_seconds",
     help: "Seconds since the oldest queued heartbeat run per agent became runnable (0 when nothing is queued).",
@@ -1459,6 +1662,7 @@ export function registerDeliveryLifecycleMetrics(
   void assigneeOldestStale;
   void runsActive;
   void runsTotal;
+  void runsCancelledTotal;
   void runsOldestQueuedAge;
   void agentMaxConcurrentRuns;
   void agentRunsQueued;
