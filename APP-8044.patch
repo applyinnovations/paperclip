@@ -1,0 +1,810 @@
+diff --git a/.xlab/patches/app-6362-quota-context-and-preemptive-hold.md b/.xlab/patches/app-6362-quota-context-and-preemptive-hold.md
+index f5ea2419..24742f3f 100644
+--- a/.xlab/patches/app-6362-quota-context-and-preemptive-hold.md
++++ b/.xlab/patches/app-6362-quota-context-and-preemptive-hold.md
+@@ -1,6 +1,6 @@
+ # APP-6362: Quota context line and pre-emptive low-priority holds
+ 
+-- Branch: `release/2026-12-13`
++- Branch: `release/2026-12-13`, [APP-8044 PR](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+head%3AAPP-8044-build-classify-antigravity-ai-credits-balance-refusal-derive-quota-reset-time-and-gate-shared-connection-siblin)
+ - Upstream status: not yet submitted
+ - Disposition: upstream-pr
+ 
+@@ -13,3 +13,18 @@
+ - Enriches run context (`context.aiQuotaSummary` and `paperclipTaskMarkdown*`) in `server/src/services/heartbeat/execution-configuration.ts`.
+ - Extends `server/src/services/heartbeat/provider-limit-wait.ts` and `server/src/services/heartbeat.ts` to reuse `#155`'s wait/release machinery for pre-emptive holds so held low-priority runs automatically release at reset.
+ - Extends `server/src/services/ai-connection-limits.ts` and `server/src/services/attention.ts` to surface active pre-emptive holds as one deduplicated `ai_connection_limit` board notice per `(accountId, windowId, resetAt)`.
++
++## APP-8044 follow-up
++
++Antigravity can end a turn with a low-credit warning and no tool call.
++The ACP runtime now reports a terminal quota failure and uses its admitted
++session to read a missing Gemini reset. Unrecognized warnings on tool-free
++turns generate a redacted provider notice. A plugin cannot change how the
++runner classifies a completed ACP turn or gate a sibling before dispatch.
++
++A confirmed refusal applies to all priorities on the same managed account
++and quota scope. The server saves a missing reset from active Gemini usage
++and rechecks the store when it reads older failures. Reported Antigravity
++windows can span a week. With no reset, a one-hour cooldown starts at the
++failure time and leaves the original billing refusal terminal. The existing
++failover, wait and notice paths use the same connection evidence.
+diff --git a/packages/paperclip-runner/src/drivers/acpx/antigravity-acp-runtime.test.ts b/packages/paperclip-runner/src/drivers/acpx/antigravity-acp-runtime.test.ts
+index 1dcfa975..900e77ef 100644
+--- a/packages/paperclip-runner/src/drivers/acpx/antigravity-acp-runtime.test.ts
++++ b/packages/paperclip-runner/src/drivers/acpx/antigravity-acp-runtime.test.ts
+@@ -3,6 +3,7 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+ import { afterEach, describe, expect, it, vi } from "vitest";
++import { canonicalProviderEventsFromAcpxRuntimeEvent } from "../../provider-events.js";
+ import { normalizeAcpxPermission } from "./acp-permission-adapter.js";
+ import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
+ import * as quotaReader from "./antigravity-quota.js";
+@@ -170,6 +171,15 @@ rl.on('line', line => {
+       setInterval(() => {}, 1000);
+       return;
+     }
++    if (scenario === 'credits' || scenario.startsWith('warning')) {
++      if (scenario === 'warning-tool') {
++        write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'tool_call', title: 'Read', toolCallId: 'tc1', kind: 'read', status: 'completed' } } });
++      }
++      const warning = scenario === 'credits' ? '\\n⚠ Your AI credits balance is too low to continue.\\n' : 'prior text\\n⚠ New limit for user@example.test Bearer abcdefghijkl\\n';
++      write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: warning } } } });
++      write({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
++      return;
++    }
+     if (scenario === 'quota') {
+       write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n⚠ RESOURCE_EXHAUSTED (code 429): quota exceeded\\n' } } } });
+       write({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+@@ -382,6 +392,65 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.30 ordinary turns)", ()
+     }
+   });
+ 
++  it.each(["exhausted", "missing", "error"])("fails the first low-credit turn with %s quota evidence", async scenario => {
++    const fx = await makeFixture("credits");
++    const read = vi.fn(async () => {
++      if (scenario === "error") throw new Error("usage unavailable");
++      if (scenario === "missing") return null;
++      return quotaReader.antigravityQuotaSnapshot({
++        status: "SUCCESS", num_turns: 0, command: { name: "usage", data: { groups: [{ buckets: [
++          { id: "3p-5h", window: "5h", remaining_fraction: 0, reset_in_seconds: 1 },
++          { id: "gemini-5h", window: "5h", remaining_fraction: 0.5, reset_in_seconds: 2 },
++          { id: "gemini-weekly", window: "weekly", remaining_fraction: 0, reset_in_seconds: 7200 },
++        ] }] } },
++      }, new Date().toISOString());
++    });
++    const reader = vi.spyOn(quotaReader, "createAntigravityQuotaReader").mockReturnValue({ read, close: async () => {} });
++    const runtime = await openAntigravityAcpRuntime(fx.openOptions(), { awaitProviderOwnership: async () => undefined });
++    try {
++      const onTerminalSessionFailure = vi.fn();
++      const turn = runtime.startTurn({ requestId: "credits", text: "hi", onTerminalSessionFailure });
++      for await (const _ of turn.events) { /* drain */ }
++      const result = await turn.result;
++      expect(result).toMatchObject({ status: "failed", error: { retryable: false } });
++      expect(read).toHaveBeenCalledTimes(1);
++      expect(onTerminalSessionFailure).toHaveBeenCalledTimes(1);
++      const failure = onTerminalSessionFailure.mock.calls[0]![0];
++      expect(failure).toMatchObject({ category: "limit", provider: { kind: "quota_exhausted" } });
++      expect(failure.provider.retryAfterSeconds).toBe(scenario === "exhausted" ? 7200 : undefined);
++      const terminal = acpxTerminalResult(result, "antigravity", {}, failure);
++      expect(terminal.error).toMatchObject({ providerFailure: {
++        category: "quota_exhausted", ...(scenario === "exhausted" ? { retryAt: expect.any(String) } : {}),
++      } });
++    } finally {
++      reader.mockRestore();
++      await runtime.close({ reason: "test" });
++    }
++  });
++
++  it.each(["warning", "warning-tool"])("reports a redacted warning only on a tool-free turn (%s)", async scenario => {
++    const fx = await makeFixture(scenario);
++    const runtime = await openAntigravityAcpRuntime(fx.openOptions(), { awaitProviderOwnership: async () => undefined });
++    try {
++      const turn = runtime.startTurn({ requestId: "warning", text: "hi" });
++      const events = [];
++      for await (const event of turn.events) events.push(event);
++      expect(await turn.result).toMatchObject({ status: "completed" });
++      const diagnostic = events.find(event => event.type === "status" && event.tag === "antigravity_unknown_warning");
++      if (scenario === "warning-tool") {
++        expect(diagnostic).toBeUndefined();
++        return;
++      }
++      expect(diagnostic).toMatchObject({ text: expect.stringContaining("New limit") });
++      expect(canonicalProviderEventsFromAcpxRuntimeEvent(diagnostic!, "warning")).toMatchObject([
++        { eventType: "provider.notice.recorded", payload: { severity: "warning", category: "acp_antigravity_unknown_warning" } },
++      ]);
++      expect(JSON.stringify(diagnostic)).not.toMatch(/prior text|example.test|abcdefghijkl/);
++    } finally {
++      await runtime.close({ reason: "test" });
++    }
++  });
++
+   it("classifies provider quota refusals, handles cancellation, and reports process loss", async () => {
+     const quotaFx = await makeFixture("quota");
+     const quotaRt = await openAntigravityAcpRuntime(quotaFx.openOptions(), { awaitProviderOwnership: async () => undefined });
+diff --git a/packages/paperclip-runner/src/drivers/acpx/antigravity-acp-runtime.ts b/packages/paperclip-runner/src/drivers/acpx/antigravity-acp-runtime.ts
+index 9dc5e67f..928a7ee2 100644
+--- a/packages/paperclip-runner/src/drivers/acpx/antigravity-acp-runtime.ts
++++ b/packages/paperclip-runner/src/drivers/acpx/antigravity-acp-runtime.ts
+@@ -2,6 +2,7 @@ import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_pr
+ import { readFile, rename, writeFile } from "node:fs/promises";
+ import { join } from "node:path";
+ import type { AcpPermissionRequest, AcpRuntimeTurnResult } from "acpx/runtime";
++import { redactPaperclipSemanticValue } from "../../semantic-tools/redaction.js";
+ import { createProviderFailure } from "../provider-failure.js";
+ import { acpRuntimeEventFromValidatedSessionUpdate } from "./acp-session-update-event.js";
+ import {
+@@ -11,10 +12,10 @@ import {
+ import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
+ import { neutralizeAntigravityNativeCommands } from "./antigravity-native-commands.js";
+ import { ANTIGRAVITY_PAPERCLIP_MCP_SERVER, antigravityPlanModeAllows } from "./antigravity-plan-mode.js";
+-import { createAntigravityQuotaReader } from "./antigravity-quota.js";
++import { createAntigravityQuotaReader, geminiRefusalRetrySeconds } from "./antigravity-quota.js";
+ import { retireAntigravityProcess } from "./antigravity-process.js";
+ import { trackAntigravityProcessLineage, type ProcessTableRead } from "./antigravity-process-lineage.js";
+-import { ANTIGRAVITY_CLI_AGENT_NAME, antigravitySelections, classifyAntigravityRefusalText } from "./antigravity-swarm-guard.js";
++import { ANTIGRAVITY_CLI_AGENT_NAME, antigravitySelections, classifyAntigravityRefusalText, trailingAntigravityWarning } from "./antigravity-swarm-guard.js";
+ import { ANTIGRAVITY_RUNTIME_VERSION } from "./generated-profiles.js";
+ import { awaitVerifiedAcpxProviderOwnership } from "./installation-integrity.js";
+ import type { AcpxModelStatus } from "./model-verification.js";
+@@ -417,15 +418,23 @@ export async function openAntigravityAcpRuntime(
+   const runTurn = async (input: AcpxRuntimeTurnInput, events: AntigravityAcpEventQueue, started: () => void): Promise<AcpRuntimeTurnResult> => {
+     let cancelled = false;
+     let wake: (() => void) | null = null;
+-    active!.cancel = async () => { cancelled = true; connection.notify("session/cancel", { sessionId }); wake?.(); };
++    const quotaAbort = new AbortController();
++    active!.cancel = async () => {
++      cancelled = true;
++      quotaAbort.abort();
++      connection.notify("session/cancel", { sessionId });
++      wake?.();
++    };
+     status.lastRequestId = input.requestId;
+     let transcript = "";
++    let sawTool = false;
+     let streamedUsage: Json | null = null;
+     onModeDrift = () => { wake?.(); };
+ 
+     updateListener = params => {
+       if (params.sessionId !== sessionId) return;
+       const update = jsonRecord(params.update);
++      if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") sawTool = true;
+       const event = acpRuntimeEventFromValidatedSessionUpdate({ method: "session/update", params });
+       if (!event) return;
+       if (update.sessionUpdate === "usage_update") {
+@@ -530,6 +539,12 @@ export async function openAntigravityAcpRuntime(
+       if (cancelled || stopReason === "cancelled") return { status: "cancelled", stopReason: "cancelled" };
+       const refusal = classifyAntigravityRefusalText(transcript);
+       if (refusal) {
++        if (refusal.kind !== "authentication" && refusal.retryAfterSeconds === undefined) {
++          // Use the admitted session's bounded reader. Usage failures must preserve the original refusal.
++          const snapshot = await quota.read(quotaAbort.signal).catch(() => null);
++          if (cancelled) return { status: "cancelled", stopReason: "cancelled" };
++          refusal.retryAfterSeconds = geminiRefusalRetrySeconds(snapshot);
++        }
+         input.onTerminalSessionFailure?.({
+           category: refusal.kind === "authentication" ? "access" : "limit",
+           title: refusal.message,
+@@ -542,6 +557,12 @@ export async function openAntigravityAcpRuntime(
+         });
+         return { status: "failed", error: { code: refusal.kind === "authentication" ? "ANTIGRAVITY_AUTH_REQUIRED" : "ANTIGRAVITY_PROVIDER_REFUSED", message: refusal.message, retryable: false } };
+       }
++      const warning = !sawTool && trailingAntigravityWarning(transcript);
++      if (warning) {
++        const safe = String(redactPaperclipSemanticValue(warning))
++          .replace(/\S+@\S+|https?:\/\/\S+|\b(?:token|password|secret|api[_-]?key)\s*[:=]\s*\S+/gi, "[REDACTED]");
++        events.push({ type: "status", tag: "antigravity_unknown_warning", text: safe });
++      }
+       return { status: "completed", stopReason };
+     } catch (error) {
+       if (retireFailure !== undefined) throw retireFailure;
+diff --git a/packages/paperclip-runner/src/drivers/acpx/antigravity-quota.test.ts b/packages/paperclip-runner/src/drivers/acpx/antigravity-quota.test.ts
+index cca722ca..962f5261 100644
+--- a/packages/paperclip-runner/src/drivers/acpx/antigravity-quota.test.ts
++++ b/packages/paperclip-runner/src/drivers/acpx/antigravity-quota.test.ts
+@@ -9,7 +9,7 @@ vi.mock("./antigravity-installation.js", () => ({
+   antigravityNativeDistributionSpec: () => ({ fixedArguments: ["acp"], expectedClosureSha256: "pinned" }),
+ }));
+ vi.mock("./installation-integrity.js", () => ({ verifyNativeAcpxInstallation: native.verify }));
+-import { antigravityQuotaSnapshot, createAntigravityQuotaReader } from "./antigravity-quota.js";
++import { antigravityQuotaSnapshot, createAntigravityQuotaReader, geminiRefusalRetrySeconds } from "./antigravity-quota.js";
+ 
+ const observed = "2026-12-14T06:00:00.000Z";
+ const result = (...buckets: unknown[]) => ({
+@@ -21,6 +21,19 @@ const weekly = { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.75
+ const report = result(weekly);
+ 
+ describe("Antigravity usage JSON", () => {
++  it("uses the earliest future exhausted Gemini reset and caps it at one week", () => {
++    const now = Date.parse(observed);
++    const snapshot = antigravityQuotaSnapshot(result(
++      { ...weekly, remaining_fraction: 0.001, reset_time: "2027-01-01T00:00:00Z" },
++      { id: "gemini-5h", window: "5h", reset_in_seconds: 120 },
++    ), observed)!;
++    expect(geminiRefusalRetrySeconds(snapshot, now)).toBe(7 * 86400);
++    snapshot.limitReached = { windowId: "google.gemini-5h", reason: "exhausted", resetsAt: null };
++    expect(geminiRefusalRetrySeconds(snapshot, now)).toBe(120);
++    expect(geminiRefusalRetrySeconds(snapshot, now + 120_000)).toBe(7 * 86400);
++    expect(geminiRefusalRetrySeconds(snapshot, Date.parse("2027-01-01T00:00:00Z"))).toBeUndefined();
++  });
++
+   it("keeps both groups and periods separate, preserving true zero and missing resets", () => {
+     const value = result({ ...weekly, reset_time: "2026-12-17T06:00:00Z" },
+       { id: "gemini-5h", window: "5h", remaining_fraction: 0, reset_in_seconds: 120 });
+diff --git a/packages/paperclip-runner/src/drivers/acpx/antigravity-quota.ts b/packages/paperclip-runner/src/drivers/acpx/antigravity-quota.ts
+index da4b2a1b..87235c9a 100644
+--- a/packages/paperclip-runner/src/drivers/acpx/antigravity-quota.ts
++++ b/packages/paperclip-runner/src/drivers/acpx/antigravity-quota.ts
+@@ -4,6 +4,7 @@ import { join } from "node:path";
+ import {
+   PROVIDER_RATE_LIMITS_SCHEMA, type ProviderRateLimitSnapshot, type ProviderRateLimitWindow,
+ } from "../provider-rate-limits.js";
++import { MAX_REFUSAL_RETRY_AFTER_SECONDS } from "./antigravity-swarm-guard.js";
+ import { jsonRecord } from "./antigravity-acp-connection.js";
+ import { antigravityNativeDistributionSpec } from "./antigravity-installation.js";
+ import { antigravityPrivateEnvironment, checkAntigravityPrivateHome, retireAntigravityProcess } from "./antigravity-process.js";
+@@ -71,6 +72,21 @@ export function antigravityQuotaSnapshot(value: unknown, observedAt: string): Pr
+     credits: null, limitReached: null, windows: [...windows.values()] };
+ }
+ 
++export function geminiRefusalRetrySeconds(snapshot: ProviderRateLimitSnapshot | null, now = Date.now()): number | undefined {
++  if (snapshot?.provider !== "google") return undefined;
++  let earliest = Infinity;
++  for (const window of snapshot.windows) {
++    if (window.disabled || !window.id.startsWith("google.gemini-")) continue;
++    const reached = snapshot.limitReached?.windowId === window.id ? snapshot.limitReached : null;
++    if (!reached && (window.usedPercent ?? 0) < 99.9) continue;
++    const reset = Date.parse(window.resetsAt ?? reached?.resetsAt ?? "");
++    if (reset > now) earliest = Math.min(earliest, reset);
++  }
++  return Number.isFinite(earliest)
++    ? Math.min(MAX_REFUSAL_RETRY_AFTER_SECONDS, Math.ceil((earliest - now) / 1000))
++    : undefined;
++}
++
+ type Reading = { snapshot: ProviderRateLimitSnapshot | null; retryMs?: number; stop?: boolean };
+ 
+ /** One prompt-free read. agy usage resolves $HOME/.gemini, ignoring GEMINI_HOME
+diff --git a/packages/paperclip-runner/src/drivers/acpx/antigravity-swarm-guard.test.ts b/packages/paperclip-runner/src/drivers/acpx/antigravity-swarm-guard.test.ts
+index 8a15b20c..db3ceffd 100644
+--- a/packages/paperclip-runner/src/drivers/acpx/antigravity-swarm-guard.test.ts
++++ b/packages/paperclip-runner/src/drivers/acpx/antigravity-swarm-guard.test.ts
+@@ -139,6 +139,17 @@ describe("Antigravity CLI swarm guard (replaces the registry admission receipt)"
+     expect(antigravitySwarmWorkspaceEscape(add("share"))).toBe("writer-a");
+   });
+ 
++  it.each([
++    "Your AI credits balance is too low to continue.",
++    "Insufficient AI credits.",
++    "You are out of credits.",
++    "Your AI credit balance is depleted.",
++  ])("recognizes a trailing credit refusal: %s", message => {
++    const refusal = classifyAntigravityRefusalText(`\n⚠ ${message}\n`);
++    expect(refusal?.kind).toBe("quota_exhausted");
++    expect(refusal?.message).not.toContain("swarm");
++  });
++
+   it("treats provider refusals that arrive as ordinary text as failures", () => {
+     expect(classifyAntigravityRefusalText("⚠ agent executor error: Error 402 Your prepayment credits are depleted. Status: RESOURCE_EXHAUSTED"))
+       .toMatchObject({ kind: "quota_exhausted", httpStatus: 402 });
+diff --git a/packages/paperclip-runner/src/drivers/acpx/antigravity-swarm-guard.ts b/packages/paperclip-runner/src/drivers/acpx/antigravity-swarm-guard.ts
+index 5d48feaf..465624a7 100644
+--- a/packages/paperclip-runner/src/drivers/acpx/antigravity-swarm-guard.ts
++++ b/packages/paperclip-runner/src/drivers/acpx/antigravity-swarm-guard.ts
+@@ -302,7 +302,7 @@ export interface AntigravityRefusal {
+   message: string;
+ }
+ 
+-const MAX_REFUSAL_RETRY_AFTER_SECONDS = 7 * 24 * 60 * 60;
++export const MAX_REFUSAL_RETRY_AFTER_SECONDS = 7 * 24 * 60 * 60;
+ const MAX_WARNING_LINE_CHARS = 1_000;
+ const RESET_IN_DURATION_RE = /\b(?:resets?|retry)\s+in\s+((?:\d+(?:\.\d+)?\s*(?:ms|d|h|m|s)\s*)+)/i;
+ const DURATION_PART_RE = /(\d+(?:\.\d+)?)\s*(ms|d|h|m|s)/gi;
+@@ -326,7 +326,7 @@ function parseAntigravityResetInSeconds(text: string): { seconds: number; displa
+   };
+ }
+ 
+-function trailingAntigravityWarning(text: string): string | null {
++export function trailingAntigravityWarning(text: string): string | null {
+   const trimmed = text.trimEnd();
+   if (!trimmed) return null;
+   const lastLine = trimmed.slice(trimmed.lastIndexOf("\n") + 1).trim();
+@@ -343,13 +343,14 @@ export function classifyAntigravityRefusalText(text: string): AntigravityRefusal
+   const warning = trailingAntigravityWarning(text);
+   if (!warning) return null;
+   const reset = parseAntigravityResetInSeconds(warning);
+-  if (/prepayment credits are depleted|\bError 402\b|\bcode 402\b/i.test(warning)) {
++  const paymentRequired = /prepayment credits are depleted|\b(?:Error|code) 402\b/i.test(warning);
++  if (paymentRequired || /\bcredits?\s+(?:balance\s+)?(?:is|are)\s+(?:too\s+low|depleted|insufficient|exhausted)\b/i.test(warning)
++    || /\b(?:insufficient|out\s+of)\s+(?:ai\s+)?credits?\b/i.test(warning)) {
+     return {
+       kind: "quota_exhausted",
+-      httpStatus: 402,
+-      status: "RESOURCE_EXHAUSTED",
++      ...(paymentRequired ? { httpStatus: 402, status: "RESOURCE_EXHAUSTED" } : {}),
+       ...(reset ? { retryAfterSeconds: reset.seconds } : {}),
+-      message: "Google refused the swarm: this account has no credits left.",
++      message: "This Google account has insufficient credits for Antigravity.",
+     };
+   }
+   if (/⚠\s*RESOURCE_EXHAUSTED|\bcode 429\b|\bError 429\b/i.test(warning)) {
+@@ -360,7 +361,7 @@ export function classifyAntigravityRefusalText(text: string): AntigravityRefusal
+       ...(reset ? { retryAfterSeconds: reset.seconds } : {}),
+       message: reset
+         ? `Google Antigravity is out of quota for now. Resets in ${reset.display}.`
+-        : "Google refused the swarm: this account is out of quota for now. Try again later.",
++        : "Google Antigravity is out of quota for now. Try again later.",
+     };
+   }
+   if (/(?:individual\s+)?quota\s+(?:reached|exceeded|exhausted)/i.test(warning)) {
+diff --git a/packages/paperclip-runner/src/provider-events.ts b/packages/paperclip-runner/src/provider-events.ts
+index 98911bac..b2df42dd 100644
+--- a/packages/paperclip-runner/src/provider-events.ts
++++ b/packages/paperclip-runner/src/provider-events.ts
+@@ -1770,7 +1770,7 @@ export function canonicalProviderEventsFromAcpxRuntimeEvent(
+         payload: {
+           schema: "paperclip.provider.notice.v1",
+           noticeId: itemId,
+-          severity: "info",
++          severity: event.tag === "antigravity_unknown_warning" ? "warning" : "info",
+           category: `acp_${event.tag}`.slice(0, 160),
+           scope: "turn",
+           recoverable: true,
+diff --git a/server/src/__tests__/heartbeat-ai-connection-limit.test.ts b/server/src/__tests__/heartbeat-ai-connection-limit.test.ts
+index e124ea8a..9b445bb7 100644
+--- a/server/src/__tests__/heartbeat-ai-connection-limit.test.ts
++++ b/server/src/__tests__/heartbeat-ai-connection-limit.test.ts
+@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
+ import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
+ import { extractClaudeRetryNotBefore, isClaudeProviderQuotaError } from "@paperclipai/adapter-claude-local/server";
+ import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
++import { aiUsageStore } from "../services/ai-usage-store.js";
+ import { heartbeatService } from "../services/heartbeat.js";
+ import { aiConnectionService } from "../services/ai-connections.js";
+ import { aiConnectionLimit, listActiveAiConnectionLimits } from "../services/ai-connection-limits.js";
+@@ -33,6 +34,7 @@ describePostgres("AI connection usage limit, end to end", () => {
+   const adapterType = "codex_local";
+   /** Agents whose next provider call answers with the subscription limit. */
+   const limitedAgents = new Set<string>();
++  const googleFailures = new Map<string, string | undefined>();
+   const dispatched = new Map<string, string>();
+   const oldHome = process.env.PAPERCLIP_HOME;
+   let home: string;
+@@ -43,6 +45,22 @@ describePostgres("AI connection usage limit, end to end", () => {
+     home = await mkdtemp(path.join(tmpdir(), "paperclip-ai-connection-limit-"));
+     process.env.PAPERCLIP_HOME = home;
+     heartbeat = heartbeatService(db);
++    registerServerAdapter({
++      type: "gemini_local", supportsLocalAgentJwt: false,
++      execute: async input => {
++        dispatched.set(input.runId, input.agent.id);
++        const retryAt = googleFailures.get(input.agent.id);
++        const message = "Your AI credits balance is too low to continue.";
++        return {
++          exitCode: 1, signal: null, timedOut: false, errorMessage: message, errorCode: "native_provider_usage_limit",
++          resultJson: { providerFailure: {
++            schema: "paperclip.provider-failure.v1", provider: "antigravity", phase: "turn",
++            category: "quota_exhausted", retryability: "requires_action", message, ...(retryAt ? { retryAt } : {}),
++          } },
++        };
++      },
++      testEnvironment: async () => ({ adapterType: "gemini_local", status: "pass", checks: [], testedAt: new Date().toISOString() }),
++    });
+     // A fake provider behind real dispatch and real AI connection selection.
+     // Its limit answer goes through the Claude adapter's own classifiers.
+     registerServerAdapter({
+@@ -71,13 +89,14 @@ describePostgres("AI connection usage limit, end to end", () => {
+   afterAll(async () => {
+     await heartbeat?.drainActiveRunExecutions();
+     unregisterServerAdapter(adapterType);
++    unregisterServerAdapter("gemini_local");
+     await db?.$client.end({ timeout: 0 });
+     await temporary?.cleanup();
+     if (oldHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = oldHome;
+     if (home) await rm(home, { recursive: true, force: true });
+   });
+ 
+-  async function seedCompany() {
++  async function seedCompany(provider: "openai" | "google" = "openai") {
+     const companyId = randomUUID();
+     const userId = `limit-user-${companyId}`;
+     await db.insert(authUsers).values({ id: userId, name: "Limit user", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+@@ -87,18 +106,18 @@ describePostgres("AI connection usage limit, end to end", () => {
+     const connection = async (name: string, agentIds: string[] = []) => {
+       const credential = `fixture-${name}-${companyId}`;
+       const account = await aiConnectionService(db).save(companyId, userId, {
+-        provider: "openai", method: "api_key", ownership: "shared", name, apiKey: credential, agentIds, allAgents: agentIds.length === 0,
++        provider, method: "api_key", ownership: "shared", name, apiKey: credential, agentIds, allAgents: agentIds.length === 0,
+       }, credential);
+       return { ...account, name };
+     };
+     const agent = async (name: string, account: { connectionId: string; grantId: string }) => {
+       const agentId = randomUUID(), issueId = randomUUID();
+-      await db.insert(agents).values({ id: agentId, companyId, name, adapterType, status: "idle", adapterConfig: {},
+-        runtimeConfig: { aiConnection: { mode: "shared", provider: "openai", method: "api_key", connectionId: account.connectionId, grantId: account.grantId } } });
++      await db.insert(agents).values({ id: agentId, companyId, name, adapterType: provider === "google" ? "gemini_local" : adapterType, status: "idle", adapterConfig: {},
++        runtimeConfig: { aiConnection: { mode: "shared", provider, method: "api_key", connectionId: account.connectionId, grantId: account.grantId } } });
+       await db.insert(issues).values({ id: issueId, companyId, title: `${name} task`, status: "todo", assigneeAgentId: agentId, responsibleUserId: userId, issueNumber: ++issueNumber });
+       return { agentId, issueId };
+     };
+-    return { companyId, userId, connection, agent };
++    return { companyId, userId, connection, agent, companySlug: ("A" + companyId.slice(0, 6)).toLowerCase() };
+   }
+ 
+   async function wake(f: { agentId: string; issueId: string }) {
+@@ -217,4 +236,52 @@ describePostgres("AI connection usage limit, end to end", () => {
+     expect(retry).toHaveLength(1);
+     expect((await runsOf(c.companyId)).filter(run => run.status === "failed").map(run => run.id)).toEqual([limitRun.id]);
+   }, 120_000);
++
++  it.each(["runner", "store", "late", "unknown"])("holds Google siblings before dispatch (reset source %s)", async source => {
++    const c = await seedCompany("google");
++    const primary = await c.connection("Company Antigravity");
++    const first = await c.agent("First", primary);
++    const now = new Date();
++    const resetAt = new Date(now.getTime() + 60 * 3600_000).toISOString();
++    function observeExhaustion() {
++      aiUsageStore.recordRunObservation({
++        companySlug: c.companySlug, provider: "google", accountId: primary.connectionId,
++        snapshot: {
++          schema: "paperclip.provider.rate_limits.v1", provider: "google", observedAt: now.toISOString(), credits: null, limitReached: null,
++          windows: [{ id: "google.gemini-weekly", label: "Weekly", shortLabel: "Weekly", windowMinutes: 10080,
++            usedPercent: 99, resetsAt: resetAt, status: null }],
++        },
++      });
++    }
++    if (source === "store") observeExhaustion();
++    if (source === "runner") googleFailures.set(first.agentId, resetAt);
++    const failed = await wake(first);
++    const id = failed.id;
++    expect(dispatched.get(id)).toBe(first.agentId);
++    expect(failed.status).toBe("failed");
++    if (source === "store" || source === "runner") {
++      expect(failed.resultJson).toMatchObject({ providerFailure: { retryAt: resetAt } });
++      aiUsageStore.clear();
++      const nextDay = new Date(now.getTime() + 25 * 3600_000);
++      expect(await aiConnectionLimit(db, { companyId: c.companyId, connectionId: primary.connectionId, now: nextDay }))
++        .toMatchObject({ resetAt: new Date(resetAt) });
++    } else {
++      expect(failed.resultJson).not.toHaveProperty("providerFailure.retryAt");
++    }
++    if (source === "late") observeExhaustion();
++    const expected = source === "unknown" ? new Date(failed.finishedAt!.getTime() + 3600_000).toISOString() : resetAt;
++    for (const name of ["Engineer", "Reviewer"]) {
++      const held = await wake(await c.agent(name, primary));
++      expect(dispatched.has(held.id)).toBe(false);
++      expect(held).toMatchObject({ status: "cancelled", errorCode: "provider_limit_wait", resultJson: {
++        providerLimitWait: { sourceRunId: id, resetReported: source !== "unknown", resetAt: expected },
++      } });
++    }
++    expect(await listActiveAiConnectionLimits(db, c.companyId, now)).toMatchObject([
++      { connectionId: primary.connectionId, resetAt: new Date(expected), sourceRunId: id },
++    ]);
++    const feed = await attentionService(db).list(c.companyId, { userId: c.userId });
++    expect(feed.items.filter(item => item.sourceKind === "ai_connection_limit")).toHaveLength(1);
++    expect(await aiConnectionLimit(db, { companyId: c.companyId, connectionId: primary.connectionId, now: new Date(expected) })).toBeNull();
++  });
+ });
+diff --git a/server/src/services/ai-connection-limits.ts b/server/src/services/ai-connection-limits.ts
+index dd3c79c5..c0f74889 100644
+--- a/server/src/services/ai-connection-limits.ts
++++ b/server/src/services/ai-connection-limits.ts
+@@ -3,7 +3,7 @@ import { connectionGrants, heartbeatRuns, toolConnections, type Db } from "@pape
+ import { aiConnectionMetadataSchema, type AiConnectionBinding } from "@paperclipai/shared";
+ import { aiConnectionService } from "./ai-connections.js";
+ import {
+-  agentProviderLimitCooldown, connectionProviderLimitCooldowns, NATIVE_PROVIDER_LIMIT_WINDOW_MS, PROVIDER_LIMIT_CATEGORIES, PROVIDER_LIMIT_ERROR_CODES,
++  agentProviderLimitCooldown, connectionProviderLimitCooldowns, recentProviderLimitEvidence, NATIVE_PROVIDER_LIMIT_WINDOW_MS, PROVIDER_LIMIT_CATEGORIES, PROVIDER_LIMIT_ERROR_CODES,
+   type AgentProviderLimitCooldown,
+ } from "./native-runtime/native-startup-retry.js";
+ import { logger } from "../middleware/logger.js";
+@@ -57,7 +57,7 @@ export async function listActiveAiConnectionLimits(db: Db, companyId: string, no
+   const connectionId = sql<string>`${heartbeatRuns.contextSnapshot} -> 'aiConnection' ->> 'connectionId'`;
+   const recent = await db.selectDistinct({ connectionId }).from(heartbeatRuns).where(and(
+     eq(heartbeatRuns.companyId, companyId),
+-    gte(heartbeatRuns.startedAt, new Date(now.getTime() - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
++    recentProviderLimitEvidence(now.getTime()),
+     isNotNull(connectionId),
+     or(
+       inArray(heartbeatRuns.errorCode, PROVIDER_LIMIT_ERROR_CODES),
+diff --git a/server/src/services/antigravity-quota-reset.ts b/server/src/services/antigravity-quota-reset.ts
+new file mode 100644
+index 00000000..90136247
+--- /dev/null
++++ b/server/src/services/antigravity-quota-reset.ts
+@@ -0,0 +1,50 @@
++import { eq } from "drizzle-orm";
++import { companies, type Db } from "@paperclipai/db";
++import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
++import { aiUsageStore, normalizeCompanySlug } from "./ai-usage-store.js";
++import { logger } from "../middleware/logger.js";
++
++export function recordedConnectionId(context: unknown): string | null {
++  const binding = (context as { aiConnection?: { connectionId?: unknown } } | null)?.aiConnection;
++  return typeof binding?.connectionId === "string" ? binding.connectionId : null;
++}
++
++/** Lazy per evidence scan, including batched connection reads. Never initiate a provider check here. */
++export function antigravityResetReader(db: Db, companyId: string, now: Date) {
++  let slug: Promise<string | null> | undefined;
++  return async (connectionId: string): Promise<number | null> => {
++    slug ??= db.select({ issuePrefix: companies.issuePrefix, name: companies.name }).from(companies)
++      .where(eq(companies.id, companyId))
++      .then(([company]) => company ? normalizeCompanySlug({ ...company, id: companyId }) : null)
++      .catch((err: unknown) => {
++        logger.warn({ err, companyId }, "Could not resolve company for Antigravity quota");
++        return null;
++      });
++    const companySlug = await slug;
++    if (!companySlug) return null;
++    const account = aiUsageStore.getAccount("google", connectionId, companySlug);
++    let earliest = Infinity;
++    for (const window of account?.windows ?? []) {
++      if (window.status !== "ok" || !window.windowId.startsWith("google.gemini-") || (window.usedPercent ?? 0) < 99) continue;
++      const reset = Date.parse(window.resetAt ?? "");
++      if (reset > now.getTime()) earliest = Math.min(earliest, reset);
++    }
++    return Number.isFinite(earliest) ? earliest : null;
++  };
++}
++
++export function needsAntigravityReset(failure: ProviderFailure | null) {
++  return failure?.provider === "antigravity" && failure.category === "quota_exhausted" && !failure.retryAt;
++}
++
++/** Save the known reset with the refusal so it survives usage cache expiry and server restarts. */
++export async function withAntigravityReset(
++  db: Db, companyId: string, context: unknown, result: Record<string, unknown> | null,
++) {
++  const failure = readProviderFailure(result?.providerFailure);
++  if (!needsAntigravityReset(failure)) return result;
++  const connectionId = recordedConnectionId(context);
++  if (!connectionId) return result;
++  const reset = await antigravityResetReader(db, companyId, new Date())(connectionId);
++  return reset ? { ...result, providerFailure: { ...failure, retryAt: new Date(reset).toISOString() } } : result;
++}
+diff --git a/server/src/services/heartbeat/provider-limit-wait.ts b/server/src/services/heartbeat/provider-limit-wait.ts
+index 69eb7d86..9d18ca73 100644
+--- a/server/src/services/heartbeat/provider-limit-wait.ts
++++ b/server/src/services/heartbeat/provider-limit-wait.ts
+@@ -295,7 +295,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
+       // Scheduling is idempotent per source run, so one more attempt is safe.
+       for (let attempt = 1; attempt <= 2 && !scheduled; attempt += 1) {
+         try {
+-          // Each wait is one retry at the reset; evidence expires within a day.
++          // Each wait schedules one retry at the reset or bounded recheck.
+           const retry = await scheduleBoundedRetryForRun(deferred, agent, {
+             now, retryReason: PROVIDER_LIMIT_WAIT_RETRY_REASON, wakeReason: "provider_limit_retry",
+             maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1,
+diff --git a/server/src/services/heartbeat/run-completion.ts b/server/src/services/heartbeat/run-completion.ts
+index 26171c77..eb23d7f6 100644
+--- a/server/src/services/heartbeat/run-completion.ts
++++ b/server/src/services/heartbeat/run-completion.ts
+@@ -3,6 +3,7 @@ import { artifactWaitDecision, PreTurnArtifactError, PROVIDER_ARTIFACT_INCOMPATI
+ import { executionRetryAttemptCount } from "../execution-recovery-attempt.js";
+ import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
+ import { isContextCompactionRun } from "../context-compaction.js";
++import { withAntigravityReset } from "../antigravity-quota-reset.js";
+ import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
+ import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD, failureCauseFromAdapterResult, failureCauseFromError,
+   isNativePreDispatchTransientFailure } from "./run-failure-cause.js";
+@@ -743,7 +744,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
+             ...(adapterResult.nativeFinalization || outcome === "cancelled"
+               ? parseObject(latestRun?.resultJson)
+               : {}),
+-            ...parseObject(adapterResult.resultJson),
++            ...await withAntigravityReset(db, run.companyId, (latestRun ?? run).contextSnapshot, parseObject(adapterResult.resultJson)),
+             ...(adapterResult.executionRecovery
+               ? { executionRecovery: adapterResult.executionRecovery }
+               : {}),
+diff --git a/server/src/services/native-runtime/native-startup-retry.ts b/server/src/services/native-runtime/native-startup-retry.ts
+index c8fffd50..54f92712 100644
+--- a/server/src/services/native-runtime/native-startup-retry.ts
++++ b/server/src/services/native-runtime/native-startup-retry.ts
+@@ -5,23 +5,50 @@ import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
+ import { logger } from "../../middleware/logger.js";
+ import { infrastructureRetryDelayMs, PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
+ import { isProviderQuotaActionRequired, parseProviderQuotaClockReset } from "../provider-quota-reset.js";
++import { antigravityResetReader, needsAntigravityReset, recordedConnectionId } from "../antigravity-quota-reset.js";
+ import { ANTIGRAVITY_CLI_QUOTA_SCOPE } from "../antigravity-swarm-refusal.js";
+ 
+ /** Categories that report an exhausted account or request allowance. */
+ export const PROVIDER_LIMIT_CATEGORIES = ["rate_limit", "quota_exhausted"];
+ /** Run errors that record an exhausted allowance without a typed provider failure. */
+ export const PROVIDER_LIMIT_ERROR_CODES = ["native_provider_usage_limit", "provider_quota"];
+-/** Limit evidence older than this is ignored, and no limit holds a retry longer. */
++/** Default horizon. Antigravity can report a full weekly window. */
+ export const NATIVE_PROVIDER_LIMIT_WINDOW_MS = 24 * 60 * 60_000;
++const WEEK_MS = 7 * NATIVE_PROVIDER_LIMIT_WINDOW_MS;
++
++export function recentProviderLimitEvidence(now: number) {
++  // Retain intervening successes too, so extending the lookback cannot revive a cleared limit.
++  return or(
++    gte(heartbeatRuns.startedAt, new Date(now - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
++    and(
++      gte(heartbeatRuns.startedAt, new Date(now - WEEK_MS)),
++      or(eq(heartbeatRuns.status, "succeeded"),
++        sql`${heartbeatRuns.resultJson} #>> '{providerFailure,provider}' = 'antigravity'`),
++    ),
++  );
++}
++
+ const LIMIT_EVIDENCE_ROWS = 20;
+ 
+-type ProviderLimitEvidence = { resetAt: number; resetReported: boolean; category: string; sourceRunId: string | null; grantId?: string | null };
++type ProviderLimitEvidence = { resetAt: number; resetReported: boolean; category: string; sourceRunId: string | null; grantId?: string | null; weekly?: boolean };
+ 
+-function limitEvidence(failure: ProviderFailure | null, observedAt: Date, sourceRunId: string | null): ProviderLimitEvidence | null {
++type ResetReader = ReturnType<typeof antigravityResetReader>;
++
++async function limitEvidence(
++  failure: ProviderFailure | null, observedAt: Date, sourceRunId: string | null,
++  connectionId: string | null, readReset: ResetReader,
++): Promise<ProviderLimitEvidence | null> {
+   if (!failure || !PROVIDER_LIMIT_CATEGORIES.includes(failure.category)) return null;
+-  if (isProviderQuotaActionRequired({ resultJson: { providerFailure: failure } }, observedAt)) return null;
++  const weekly = failure.provider === "antigravity" && Boolean(connectionId);
++  if (isProviderQuotaActionRequired({ resultJson: { providerFailure: failure } }, observedAt)) {
++    if (!connectionId || !needsAntigravityReset(failure)) return null;
++    const reset = await readReset(connectionId);
++    // Unknown reset: rate-limit sibling admission, never retry the billing refusal itself.
++    return { resetAt: reset ?? observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS,
++      resetReported: reset !== null, category: failure.category, sourceRunId, weekly };
++  }
+   const retryAt = failure.retryAt ? Date.parse(failure.retryAt) : Number.NaN;
+-  if (Number.isFinite(retryAt)) return { resetAt: retryAt, resetReported: true, category: failure.category, sourceRunId };
++  if (Number.isFinite(retryAt)) return { resetAt: retryAt, resetReported: true, category: failure.category, sourceRunId, weekly };
+   // ACP harnesses report the reset only in the provider's own wording.
+   const clockReset = parseProviderQuotaClockReset(failure.message, observedAt);
+   return clockReset
+@@ -128,7 +155,7 @@ export async function agentHasProviderLimitEvidence(db: Db, input: {
+         sql`${heartbeatRuns.contextSnapshot} -> 'aiConnection' ->> 'connectionId' = ${input.connectionId}`,
+       )
+       : eq(heartbeatRuns.agentId, input.agentId),
+-    gte(heartbeatRuns.startedAt, new Date(input.now.getTime() - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
++    recentProviderLimitEvidence(input.now.getTime()),
+     ...(input.runId ? [ne(heartbeatRuns.id, input.runId)] : []),
+     or(
+       inArray(heartbeatRuns.errorCode, PROVIDER_LIMIT_ERROR_CODES),
+@@ -178,10 +205,14 @@ export async function agentProviderLimitCooldown(db: Db, input: {
+   quotaScope?: string | null;
+   now: Date;
+ }): Promise<AgentProviderLimitCooldown | null> {
+-  if (isProviderQuotaActionRequired({ resultJson: { providerFailure: input.failure } }, input.now)) return null;
+   if (!input.agentId && !input.connectionId) return null;
+   const now = input.now.getTime();
+-  const latest = limitEvidence(input.failure ?? null, input.now, input.runId ?? null);
++  const readReset = antigravityResetReader(db, input.companyId, input.now);
++  const latest = await limitEvidence(input.failure ?? null, input.now, input.runId ?? null, input.connectionId ?? null, readReset);
++  const grantId = input.credential?.kind === "grants" && input.credential.grantIds.length === 1 ? input.credential.grantIds[0] : null;
++  if (isProviderQuotaActionRequired({ resultJson: { providerFailure: input.failure } }, input.now)) {
++    return activeCooldown(latest, now, grantId);
++  }
+   const rows = await db
+     .select({
+       id: heartbeatRuns.id,
+@@ -207,7 +238,7 @@ export async function agentProviderLimitCooldown(db: Db, input: {
+           ) : undefined,
+         )
+         : eq(heartbeatRuns.agentId, input.agentId ?? ""),
+-      gte(heartbeatRuns.startedAt, new Date(now - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
++      recentProviderLimitEvidence(now),
+       ...(input.runId ? [ne(heartbeatRuns.id, input.runId)] : []),
+       ...(input.credential ? credentialEvidenceFilter(input.credential) : []),
+       // Another quota's limits, and its successes, say nothing about this one.
+@@ -239,69 +270,58 @@ export async function agentProviderLimitCooldown(db: Db, input: {
+     const parsed = grant.paidCreditsEnabledAt ? Date.parse(grant.paidCreditsEnabledAt) : Number.NaN;
+     if (Number.isFinite(parsed)) paidCreditsEnabledAtByGrant.set(grant.id, parsed);
+   }
+-  let effectiveLatest = latest;
++  const applicable: ProviderLimitEvidenceRow[] = [];
+   for (const row of rows) {
+     const grantId = recordedGrantId(row.contextSnapshot);
+     // Another credential's outcome says nothing about this one.
+     if (input.credential && !evidenceApplies(grantId, input.credential, activeGrantIds)) continue;
+-    // The provider accepted work after this point, so its allowance was restored.
+-    if (row.status === "succeeded") break;
+     // Enabling paid credits on the connection supersedes earlier quota-exhaustion evidence.
+     const enabledAt = grantId ? paidCreditsEnabledAtByGrant.get(grantId) : undefined;
+     if (enabledAt !== undefined && row.observedAt.getTime() < enabledAt) break;
+-    const failure = readProviderFailure(row.providerFailure);
+-    // A newer billing refusal supersedes an older estimate or reported reset.
+-    if (isProviderQuotaActionRequired({ resultJson: { providerFailure: failure } }, row.observedAt)) break;
+-    let recorded = limitEvidence(failure, row.observedAt, row.id);
+-    if (recorded === null && PROVIDER_LIMIT_ERROR_CODES.includes(row.errorCode ?? "")) {
+-      const reset = row.retryNotBefore ? Date.parse(row.retryNotBefore) : Number.NaN;
+-      recorded = Number.isFinite(reset)
+-        ? { resetAt: reset, resetReported: true, category: "quota_exhausted", sourceRunId: row.id }
+-        : { resetAt: row.observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS, resetReported: false, category: "quota_exhausted", sourceRunId: row.id };
+-    }
+-    if (recorded) recorded.grantId = grantId;
+-    if (recorded && (!effectiveLatest || recorded.resetAt > effectiveLatest.resetAt)) effectiveLatest = recorded;
++    applicable.push({ ...row, grantId, connectionId: recordedConnectionId(row.contextSnapshot) });
+   }
+-  if (!effectiveLatest || effectiveLatest.resetAt <= now) return null;
+-  return {
+-    resetAt: new Date(Math.min(effectiveLatest.resetAt, now + NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
+-    resetReported: effectiveLatest.resetReported,
+-    category: effectiveLatest.category,
+-    sourceRunId: effectiveLatest.sourceRunId,
+-    grantId: effectiveLatest.grantId !== undefined ? effectiveLatest.grantId
+-      : input.credential?.kind === "grants" && input.credential.grantIds.length === 1 ? input.credential.grantIds[0] : null,
+-  };
++  return reduceProviderLimitEvidence(applicable, latest, now, readReset, grantId);
+ }
+ 
+ type ProviderLimitEvidenceRow = {
+   id: string; status: string; errorCode: string | null; observedAt: Date; providerFailure: unknown; retryNotBefore: string | null;
++  connectionId: string | null; grantId?: string | null;
+ };
+ 
++function activeCooldown(latest: ProviderLimitEvidence | null, now: number, grantId: string | null): AgentProviderLimitCooldown | null {
++  if (!latest || latest.resetAt <= now) return null;
++  return {
++    resetAt: new Date(Math.min(latest.resetAt, now + (latest.weekly ? WEEK_MS : NATIVE_PROVIDER_LIMIT_WINDOW_MS))),
++    resetReported: latest.resetReported,
++    category: latest.category,
++    sourceRunId: latest.sourceRunId,
++    grantId: latest.grantId === undefined ? grantId : latest.grantId,
++  };
++}
++
+ /** Newest-first evidence rows to the active limit; a success ends the scan. */
+-function reduceProviderLimitEvidence(rows: ProviderLimitEvidenceRow[], initial: ProviderLimitEvidence | null, now: number): AgentProviderLimitCooldown | null {
++async function reduceProviderLimitEvidence(
++  rows: ProviderLimitEvidenceRow[], initial: ProviderLimitEvidence | null, now: number, readReset: ResetReader, grantId: string | null = null,
++): Promise<AgentProviderLimitCooldown | null> {
+   let latest = initial;
+   for (const row of rows) {
+     // The provider accepted work after this point, so its allowance was restored.
+     if (row.status === "succeeded") break;
+     const failure = readProviderFailure(row.providerFailure);
+-    if (isProviderQuotaActionRequired({ resultJson: { providerFailure: failure } }, row.observedAt)) break;
+-    let recorded = limitEvidence(failure, row.observedAt, row.id);
++    let recorded = await limitEvidence(failure, row.observedAt, row.id, row.connectionId, readReset);
++    if (isProviderQuotaActionRequired({ resultJson: { providerFailure: failure } }, row.observedAt)) {
++      if (!latest && recorded) latest = { ...recorded, grantId: row.grantId };
++      break;
++    }
+     if (recorded === null && PROVIDER_LIMIT_ERROR_CODES.includes(row.errorCode ?? "")) {
+       const reset = row.retryNotBefore ? Date.parse(row.retryNotBefore) : Number.NaN;
+       recorded = Number.isFinite(reset)
+         ? { resetAt: reset, resetReported: true, category: "quota_exhausted", sourceRunId: row.id }
+         : { resetAt: row.observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS, resetReported: false, category: "quota_exhausted", sourceRunId: row.id };
+     }
+-    if (recorded && (!latest || recorded.resetAt > latest.resetAt)) latest = recorded;
++    if (recorded && (!latest || recorded.resetAt > latest.resetAt)) latest = { ...recorded, grantId: row.grantId };
+   }
+-  if (!latest || latest.resetAt <= now) return null;
+-  return {
+-    resetAt: new Date(Math.min(latest.resetAt, now + NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
+-    resetReported: latest.resetReported,
+-    category: latest.category,
+-    sourceRunId: latest.sourceRunId,
+-    grantId: latest.grantId ?? null,
+-  };
++  return activeCooldown(latest, now, grantId);
+ }
+ 
+ /**
+@@ -330,7 +350,7 @@ export async function connectionProviderLimitCooldowns(db: Db, input: {
+   }).from(heartbeatRuns).where(and(
+     eq(heartbeatRuns.companyId, input.companyId),
+     inArray(connection, connectionIds),
+-    gte(heartbeatRuns.startedAt, new Date(now - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
++    recentProviderLimitEvidence(now),
+     or(
+       eq(heartbeatRuns.status, "succeeded"),
+       inArray(heartbeatRuns.errorCode, PROVIDER_LIMIT_ERROR_CODES),
+@@ -344,8 +364,9 @@ export async function connectionProviderLimitCooldowns(db: Db, input: {
+     list.push({ ...row, observedAt: new Date(row.observedAt) });
+     byConnection.set(row.connectionId, list);
+   }
++  const readReset = antigravityResetReader(db, input.companyId, input.now);
+   for (const [connectionId, evidence] of byConnection) {
+-    const cooldown = reduceProviderLimitEvidence(evidence, null, now);
++    const cooldown = await reduceProviderLimitEvidence(evidence, null, now, readReset);
+     if (cooldown) result.set(connectionId, cooldown);
+   }
+   return result;
