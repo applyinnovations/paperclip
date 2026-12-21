@@ -4,6 +4,7 @@ import { join } from "node:path";
 import {
   PROVIDER_RATE_LIMITS_SCHEMA, type ProviderRateLimitSnapshot, type ProviderRateLimitWindow,
 } from "../provider-rate-limits.js";
+import { MAX_REFUSAL_RETRY_AFTER_SECONDS } from "./antigravity-swarm-guard.js";
 import { jsonRecord } from "./antigravity-acp-connection.js";
 import { antigravityNativeDistributionSpec } from "./antigravity-installation.js";
 import { antigravityPrivateEnvironment, checkAntigravityPrivateHome, retireAntigravityProcess } from "./antigravity-process.js";
@@ -69,6 +70,21 @@ export function antigravityQuotaSnapshot(value: unknown, observedAt: string): Pr
   if (!windows.size) return null;
   return { schema: PROVIDER_RATE_LIMITS_SCHEMA, provider: "google", observedAt,
     credits: null, limitReached: null, windows: [...windows.values()] };
+}
+
+export function geminiRefusalRetrySeconds(snapshot: ProviderRateLimitSnapshot | null, now = Date.now()): number | undefined {
+  if (snapshot?.provider !== "google") return undefined;
+  let earliest = Infinity;
+  for (const window of snapshot.windows) {
+    if (window.disabled || !window.id.startsWith("google.gemini-")) continue;
+    const reached = snapshot.limitReached?.windowId === window.id ? snapshot.limitReached : null;
+    if (!reached && (window.usedPercent ?? 0) < 99.9) continue;
+    const reset = Date.parse(window.resetsAt ?? reached?.resetsAt ?? "");
+    if (reset > now) earliest = Math.min(earliest, reset);
+  }
+  return Number.isFinite(earliest)
+    ? Math.min(MAX_REFUSAL_RETRY_AFTER_SECONDS, Math.ceil((earliest - now) / 1000))
+    : undefined;
 }
 
 type Reading = { snapshot: ProviderRateLimitSnapshot | null; retryMs?: number; stop?: boolean };

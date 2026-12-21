@@ -309,6 +309,78 @@ python3 -c 'import json, os, sys; open(sys.argv[1], "w").write(json.dumps({{"arg
         self.assertNotIn("storageClassName:", text)
 
 
+def checks_step_specs(manifest_path=PR_MANIFEST):
+    """Return {step name: computeResources text} from the checks task's stepSpecs."""
+    lines = manifest_path.read_text(encoding="utf-8").splitlines()
+    start = next(i for i, line in enumerate(lines) if line.strip() == "stepSpecs:")
+    indent = len(lines[start]) - len(lines[start].lstrip())
+    specs, name = {}, None
+    for line in lines[start + 1:]:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and len(line) - len(line.lstrip()) <= indent:
+            break
+        match = re.match(r"- name: (\S+)$", stripped)
+        if match:
+            name = match.group(1)
+            specs[name] = ""
+        elif name and stripped and not stripped.startswith("#"):
+            specs[name] += stripped + "\n"
+    return specs
+
+
+def cpu_millis(quantity):
+    return int(quantity[:-1]) if quantity.endswith("m") else int(float(quantity) * 1000)
+
+
+class TestAffectedCpuRequestTests(unittest.TestCase):
+    """APP-8233: two test-affected pods must fit beside other CI in ci-non-release-headroom."""
+
+    # Steps of nix-v1 with no stepSpecs entry get the ci-default-requests
+    # LimitRange default (10m): seed-nix-store, workspace-preflight,
+    # export-archive, convert-archive, export-cache, release-store.
+    UNLISTED_NIX_V1_STEPS = 6
+    LIMIT_RANGE_DEFAULT_MILLIS = 10
+    QUOTA_CPU_MILLIS = 12000
+
+    def test_run_requests_cpu_without_a_cpu_limit(self):
+        run = checks_step_specs()["run"]
+        self.assertRegex(run, r"requests: \{ cpu: [0-9.]+m?, memory: \d+Gi \}")
+        limits = re.search(r"limits: \{([^}]*)\}", run)
+        self.assertIsNotNone(limits)
+        self.assertNotIn("cpu", limits.group(1))
+
+    def test_helper_overrides_change_only_the_cpu_request(self):
+        helpers = {k: v for k, v in checks_step_specs().items() if k != "run"}
+        # Every nix-v1 step that sets its own CPU request. If nix-v1 adds one,
+        # list it here and in the manifest; one listed here that nix-v1 drops
+        # fails the TaskRun ("invalid StepOverride").
+        self.assertEqual(
+            set(helpers),
+            {
+                "clone",
+                "resolve-locked-inputs",
+                "clone-locked-inputs",
+                "restore-cache",
+                "stage-image",
+                "upload-cache",
+                "save-cache",
+            },
+        )
+        for name, spec in helpers.items():
+            with self.subTest(step=name):
+                # stepSpecs merge into nix-v1's step, so leaving memory and
+                # limits out keeps nix-v1's memory request and limit.
+                self.assertEqual(spec, "computeResources: { requests: { cpu: 10m } }\n")
+
+    def test_two_pods_leave_half_the_quota_cpu_for_other_ci(self):
+        specs = checks_step_specs()
+        declared = sum(
+            cpu_millis(re.search(r"cpu: ([0-9.]+m?)", spec).group(1)) for spec in specs.values()
+        )
+        pod = declared + self.UNLISTED_NIX_V1_STEPS * self.LIMIT_RANGE_DEFAULT_MILLIS
+        self.assertLessEqual(2 * pod, self.QUOTA_CPU_MILLIS // 2)
+
+
 class ChangedHookTimeoutTests(unittest.TestCase):
     def _run_changed_ci_sh(self, *, parallel, hook_timeout_env=None):
         with tempfile.TemporaryDirectory() as tmpdir:

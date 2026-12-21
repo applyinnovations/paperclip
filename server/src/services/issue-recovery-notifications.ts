@@ -1,5 +1,5 @@
-import { sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import { and, eq, or, sql } from "drizzle-orm";
+import { issues, type Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork, type DeliveryQueue } from "./delivery-work-notifications.js";
 
 /** What a task recovery queue re-checks for one hint.
@@ -97,6 +97,28 @@ export async function notifyIssueGraphRecovery(transaction: object,
   for (const queue of COMPANY_QUEUES) await notifyDeliveryWork(transaction, queue, companyHint);
   const graphHint = JSON.stringify({ companyId: scope.companyId, graphRunId: scope.runId ?? undefined, graphIssueId: scope.issueId ?? undefined });
   for (const queue of TASK_QUEUES) await notifyDeliveryWork(transaction, queue, graphHint);
+}
+
+/** Notify dependency/recovery queues before archiving an execution workspace so
+ * blocked dependents of done issues bound to that workspace can unblock once
+ * the workspace closes. */
+export async function notifyArchivedWorkspaceDependencyRecovery(
+  tx: Pick<Db, "select">,
+  input: { companyId: string; workspaceId: string; sourceIssueId?: string | null },
+) {
+  const rows = await tx
+    .select({ id: issues.id })
+    .from(issues)
+    .where(and(
+      eq(issues.companyId, input.companyId),
+      eq(issues.status, "done"),
+      input.sourceIssueId
+        ? or(eq(issues.executionWorkspaceId, input.workspaceId), eq(issues.id, input.sourceIssueId))
+        : eq(issues.executionWorkspaceId, input.workspaceId),
+    ));
+  for (const row of rows) {
+    await notifyIssueGraphRecovery(tx, { companyId: input.companyId, issueId: row.id });
+  }
 }
 
 export async function resolveIssueGraph(db: Db, scope: { companyId: string; runId?: string; issueId?: string }): Promise<string[] | null> {

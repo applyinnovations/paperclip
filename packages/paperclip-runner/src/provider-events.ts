@@ -1770,7 +1770,7 @@ export function canonicalProviderEventsFromAcpxRuntimeEvent(
         payload: {
           schema: "paperclip.provider.notice.v1",
           noticeId: itemId,
-          severity: "info",
+          severity: event.tag === "antigravity_unknown_warning" ? "warning" : "info",
           category: `acp_${event.tag}`.slice(0, 160),
           scope: "turn",
           recoverable: true,

@@ -13,6 +13,7 @@ import { abandonGitRestorePoint, activateGitRestorePoints, readRestorePointObjec
 import { allocatedBytes, describeGitExpirationFailure, expirationScope, isGitWorkspaceExpirationEligible, type GitExpirationFailure } from "./git-workspace-expiration.js";
 import { IsolatedRepositorySourceBusy, withIsolatedRepositorySourceLock } from "./isolated-remote-workspace-source.js";
 import { logActivity } from "./activity-log.js";
+import { notifyArchivedWorkspaceDependencyRecovery } from "./issue-recovery-notifications.js";
 import {
   captureTaskDirectorySnapshot,
   createEmptyTaskDirectorySnapshot,
@@ -286,6 +287,13 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
           const archive = closed ? { metadata, updatedAt: options.now } : { status: "archived", closedAt: options.now,
             cleanupEligibleAt: options.now, cleanupReason: TASK_DIRECTORY_RETENTION_REASON, metadata, updatedAt: options.now };
           [workspace] = await db.transaction(async archiveTx => {
+            if (!closed) {
+              await notifyArchivedWorkspaceDependencyRecovery(archiveTx, {
+                companyId: workspace!.companyId,
+                workspaceId: workspace!.id,
+                sourceIssueId: workspace!.sourceIssueId,
+              });
+            }
             const rows = await archiveTx.update(executionWorkspaces).set(archive).where(eq(executionWorkspaces.id, workspace!.id)).returning();
             await activateGitRestorePoints(archiveTx, { ledgerIds: [stored.ledgerId], workspaceId: workspace!.id, at: options.now });
             return rows;

@@ -1,6 +1,6 @@
 # Recheck native restore holds and continue after confirmed destruction
 
-- Branch: `APP-6540-build-re-arm-stop-proof-and-auto-settle-destroyed-nativeworkspacesync-preserve_without_replay_v1-restore-holds` ([#363](https://github.com/applyinnovations/paperclip/pull/363)), [APP-8014](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+head%3AAPP-8014-build-auto-settle-destroyed-sandbox-native_workspace_sync_out_retry_exhausted-source_unavailable-holds-via-nati)
+- Branch: `APP-6540-build-re-arm-stop-proof-and-auto-settle-destroyed-nativeworkspacesync-preserve_without_replay_v1-restore-holds` ([#363](https://github.com/applyinnovations/paperclip/pull/363)), [APP-8014 #516](https://github.com/applyinnovations/paperclip/pull/516)
 - Upstream status: Not yet offered
 - Disposition: upstream-pr
 
