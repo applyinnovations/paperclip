@@ -1,10 +1,13 @@
 import { sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
+import { liveBlockedRootCondition } from "./unblock-wake-target.js";
 
 export type BlockedRootProbeRow = {
   id: string;
   has_blocker_edge: boolean;
   has_active_work: boolean;
+  /** Fork (APP-8009): running work, a retry or a monitor covers a zero-edge root; a queued wake does not. */
+  has_live_path: boolean;
 };
 
 /** Canonical explicit-blocker candidate predicate shared between the probe and BFS. */
@@ -112,7 +115,17 @@ export async function probeBlockedRootsFastPath(
               and (${agentWakeupRequests.payload} ->> 'issueId') = p.id::text
           )
         )
-      end as has_active_work
+      end as has_active_work,
+      case
+        when p.has_blocker_edge then false
+        else exists (
+          select 1 from ${issues} as live_root
+          where live_root.company_id = ${companyId}
+            and live_root.id = p.id
+            and ${liveBlockedRootCondition({ id: sql`live_root.id`, companyId: sql`live_root.company_id`,
+              executionRunId: sql`live_root.execution_run_id`, monitorNextCheckAt: sql`live_root.monitor_next_check_at` })}
+        )
+      end as has_live_path
     from probed p
   `);
   return new Map(rows.map((row) => [row.id, row]));

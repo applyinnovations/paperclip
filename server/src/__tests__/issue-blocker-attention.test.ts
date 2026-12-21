@@ -1416,6 +1416,10 @@ describeEmbeddedPostgres("issue blocker attention", () => {
           executionRunId: null,
           assigneeAgentId: agentId,
           assigneeUserId: null,
+          // Fork (blocked-root-wake-targets): the root carries its descriptor and
+          // monitor, as attention callers do, so wake-target diagnostics need no read.
+          unblockDescriptor: null,
+          monitorNextCheckAt: null,
         },
       ]);
       expect(batch.edgeCount).toBe(0);
@@ -1507,6 +1511,10 @@ describeEmbeddedPostgres("issue blocker attention", () => {
           executionRunId: null,
           assigneeAgentId: agentId,
           assigneeUserId: null,
+          // Fork (blocked-root-wake-targets): the root carries its descriptor and
+          // monitor, as attention callers do, so wake-target diagnostics need no read.
+          unblockDescriptor: null,
+          monitorNextCheckAt: null,
         },
       ]);
     } finally {
@@ -1602,6 +1610,9 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     );
     const sortedDoneIds = insertedDoneBlockers.map((row) => row.id).sort();
     const trailingDoneId = sortedDoneIds.at(-1)!;
+    // Fork (app-5932-pending-finalize-blocker-traps-and-sweep-readiness): a prepare by a run that finished without
+    // reaching finalize no longer holds dependents, so this blocker's run is
+    // still running to keep it genuinely pending finalize.
     const [prepRun] = await db
       .insert(heartbeatRuns)
       .values({
@@ -1610,7 +1621,7 @@ describeEmbeddedPostgres("issue blocker attention", () => {
         issueId: trailingDoneId,
         scopeKind: "issue",
         runtimeMode: "native",
-        status: "succeeded",
+        status: "running",
       })
       .returning();
     await db.insert(workspaceOperations).values({
@@ -1867,7 +1878,10 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     expect(fast.res.edgeCount).toBe(canonical.res.edgeCount);
 
     // Dramatic query-count reduction: 1 single SQL query vs 10+ serial BFS + finalize queries!
-    expect(fast.sqls).toHaveLength(1);
+    // Fork (blocked-root-wake-targets): zero-edge roots take one bounded live-path
+    // read (liveBlockedRootIds, APP-8009); a queued wake alone does not cover them.
+    const liveRootRead = (text: string) => text.startsWith('select "id" from "issues"') && text.includes("h.native_issue_id");
+    expect(fast.sqls.filter(text => !liveRootRead(text))).toHaveLength(1);
     expect(canonical.sqls.length).toBeGreaterThanOrEqual(10);
 
     // Passing a `{ status: "capped" }` preloaded graph goes straight to the canonical

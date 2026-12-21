@@ -33,3 +33,10 @@ missing release timestamps on terminal leases while preserving outstanding clean
 and export checks for that run. The binding guard reads the existing records, so
 older receipts need no data repair. The task workspace binding tests exercise
 both PATCH and pending selection against PostgreSQL.
+
+## Checkpoint `1aadbd1962a8` (APP-8149)
+
+- Upstream's `inspectPendingTaskWorkspaceRecovery` (which also retires superseded no-work bootstrap retries) replaces `hasPendingTaskWorkspaceRecovery`'s body. APP-8128 now sits on top of it. An active workspace recovery action owns the workspace. Once nothing owns it, only the latest finalization decides, along with superseded bootstrap retries, which upstream retires. Leases that are released, expired or failed don't block.
+- Upstream's blocker BFS builds its own workspace facts in `isDoneBlockerPendingFinalizeSql`. These now carry the same workspace status and latest mutating operation (with its run) as the fork's other two builders, which the shared pending-finalize predicate reads.
+- The assigned-work sweep keeps upstream's combined blocker summary for resolved-at times and takes open blocker counts from `listIssueDependencyReadinessMap`. `wasBlockedByAssigneeAgent` also treats a failed or skipped finalize of the blocker's own workspace, or its archive without a finalize, as settling it.
+- `server/src/__tests__/issue-blocker-attention.test.ts`, an upstream test: in the row-limit rollup case, the trailing blocker's prepare run is still running, because a prepare by a finished run no longer holds dependents.

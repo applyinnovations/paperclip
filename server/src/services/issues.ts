@@ -5619,6 +5619,29 @@ async function readIssueBlockerAttentionBatch(
   const deferredRootIds = new Set<string>(roots.slice(BLOCKER_ATTENTION_MAX_NODES).map(root => root.id));
   let edgeCount = 0, fetchedRows = 0;
   const result = () => ({ attention: attentionMap, deferredRootIds, nodeCount: nodesById.size, edgeCount, fetchedRows });
+  const zeroEdgeRoots: string[] = [];
+  // Zero-edge roots the pre-probe already found without a live path.
+  const probedIdleRoots: string[] = [];
+  const finish = async () => {
+    // External handoffs name a target but only executions, retries and monitors
+    // cover a root without open edges. Keep queued paths for downstream work.
+    const [wakeTargetKinds, liveRoots] = await Promise.all([
+      readBlockedRootWakeTargetKinds(dbOrTx, companyId, roots.filter(root => attentionMap.has(root.id))),
+      liveBlockedRootIds(dbOrTx, companyId, zeroEdgeRoots),
+    ]);
+    for (const id of [...zeroEdgeRoots, ...probedIdleRoots]) {
+      if (liveRoots.has(id) || wakeTargetKinds.get(id) === "monitor") {
+        attentionMap.set(id, createIssueBlockerAttention({ state: "covered", blockingTreeLive: true }));
+      }
+    }
+    for (const [rootId, wakeTargetKind] of wakeTargetKinds) {
+      const attention = attentionMap.get(rootId);
+      if (!attention) continue;
+      attention.hasWakeTarget = wakeTargetKind !== null;
+      attention.wakeTargetKind = wakeTargetKind;
+    }
+    return result();
+  };
   if (roots.length === 0) return { attention: attentionMap, deferredRootIds, nodeCount: 0, edgeCount, fetchedRows };
 
   const nodesById = new Map<string, IssueBlockerAttentionNode>();
@@ -5637,9 +5660,12 @@ async function readIssueBlockerAttentionBatch(
     for (const root of admittedRoots) {
       const probe = probeById.get(root.id);
       if (probe && !probe.has_blocker_edge) {
+        // APP-8009: a root without open edges is covered only by running
+        // work, a retry or a monitor, not by a queued wake that may be stale.
+        if (!probe.has_live_path) probedIdleRoots.push(root.id);
         attentionMap.set(
           root.id,
-          probe.has_active_work
+          probe.has_live_path
             ? createIssueBlockerAttention({ state: "covered", blockingTreeLive: true })
             : createIssueBlockerAttention({
                 state: "needs_attention",
@@ -5653,7 +5679,7 @@ async function readIssueBlockerAttentionBatch(
     }
     graphRoots = remainingGraphRoots;
     if (graphRoots.length === 0 && deferredRootIds.size === 0) {
-      return result();
+      return finish();
     }
   }
 
@@ -6569,7 +6595,6 @@ async function readIssueBlockerAttentionBatch(
     return null;
   };
 
-  const zeroEdgeRoots: string[] = [];
   for (const root of roots) {
     if (attentionMap.has(root.id)) continue;
     const traversal = traversals.get(root.id)!;
@@ -6693,25 +6718,7 @@ async function readIssueBlockerAttentionBatch(
     );
   }
 
-  // External handoffs name a target but only executions, retries and monitors
-  // cover a root without open edges. Keep queued paths for downstream work.
-  const [wakeTargetKinds, liveRoots] = await Promise.all([
-    readBlockedRootWakeTargetKinds(dbOrTx, companyId, roots.filter(root => attentionMap.has(root.id))),
-    liveBlockedRootIds(dbOrTx, companyId, zeroEdgeRoots),
-  ]);
-  for (const id of zeroEdgeRoots) {
-    if (liveRoots.has(id) || wakeTargetKinds.get(id) === "monitor") {
-      attentionMap.set(id, createIssueBlockerAttention({ state: "covered", blockingTreeLive: true }));
-    }
-  }
-  for (const [rootId, wakeTargetKind] of wakeTargetKinds) {
-    const attention = attentionMap.get(rootId);
-    if (!attention) continue;
-    attention.hasWakeTarget = wakeTargetKind !== null;
-    attention.wakeTargetKind = wakeTargetKind;
-  }
-
-  return result();
+  return finish();
 }
 
 const issueListSelect = {
