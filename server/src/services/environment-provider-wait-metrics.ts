@@ -4,9 +4,10 @@
  * listener (process-metrics.ts).
  *
  * `outcome` is `requeued` when the run waits in the `environment_provider_wait`
- * lane and `exhausted` when no wait is left. `reason` is the closed errno or
- * `http_<status>` from the provider's structured refusal. No label carries
- * company, agent or run data, so the series stay bounded.
+ * or `database_unavailable_wait` lane and `exhausted` when no wait is left.
+ * `reason` is the closed errno or `http_<status>` from the provider's structured
+ * refusal, or `database_unavailable` for transient Postgres setup waits. No
+ * label carries company, agent or run data, so the series stay bounded.
  *
  * Alert on `increase(paperclip_environment_provider_unavailable_total{outcome="exhausted"}[15m]) > 0`
  * (an outage outlasted the lane) or on a sustained `requeued` rate (an outage

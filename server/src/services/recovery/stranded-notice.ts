@@ -110,6 +110,13 @@ const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
     nextAction: "Check that the remote Runner received the update for this release, then retry the task.",
     tone: "danger",
   },
+  database_unavailable: {
+    title: "Database unavailable at run setup",
+    body: "The database was unavailable for ~1h at run setup, so no agent work started. "
+      + "Paperclip kept retrying automatically, but the database was still unavailable.",
+    nextAction: "Check that Postgres is healthy and accepting connections, then press Retry.",
+    tone: "danger",
+  },
   native_interaction_self_approval: {
     title: "Agent cannot use its own approval",
     body: "The agent was woken with a confirmation it accepted itself, and an agent may not act on its own approval, "
