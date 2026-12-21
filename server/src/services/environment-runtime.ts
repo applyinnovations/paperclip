@@ -86,6 +86,7 @@ import { environmentService, KEPT_SANDBOX_LEASE_POLICIES } from "./environments.
 import { instanceSettingsService } from "./instance-settings.js";
 import { hasSandboxSnapshotQualification, qualifiedSandboxSnapshotId, usesManagedCloudSandboxImage, type SandboxTemplateIdentity } from "./sandbox-snapshot-qualification.js";
 import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
+import { reusableSandboxNeverStartedNativeWork } from "./native-runtime/native-unstarted-reusable-lease.js";
 import {
   collectEnvironmentSecretRefs,
   parseEnvironmentDriverConfig,
@@ -2125,13 +2126,15 @@ function createSandboxEnvironmentDriver(
             if (
               input.adapterType === "paperclip_runner" &&
               !await verifyRecoverableNativeHarnessBackup({ db, companyId: reusableLease.companyId,
-                stamp: reusableLease.metadata?.nativeHarnessBackup, providerLeaseId: reusableLease.providerLeaseId })
+                stamp: reusableLease.metadata?.nativeHarnessBackup, providerLeaseId: reusableLease.providerLeaseId }) &&
+              !await reusableSandboxNeverStartedNativeWork({ db, lease: reusableLease, currentRunId: input.heartbeatRunId })
             ) {
               throw new RunnerHarnessBackupUnavailableError(
                 reusableLease.providerLeaseId,
               );
             }
-            // The verified, lease-bound backup authorizes destructive
+            // The verified, lease-bound backup (or proof that no native work
+            // ever started on this sandbox) authorizes destructive
             // replacement. Keep the existing sandbox intact when validation
             // fails so the only recoverable provider state is not lost.
             await destroyReusableSandboxLease({
@@ -4484,8 +4487,9 @@ export function environmentRuntimeService(
               "paperclip_runner" &&
             leaseSnapshot.metadata?.sandboxLeaseAcquisition &&
             (!leaseSnapshot.providerLeaseId ||
-              !await verifyRecoverableNativeHarnessBackup({ db, companyId: leaseSnapshot.companyId,
-                stamp: leaseSnapshot.metadata.nativeHarnessBackup, providerLeaseId: leaseSnapshot.providerLeaseId }))
+              (!await verifyRecoverableNativeHarnessBackup({ db, companyId: leaseSnapshot.companyId,
+                stamp: leaseSnapshot.metadata.nativeHarnessBackup, providerLeaseId: leaseSnapshot.providerLeaseId }) &&
+              !await reusableSandboxNeverStartedNativeWork({ db, lease: leaseSnapshot })))
           ) {
             throw new RunnerHarnessBackupUnavailableError(
               leaseSnapshot.providerLeaseId ?? leaseSnapshot.id,
