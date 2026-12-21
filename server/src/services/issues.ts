@@ -1,3 +1,4 @@
+import { ACTIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES, activeWorkspaceRecoveryActionSql } from "./workspace-recovery-obligation.js";
 import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-mcp/upload-cleanup.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
@@ -2625,11 +2626,6 @@ const TERMINAL_NATIVE_FINALIZATION_PHASES = [
   "terminal_failure",
 ] as const;
 
-const ACTIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES = [
-  "native_workspace_sync_out_unrecoverable",
-  "native_workspace_sync_out_retry_exhausted",
-] as const;
-
 const NON_MUTATING_WORKSPACE_OPERATION_PHASE_SET = new Set<string>(
   NON_MUTATING_WORKSPACE_OPERATION_PHASES,
 );
@@ -2669,37 +2665,7 @@ function activeBlockerFinalizationObligationSql(
         ${issueIdSql ? sql`and pending_native_finalization.issue_id = ${issueIdSql}` : sql``}
         and pending_native_finalization.phase not in (${sqlStringList(TERMINAL_NATIVE_FINALIZATION_PHASES)})
     )
-    or exists (
-      select 1 from issue_recovery_actions active_workspace_recovery
-      where active_workspace_recovery.company_id = ${companyIdSql}
-        ${issueIdSql ? sql`and active_workspace_recovery.source_issue_id = ${issueIdSql}` : sql``}
-        and (
-          active_workspace_recovery.evidence->>'runId' = ${runIdSql}::text
-          or active_workspace_recovery.evidence#>>'{systemRecovery,sourceRunId}' = ${runIdSql}::text
-          or active_workspace_recovery.evidence#>>'{workspaceRecovery,runId}' = ${runIdSql}::text
-        )
-        and (
-          (
-            active_workspace_recovery.evidence#>>'{workspaceRecovery,schema}' = 'paperclip.workspace-recovery.v1'
-            and active_workspace_recovery.evidence->'siblingWorkspaceRecovery' is null
-            and coalesce(active_workspace_recovery.evidence#>>'{systemRecovery,state}', '') not in ('complete', 'exhausted')
-            and coalesce(active_workspace_recovery.evidence#>>'{workspaceRecovery,status}', '') not in ('recovered', 'blocked')
-            and (
-              active_workspace_recovery.evidence#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')
-              or (
-                active_workspace_recovery.status in ('active', 'escalated')
-                and active_workspace_recovery.evidence#>>'{workspaceRecovery,status}' in ('queued', 'recovering')
-              )
-            )
-          )
-          or (
-            active_workspace_recovery.status in ('active', 'escalated')
-            and active_workspace_recovery.cause in (${sqlStringList(ACTIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES)})
-            and coalesce(active_workspace_recovery.evidence#>>'{systemRecovery,state}', '') not in ('complete', 'exhausted')
-            and coalesce(active_workspace_recovery.evidence#>>'{workspaceRecovery,status}', '') not in ('recovered', 'blocked')
-          )
-        )
-    )
+    or ${activeWorkspaceRecoveryActionSql(companyIdSql, issueIdSql, runIdSql)}
   )`;
 }
 

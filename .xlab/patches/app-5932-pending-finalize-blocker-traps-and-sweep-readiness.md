@@ -1,6 +1,6 @@
 # Fix permanent pending_finalize blocker traps and align assigned-work-sweep dependency readiness (APP-5932)
 
-- Branch: `APP-5932-fix-permanent-pending_finalize-blocker-traps-and-align-assigned-work-sweep-dependency-readiness`
+- Branch: `APP-5932-fix-permanent-pending_finalize-blocker-traps-and-align-assigned-work-sweep-dependency-readiness` · [APP-8128 PR](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+head%3AAPP-8128-fix-permanent-http-409-workspace-lock-in-haspendingtaskworkspacerecovery)
 - Upstream status: Not yet offered; generic bug fix, upstream candidate
 - Disposition: upstream-pr
 - Review-by: 2027-03-21
@@ -23,3 +23,13 @@ Production `assigned-work-invariant` Delivery reconciliation logged sustained HT
   - Aligned `loadFacts()` with `listIssueDependencyReadinessMap()` and `listSuspects()` with `pendingFinalizeBlockerExistsCondition()` so legitimate `pending_finalize` blockers evaluate as waiting on `dependency`.
   - Defensively caught racy HTTP 422 `unresolvedBlockerIssueIds` outside `db.transaction` in `claimContinuation()` and `liftBlockBehindLiveRun()` so transactions roll back cleanly and return `{ kind: "changed" }` / `false` without throwing `AggregateError`.
 - Tests in `server/src/__tests__/issues-service.test.ts`, `server/src/__tests__/assigned-work-invariant.test.ts`, and `server/src/__tests__/heartbeat-issue-liveness-escalation.test.ts`.
+
+## Task workspace rebinding (APP-8128)
+
+Apply the same recovery ownership check to task workspace changes. Live native runs,
+finalizers and active workspace recovery actions still protect files. Once they
+settle, check only the newest eligible run's lease and finalize operation. Ignore
+missing release timestamps on terminal leases while preserving outstanding cleanup
+and export checks for that run. The binding guard reads the existing records, so
+older receipts need no data repair. The task workspace binding tests exercise
+both PATCH and pending selection against PostgreSQL.
