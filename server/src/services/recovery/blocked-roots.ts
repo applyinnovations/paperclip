@@ -39,7 +39,7 @@ export function blockedRootReconciler(db: Db, enqueue: Wake) {
         and (h.issue_id = ${issues.id} or h.native_issue_id = ${issues.id} or h.id = ${issues.executionRunId}
           or coalesce(h.context_snapshot->>'issueId', h.context_snapshot->>'taskId') = ${issues.id}::text))`,
       sql`not exists (select 1 from agent_wakeup_requests w where w.company_id = ${issues.companyId}
-        and w.payload->>'issueId' = ${issues.id}::text and w.status in ('queued', 'claimed', 'deferred_issue_execution')
+        and coalesce(w.payload->>'issueId', w.payload->>'taskId') = ${issues.id}::text and w.status in ('queued', 'claimed', 'deferred_issue_execution')
         and w.requested_at > now() - interval '5 minutes')`,
     );
     const page = await db.select({ id: issues.id, companyId: issues.companyId }).from(issues)
@@ -59,7 +59,8 @@ export function blockedRootReconciler(db: Db, enqueue: Wake) {
         if (!issue?.assigneeAgentId) return;
         if (await issueRecoveryActionService(tx).getActiveForIssue(companyId, id)) return;
         if ((await readDispositionRepairDurableWaitingState(database, { issue })).hasDurableWaitingPath) return;
-        if (!(await listIssueDependencyReadinessMap(tx, companyId, [id], true)).get(id)?.isDependencyReady) return;
+        const readiness = (await listIssueDependencyReadinessMap(tx, companyId, [id], true)).get(id);
+        if (!readiness?.isDependencyReady) return;
         if (await isAutomaticRecoverySuppressedByPauseHold(database, companyId, id)) return;
         if (attributeBlock(await latestBlockEntry(database, issue), issue.assigneeAgentId) === "user") return;
 
@@ -78,7 +79,7 @@ export function blockedRootReconciler(db: Db, enqueue: Wake) {
             companyId, sourceIssueId: id, createOnly: true, kind: "stranded_assigned_issue", ownerType: "board",
             previousOwnerAgentId: issue.assigneeAgentId, returnOwnerAgentId: issue.assigneeAgentId,
             cause: "stranded_assigned_issue", fingerprint,
-            evidence: { latestRunId: run.id, latestRunStatus: run.status, latestRunErrorCode: run.errorCode },
+            evidence: { blockedRoot: true, latestRunId: run.id, latestRunStatus: run.status, latestRunErrorCode: run.errorCode },
             nextAction: "Inspect the failed run and retry from saved work when the cause is clear.",
             wakePolicy: { type: "board_escalation", preservesSourceAssignee: true },
           });
@@ -88,6 +89,9 @@ export function blockedRootReconciler(db: Db, enqueue: Wake) {
           return "escalated" as const;
         }
 
+        // The dependency worker owns ready edges. Only prose-only roots
+        // without an edge need the one-time repair wake.
+        if (readiness.blockerIssueIds.length) return;
         const due = (issue.blockedTransitionAt ?? issue.updatedAt).getTime() + STALE_BLOCK_MS;
         if (due > Date.now()) return scope.onDeferredDeadline?.(due);
         const [sent] = await tx.execute(sql`select 1 from activity_log where company_id = ${companyId}

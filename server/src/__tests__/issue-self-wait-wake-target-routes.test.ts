@@ -137,6 +137,15 @@ describeEmbeddedPostgres("agent self-wait wake target guard", () => {
     return db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]?.status);
   }
 
+  it.each(["task", "child"])("requires a dependency when an agent creates a human wait on a %s", async kind => {
+    const { companyId, agentId, runId, issueId } = await seed();
+    const res = await request(createApp(agentActor(companyId, agentId, runId)))
+      .post(kind === "task" ? `/api/companies/${companyId}/issues` : `/api/issues/${issueId}/children`)
+      .send({ title: "Wait for input", status: "blocked", unblockDescriptor: { owner: "board", action: "Decide" } });
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.error).toContain("blockedByIssueIds");
+  });
+
   it.each(["board", { userId: "board-user" }])("rejects an unsupported human wait for %j", async (owner) => {
     const { companyId, agentId, runId, issueId } = await seed();
     const res = await request(createApp(agentActor(companyId, agentId, runId)))

@@ -902,7 +902,9 @@ async function auditAgentIssueCommentAttributionSpoof(input: {
   });
 }
 
-async function sanitizeIssueCreateAttribution<T extends object>(
+async function sanitizeIssueCreateAttribution<T extends {
+  status?: string; unblockDescriptor?: IssueUnblockDescriptor | null; blockedByIssueIds?: string[];
+}>(
   db: Db,
   req: Request,
   res: Response,
@@ -948,6 +950,13 @@ async function sanitizeIssueCreateAttribution<T extends object>(
       requestedValue: readNonEmptyString(sanitized.createdByUserId),
     });
     delete sanitized.createdByUserId;
+  }
+
+  // All three creation routes validate the same wait fields. An issue that
+  // does not exist yet cannot already have a pending interaction.
+  if (input.status === "blocked" && humanUnblockOwner(input.unblockDescriptor) &&
+      !(await hasOpenRequestedBlocker(db, companyId, input.blockedByIssueIds ?? []))) {
+    throw unprocessable("Creating a human wait requires unresolved blockedByIssueIds. Otherwise create the task first and use request_human_input.");
   }
 
   delete sanitized.responsibleUserId;
@@ -1213,6 +1222,19 @@ function hasScheduledMonitor(input: {
     return true;
   const policy = normalizeIssueExecutionPolicy(input.executionPolicy ?? null);
   return Boolean(policy?.monitor?.nextCheckAt);
+}
+
+function humanUnblockOwner(descriptor?: IssueUnblockDescriptor | null) {
+  return Boolean(descriptor && (descriptor.owner === "board" || "userId" in descriptor.owner));
+}
+
+async function hasOpenRequestedBlocker(db: Db, companyId: string, ids: string[]) {
+  if (!ids.length) return false;
+  const [blocker] = await db.select({ id: issueRows.id }).from(issueRows).where(and(
+    eq(issueRows.companyId, companyId), inArray(issueRows.id, ids),
+    notInArray(issueRows.status, ["done", "cancelled"]),
+  )).limit(1);
+  return Boolean(blocker);
 }
 
 function isSelfOwnedUnblockDescriptor(
@@ -16843,8 +16865,7 @@ export function issueRoutes(
       const workflowDescriptor =
         transition.workflowBlocked === true &&
         descriptor === transition.patch.unblockDescriptor;
-      const humanOwner = descriptor?.owner === "board" || (descriptor && "userId" in descriptor.owner);
-      const agentHumanBlock = req.actor.type === "agent" && !workflowDescriptor && humanOwner;
+      const agentHumanBlock = req.actor.type === "agent" && !workflowDescriptor && humanUnblockOwner(descriptor);
       if (descriptor && typeof descriptor === "object" && !workflowDescriptor && !agentHumanBlock) {
         const owner = descriptor.owner;
         if (owner !== "board" && "agentId" in owner) {
@@ -16907,19 +16928,7 @@ export function issueRoutes(
           ? [...new Set(req.body.blockedByIssueIds as string[])]
           : null;
         const hasUnresolvedBlocker = requestedBlockerIds
-          ? requestedBlockerIds.length > 0 &&
-            (await db
-              .select({ id: issueRows.id })
-              .from(issueRows)
-              .where(
-                and(
-                  eq(issueRows.companyId, existing.companyId),
-                  inArray(issueRows.id, requestedBlockerIds),
-                  notInArray(issueRows.status, ["done", "cancelled"]),
-                ),
-              )
-              .limit(1)
-              .then((rows) => rows.length > 0))
+          ? await hasOpenRequestedBlocker(db, existing.companyId, requestedBlockerIds)
           : (await svc.getDependencyReadiness(existing.id))
               .unresolvedBlockerCount > 0;
         const [pendingInteraction, pendingApproval] = await Promise.all([

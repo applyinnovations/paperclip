@@ -1,6 +1,7 @@
 import { createNativeRestartRuntimeRoot } from "./native-restart-workspace.js";
 import { startRecoveryPostgres } from "./recovery-postgres-fixture.js";
 import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -17,6 +18,15 @@ import { createIsolatedTestHome } from "./isolated-test-home.js";
 import { type NativeControllerIdentity } from "../../services/native-runtime/native-restart-recovery.js";
 import { waitForPendingRunFailureReports } from "../../services/run-failure-report.js";
 import { registerLocalRuntimeApiServer } from "../../runtime-api.js";
+
+/** Read the real process birth time even in a Nix shell without system getconf. */
+export function fixtureProcessStartedAt(pid: number) {
+  if (process.platform !== "linux" || existsSync("/usr/bin/getconf") || existsSync("/bin/getconf")) {
+    return readProcessStartedAt(pid);
+  }
+  const clockTicksPerSecond = Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" }));
+  return readProcessStartedAt(pid, { linuxProcessStart: { clockTicksPerSecond } });
+}
 
 export const fakeCodexAppServer = resolve(
   import.meta.dirname,
@@ -94,7 +104,7 @@ export function nativeRestartFixture(options: { dedicatedDatabaseUrl?: string } 
     isolatedHome = createIsolatedTestHome();
     paperclipHome = isolatedHome.home;
     process.env.PAPERCLIP_HOME = paperclipHome;
-    const controllerStartedAt = await readProcessStartedAt(process.pid);
+    const controllerStartedAt = await fixtureProcessStartedAt(process.pid);
     successor = {
       bootId: randomUUID(),
       pid: process.pid,

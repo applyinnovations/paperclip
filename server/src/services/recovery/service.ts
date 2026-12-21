@@ -4021,6 +4021,11 @@ export function recoveryService(
         .where(
           and(
             eq(agentWakeupRequests.companyId, action.companyId),
+            // A wake already stranded at the time of escalation cannot
+            // demonstrate that the blocked root has recovered.
+            action.evidence?.blockedRoot === true
+              ? gt(agentWakeupRequests.requestedAt, action.createdAt)
+              : undefined,
             inArray(agentWakeupRequests.status, [
               "queued",
               "claimed",

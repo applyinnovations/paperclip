@@ -170,6 +170,8 @@ describeEmbeddedPostgres("blocked root wake targets", () => {
   it("tracks a failed blocked root once and leaves real waits alone", async () => {
     const { companyId, agentId, blockedRoot } = await seedCompany();
     const orphan = await blockedRoot({ descriptor: null });
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", status: "queued",
+      payload: { issueId: orphan.id }, requestedAt: hoursAgo(4) });
     const external = await blockedRoot({ descriptor: { owner: { agentId }, action: "Wait on org/repo#21" } });
     const monitored = await blockedRoot({ monitorNextCheckAt: hoursAgo(-1) });
     const dependent = await blockedRoot();
@@ -185,6 +187,7 @@ describeEmbeddedPostgres("blocked root wake targets", () => {
     });
     const recovery = recoveryService(db, { enqueueWakeup: vi.fn() });
     await Promise.all([1, 2].map(() => recovery.reconcileStrandedAssignedIssues({ companyId, skipRelatedRecovery: true })));
+    await recovery.reconcileActiveRecoveryActions({ companyId });
     expect(await db.select().from(issueRecoveryActions)).toMatchObject([
       { sourceIssueId: orphan.id, status: "active", kind: "stranded_assigned_issue" },
     ]);

@@ -2281,6 +2281,10 @@ describe("issue comment reopen routes", () => {
         actorAgentId: null,
         actorUserId: "local-board",
       }),
+      mockDb,
+      expect.any(Array),
+      expect.any(Array),
+      { settleStrandedOnUnblock: true },
     );
     await waitForWakeup(() =>
       expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
@@ -4189,6 +4193,9 @@ describe("issue comment reopen routes", () => {
   });
 
   it("coerces executor handoff patches into workflow-controlled review wakes", async () => {
+    mockAgentService.getById.mockImplementation(async (id: string) => ({
+      id, companyId: "company-1", status: "idle",
+    }));
     const policy = await normalizePolicy({
       stages: [
         {
@@ -4235,7 +4242,7 @@ describe("issue comment reopen routes", () => {
         },
       });
 
-    expect(res.status).toBe(200);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.assigneeAgentId).toBe(
       "33333333-3333-4333-8333-333333333333",
     );

@@ -48,8 +48,8 @@ repair from the assignee for a week-old wait without a target. The existing
 graph worker returns user-assigned dependents to todo after the last blocker
 finishes and its workspace is ready. Both paths recheck holds under lock.
 
-An agent PATCH naming a human without a pending human request or open dependency
-gets 422. Evidence does not grant permission to name another unblock owner.
+An agent create or PATCH naming a human without a pending human request
+or open dependency gets 422. Evidence does not grant permission to name another unblock owner.
 The wake-less gauge excludes active and escalated holds for every owner.
 These checks need the server's transaction, admission and attention queries.
 No plugin hook controls them. No migration is required.

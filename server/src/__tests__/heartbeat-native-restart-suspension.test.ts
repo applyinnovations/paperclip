@@ -10,8 +10,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
-import { processAlive, waitForCondition } from "./helpers/native-restart-fixture.js";
-import { readProcessStartedAt } from "../services/hot-restart.js";
+import { fixtureProcessStartedAt, processAlive, waitForCondition } from "./helpers/native-restart-fixture.js";
 import { spawn } from "node:child_process";
 import { requestTaskRetry } from "../services/task-retry.js";
 import type { HeartbeatServiceOptions } from "../services/heartbeat.js";
@@ -325,7 +324,7 @@ describeEmbeddedPostgres("heartbeat native recovery interrupted by graceful shut
     const loseAuthority = async () => {
       if (mode === "drain") drained = await heartbeat.drainRunningRunsForShutdown("SIGTERM", new Date(), [f.runId]);
       else if (mode === "hot_restart") {
-        await writeHotRestartIntent({ previousServerPid: process.pid, previousServerVersion: "previous" });
+        await writeHotRestartIntent({ previousServerPid: process.pid, previousServerStartedAt: await fixtureProcessStartedAt(process.pid), previousServerVersion: "previous" });
         try {
           expect(await heartbeat.prepareHotRestartShutdown("SIGTERM")).toMatchObject({ mode: "hot_restart", skipDrain: true });
         } finally { await fs.rm(resolveHotRestartIntentPath(), { force: true }); }
@@ -546,7 +545,7 @@ describeEmbeddedPostgres("heartbeat native recovery interrupted by graceful shut
       // The departing server's process: alive in this PID space until it exits.
       const departing = spawn("sleep", ["60"], { stdio: "ignore" });
       try {
-        const departingStartedAt = await readProcessStartedAt(departing.pid!);
+        const departingStartedAt = await fixtureProcessStartedAt(departing.pid!);
         await claimThenShutDown(f);
         await f.db.update(nativeRunFinalizations).set({ controllerPid: departing.pid!,
           controllerProcessStartedAt: departingStartedAt ? new Date(departingStartedAt) : null })
