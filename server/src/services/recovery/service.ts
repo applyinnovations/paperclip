@@ -154,6 +154,13 @@ import {
   type StrandedRuntimeFailureClassification,
   type StrandedRuntimeRecoveryWakeInput,
 } from "./stranded-runtime-routing.js";
+import {
+  buildTransientWorkspaceSourceNoticeSeed,
+  WORKSPACE_SOURCE_RECOVERY_WAIT_NEXT_ACTION,
+  WORKSPACE_SOURCE_RECOVERY_WAIT_POLICY,
+  WORKSPACE_SOURCE_RECOVERY_WAIT_WAKE_POLICY_TYPE,
+} from "./workspace-source-transient.js";
+import { continueTasksAfterWorkspaceSourceRecovered } from "./workspace-source-resume.js";
 import { runningProcesses } from "../../adapters/index.js";
 import {
   isNativeRunnerOwnershipHeld,
@@ -3042,6 +3049,7 @@ export function recoveryService(
       failure: StrandedRuntimeFailureClassification;
       issue: DebouncedRuntimeRecoveryIssueResult;
     } | null;
+    workspaceSourceWait?: StrandedRuntimeFailureClassification | null;
   }, database: DbOrTransaction = db) {
     const recoveryCause = resolveStrandedRecoveryCause(
       input.latestRun,
@@ -3058,6 +3066,8 @@ export function recoveryService(
       !isProviderQuotaWait && !isEnvironmentProviderWait
         ? (input.runtimeRecovery ?? null)
         : null;
+    const workspaceSourceWait = !runtimeRecovery ? (input.workspaceSourceWait ?? null) : null;
+    const transientSourceFailure = runtimeRecovery?.failure ?? workspaceSourceWait;
     const now = new Date();
     const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
     const action = await actions.upsertSourceScoped({
@@ -3072,7 +3082,7 @@ export function recoveryService(
       preserveExistingOwner: true,
       kind: strandedRecoveryActionKind(recoveryCause),
       ownerType:
-        isProviderQuotaWait || isEnvironmentProviderWait
+        isProviderQuotaWait || isEnvironmentProviderWait || workspaceSourceWait
           ? "system"
           : runtimeRecovery
             ? "agent"
@@ -3111,6 +3121,12 @@ export function recoveryService(
               recoveryIssueIdentifier: runtimeRecovery.issue.recoveryIssue.identifier,
             }
           : {}),
+        ...(transientSourceFailure && recoveryCause === "workspace_validation_failed"
+          ? {
+              runtimeOutageGroup: transientSourceFailure.group,
+              transientWorkspaceSourceError: transientSourceFailure.errorCode,
+            }
+          : {}),
         failureSummary:
           summarizeRunFailureForIssueComment(input.latestRun)?.trim() ?? null,
       },
@@ -3119,7 +3135,9 @@ export function recoveryService(
           ? {}
           : runtimeRecovery
             ? { routingPolicy: STRANDED_RUNTIME_RECOVERY_POLICY }
-            : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
+            : workspaceSourceWait
+              ? { routingPolicy: WORKSPACE_SOURCE_RECOVERY_WAIT_POLICY }
+              : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
       nextAction: input.nextActionOverride ??
         (runtimeRecovery
           ? buildStrandedRuntimeRecoveryNextAction({
@@ -3127,6 +3145,8 @@ export function recoveryService(
               ownerAgentName: runtimeRecovery.issue.ownerAgentName,
               recoveryIssueIdentifier: runtimeRecovery.issue.recoveryIssue.identifier,
             })
+          : workspaceSourceWait
+          ? WORKSPACE_SOURCE_RECOVERY_WAIT_NEXT_ACTION
           : isClaudeCodeVersionFailure(input.latestRun)
           ? describeClaudeCodeVersionFailure(input.latestRun)
           : recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
@@ -3192,6 +3212,13 @@ export function recoveryService(
             reason: recoveryCause,
             runtimeOutageGroup: runtimeRecovery.failure.group,
             recoveryIssueId: runtimeRecovery.issue.recoveryIssue.id,
+            preservesSourceAssignee: true,
+          }
+        : workspaceSourceWait
+        ? {
+            type: WORKSPACE_SOURCE_RECOVERY_WAIT_WAKE_POLICY_TYPE,
+            reason: recoveryCause,
+            runtimeOutageGroup: workspaceSourceWait.group,
             preservesSourceAssignee: true,
           }
         : {
@@ -4103,6 +4130,11 @@ export function recoveryService(
     // active recovery action, so this company-scoped sweep reaches it).
     const releasedWriter = await continueTasksAfterWorkspaceWriterReleased(db, deps.enqueueWakeup, { companyId: opts?.companyId })
       .catch(error => { logger.warn({ err: error }, "Released-writer continuation deferred to the next sweep"); return null; });
+    // A task held only because its repository source was busy, quarantined or
+    // out of disk continues once that source works again (or its grouped
+    // runtime recovery issue closes), a bounded batch per sweep.
+    const sourceRecovered = await continueTasksAfterWorkspaceSourceRecovered(db, deps.enqueueWakeup, { companyId: opts?.companyId })
+      .catch(error => { logger.warn({ err: error }, "Workspace-source continuation deferred to the next sweep"); return null; });
     const rows = await db
       .select({
         action: issueRecoveryActions,
@@ -4307,7 +4339,8 @@ export function recoveryService(
     const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup, { companyId: opts?.companyId });
     // A failed delivery is reported so the recovery worker retries this pass.
     // The earliest owed wake of a moved legacy subtask is a deadline of this pass too.
-    const retryAts = [stalls.retryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt].filter((at): at is number => typeof at === "number");
+    const retryAts = [stalls.retryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt,
+      sourceRecovered?.nextWakeRetryAt, sourceBlockRetryAt].filter((at): at is number => typeof at === "number");
     return { ...result, blockerStallWakes: stalls.woken, blockerStallWakeFailures: stalls.failed,
       blockerStallRetryAt: retryAts.length ? Math.min(...retryAts) : null };
   }
@@ -4793,6 +4826,7 @@ export function recoveryService(
             status: input.latestRun.status,
             errorCode: input.latestRun.errorCode,
             error: input.latestRun.error,
+            resultJson: input.latestRun.resultJson,
           }
         : null,
     });
@@ -4819,9 +4853,14 @@ export function recoveryService(
             responsibleUserId: input.issue.responsibleUserId,
           },
         });
-        runtimeRecovery = { failure: runtimeFailure, issue: debouncedIssue };
+        if (debouncedIssue) runtimeRecovery = { failure: runtimeFailure, issue: debouncedIssue };
       }
     }
+    // A transient workspace source failure with no reachable runtime owner (or
+    // whose recovery issue it blocks) still never becomes a board repair card:
+    // it waits on the system lane, which resumes it once the source is usable.
+    const workspaceSourceWait = recoveryKind === "workspace_validation" && runtimeFailure && !runtimeRecovery
+      ? runtimeFailure : null;
     const resolvedNextActionOverride =
       input.nextActionOverride ??
       (recoveryCause === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON ? input.notice?.nextAction : undefined);
@@ -4836,6 +4875,7 @@ export function recoveryService(
       nextActionOverride: resolvedNextActionOverride,
       unavailableOwner: input.unavailableOwner,
       runtimeRecovery,
+      workspaceSourceWait,
     }, tx);
     if (
       input.unavailableOwner &&
@@ -4938,7 +4978,9 @@ export function recoveryService(
     const escalationNotice = buildStrandedRecoveryEscalationNotice({
       seed: versionFailure
         ? { title: "Claude Code version is incompatible", tone: "danger", body: versionFailure, nextAction: versionFailure }
-        : input.notice,
+        : recoveryKind === "workspace_validation" && runtimeFailure
+          ? buildTransientWorkspaceSourceNoticeSeed(recoveryAction.nextAction)
+          : input.notice,
       fallbackBody: input.comment,
       recoveryCause,
       recoveryActionId: recoveryAction.id,

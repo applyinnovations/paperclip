@@ -73,6 +73,7 @@ import type { PluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
 import type { SchedulerDiagnostics } from "./services/plugin-job-scheduler.js";
 import { registerPluginWebhookFailureMetrics } from "./services/plugin-webhook-failures.js";
 import { registerRunMcpUnavailableMetrics } from "./services/run-mcp-availability.js";
+import { registerWorkspaceSourceRecoveryMetrics } from "./services/recovery/workspace-source-transient.js";
 import { registerSandboxEndpointUnreachableMetrics } from "./services/sandbox-endpoint-unreachable.js";
 import { registerAuthOidcMetrics } from "./auth/oidc-status.js";
 import { registerBuildInfoMetrics, type BuildInfoSource } from "./build-info.js";
@@ -293,6 +294,7 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
   if (sources.pluginJobScheduler) registerPluginJobSchedulerMetrics(registry, sources.pluginJobScheduler);
   registerPluginWebhookFailureMetrics(registry);
   registerRunMcpUnavailableMetrics(registry);
+  registerWorkspaceSourceRecoveryMetrics(registry);
   registerSandboxEndpointUnreachableMetrics(registry);
   registerAuthOidcMetrics(registry);
   if (sources.buildInfo) registerBuildInfoMetrics(registry, sources.buildInfo);
