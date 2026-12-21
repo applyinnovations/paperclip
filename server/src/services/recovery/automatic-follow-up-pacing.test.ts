@@ -246,6 +246,14 @@ suite("pacing of the first follow-up after a failed same-run retry", () => {
     expect(await send(task, author)).toMatchObject({ status, runId: null });
   }
 
+  // Fork (stage-return-and-review-recovery): another agent's comment on a held
+  // task is an explicit wake. It records the fresh continuation from saved
+  // work in its admission transaction instead of deferring a wake.
+  async function continuesHeld(task: Task, author: Author) {
+    expect(await send(task, author)).toBeUndefined();
+    expect(await pending()).toHaveLength(1);
+  }
+
   async function refuse(runId: string) {
     expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId, runId, expectedStatus: "queued", now: new Date() }))
       .toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
@@ -348,7 +356,7 @@ suite("pacing of the first follow-up after a failed same-run retry", () => {
       await backdate();
     }],
     ["agent's message, waiting", task => saved(task, "agent")],
-    ["agent's message, held back", task => heldBack(task, "agent", "deferred_issue_execution")],
+    ["agent's message, continuing the held task", task => continuesHeld(task, "agent")],
     ["agent's message, refused", task => refused(task, () => send(task, "agent"))],
     ["automatic Retry after a restart, waiting", task => retry(task, { automatic: "restart_recovery" })],
     ["automatic Retry after a usage limit, waiting", task => retry(task, { automatic: "provider_limit_reset" })],
