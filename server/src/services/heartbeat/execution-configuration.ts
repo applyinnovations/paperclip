@@ -6,8 +6,10 @@ import { agentObservabilityLaunch } from "../agent-observability-launch.js";
 import { withSkillActor } from "../skill-access.js";
 import type { AuthorizationActor } from "../authorization.js";
 import { eq, sql } from "drizzle-orm";
-import { heartbeatRuns, type Db, type agents, type projects } from "@paperclipai/db";
+import { companies, heartbeatRuns, type Db, type agents, type projects } from "@paperclipai/db";
 import type { AiConnectionBinding } from "@paperclipai/shared";
+import { aiUsageStore, normalizeCompanySlug } from "../ai-usage-store.js";
+import { formatAiQuotaContextLine } from "../ai-quota-policy.js";
 import { readPaperclipSkillSyncPreference, resolvePaperclipDesiredSkillNames, resolveLegacyPaperclipDesiredSkillNames,
   writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { parseObject } from "../../adapters/utils.js";
@@ -38,6 +40,7 @@ import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAs
 import { withSlackPreparationScope } from "../connectors/slack-authority.js";
 import { withToolDiscoveryScope } from "../tool-gateway.js";
 import { resolveManagedGitHubIdentitySelection } from "../git-credentials.js";
+import { withOperatorGitHubApp } from "../github-app-operator-selection.js";
 import { resolveAssignedConnectionInstructionsForRun, resolveMcpConnectionSkillsForRun } from "../native-runtime/assigned-mcp-tools.js";
 import { applyMcpConnectionSkills } from "../mcp-skill-runtime.js";
 import { recordFailedSkillPreparation, type NativeRunHistoricalSpan } from "../native-runtime/native-run-trace.js";
@@ -81,6 +84,52 @@ type ManagedAiRuntime = Awaited<ReturnType<typeof prepareManagedAiRuntime>>;
 type EnvironmentSelection = Awaited<ReturnType<typeof selectHeartbeatEnvironment>>;
 
 /** Preparation and routing must use the same immutable mode as native recovery. */
+/**
+ * APP-6362: adds the managed AI account's quota line to the run context and
+ * task markdown. Advisory only, so a failure never blocks run startup.
+ */
+async function appendAiQuotaSummary(
+  db: Db,
+  agent: Pick<typeof agents.$inferSelect, "id" | "companyId">,
+  managedAiRuntime: ManagedAiRuntime,
+  context: Record<string, unknown>,
+): Promise<string | null> {
+  try {
+    const [company] = await db
+      .select({ issuePrefix: companies.issuePrefix, name: companies.name })
+      .from(companies)
+      .where(eq(companies.id, agent.companyId));
+    const companySlug = normalizeCompanySlug(company ? { ...company, id: agent.companyId } : { id: agent.companyId });
+    const usageSummary =
+      aiUsageStore.getAccount(managedAiRuntime.attribution.provider, managedAiRuntime.attribution.connectionId, companySlug)
+      ?? aiUsageStore.getAccount(managedAiRuntime.attribution.provider, `agent:${agent.id}`, companySlug);
+    const aiQuotaSummary = formatAiQuotaContextLine(usageSummary);
+    if (!aiQuotaSummary) return null;
+    context.aiQuotaSummary = aiQuotaSummary;
+    const markdownKeys = [
+      "paperclipTaskMarkdown",
+      "paperclipTaskMarkdownCompact",
+      "paperclipTaskMarkdownAssignment",
+      "paperclipTaskMarkdownAssignmentCompact",
+    ] as const;
+    let appendedToMarkdown = false;
+    for (const key of markdownKeys) {
+      const current = context[key];
+      if (typeof current === "string" && current.trim().length > 0 && !current.includes(aiQuotaSummary)) {
+        context[key] = `${current}\n\n${aiQuotaSummary}`;
+        appendedToMarkdown = true;
+      }
+    }
+    if (!appendedToMarkdown) {
+      context.paperclipTaskMarkdown = aiQuotaSummary;
+    }
+    return aiQuotaSummary;
+  } catch {
+    // Quota summary enrichment is advisory and must never block run startup.
+    return null;
+  }
+}
+
 export function bindHeartbeatRunnerHomeMode(config: Record<string, unknown>, persistedExecution: unknown): Record<string, unknown> {
   const saved = parseObject(persistedExecution);
   if (Object.keys(saved).length === 0) return config;
@@ -407,8 +456,10 @@ async function prepareHeartbeatExecutionConfigurationInner(
           identity: managedAiRuntime.identity,
           sessionIdentity: managedAiRuntime.sessionIdentity,
         };
+        const aiQuotaSummary = await appendAiQuotaSummary(db, agent, managedAiRuntime, context);
         aiConnectionSnapshotPatch = {
           aiConnection: context.aiConnection,
+          ...(aiQuotaSummary ? { aiQuotaSummary } : {}),
           ...(context.aiRouterTaskKey ? { aiRouterTaskKey: context.aiRouterTaskKey } : {}),
           ...(context.aiRouterSelection ? { aiRouterSelection: context.aiRouterSelection } : {}),
         };
@@ -517,13 +568,16 @@ async function prepareHeartbeatExecutionConfigurationInner(
     !acceptedPlanWakeRoutingDecision?.suppressAcceptedContinuation
       ? [...runScopedMentionedSkillKeys, ACCEPTED_PLAN_CONVERSION_SKILL_KEY]
       : runScopedMentionedSkillKeys;
-  const githubSelection = githubIdentity.value;
+  const connectionGitHubSelection = githubIdentity.value;
+  // Host credentials remain an unconfigured-connection fallback for local/ssh;
+  // the operator GitHub App only changes whether the run is brokered (APP-4606).
   const useHostGitHub =
-    !githubSelection.configured &&
+    !connectionGitHubSelection.configured &&
     trustPreset.kind === "standard" &&
     ["local", "ssh"].includes(
       selectedEnvironmentForConfig?.driver ?? "local",
     );
+  const githubSelection = withOperatorGitHubApp(connectionGitHubSelection, agent.companyId);
 
   if (isCloudTrial) {
     await assertCompanyAiBillingPolicyAllowsConnection(
@@ -777,8 +831,10 @@ async function prepareHeartbeatExecutionConfigurationInner(
     for (const key of AI_AUTH_ENV_KEYS) secretKeys.add(key);
     identityRedactor.addSecretValues(secretEnvironmentValues(resolvedConfig.env, secretKeys));
     context.aiConnection = { ...managedAiRuntime.attribution, accountName: managedAiRuntime.accountName, identity: managedAiRuntime.identity, sessionIdentity: managedAiRuntime.sessionIdentity };
+    const aiQuotaSummary = await appendAiQuotaSummary(db, agent, managedAiRuntime, context);
     aiConnectionSnapshotPatch = {
       aiConnection: context.aiConnection,
+      ...(aiQuotaSummary ? { aiQuotaSummary } : {}),
       ...(context.aiRouterTaskKey ? { aiRouterTaskKey: context.aiRouterTaskKey } : {}),
       ...(context.aiRouterSelection ? { aiRouterSelection: context.aiRouterSelection } : {}),
     };

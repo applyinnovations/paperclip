@@ -725,7 +725,91 @@ export async function captureRunCompletionIdentity(
   return captureRunIdentityForPurpose(db, input, { readScope: "github_credentials" }, input.issueId);
 }
 
-async function captureRunIdentityForPurpose<Scope extends RunIdentityReadScope | undefined = undefined>(
+const pendingIdentityContextSql = sql<boolean>`exists (select 1 from run_identity_contexts pending_context
+  where pending_context.run_id = "heartbeat_runs"."id" and pending_context.status = 'pending')`;
+
+function runIdentitySelectFields(readScope: RunIdentityReadScope | undefined) {
+  return readScope === "identity" ? runIdentityFields :
+    readScope === "task_authorization" ? runIdentityTaskFields :
+    readScope === "token_broker" ? runIdentityBrokerFields :
+    readScope === "project_execution" ? runIdentityProjectFields :
+    readScope === "github_credentials" || readScope === "request_authentication" ? {
+      ...getTableColumns(heartbeatRuns),
+      contextSnapshot: sql<Record<string, unknown> | null>`case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
+        then jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId',
+          'taskId', ${heartbeatRuns.contextSnapshot}->'taskId', 'projectId', ${heartbeatRuns.contextSnapshot}->'projectId',
+          'executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy') else null end`,
+      runnerProfileJson: sql<Record<string, unknown> | null>`null`,
+      resultJson: sql<Record<string, unknown> | null>`null`,
+      stdoutExcerpt: sql<string | null>`null`, stderrExcerpt: sql<string | null>`null`,
+    } : getTableColumns(heartbeatRuns);
+}
+
+function runIdentityWhere(
+  input: { companyId: string; runId: string; agentId: string },
+  completionIssueId?: string,
+) {
+  return and(
+    eq(heartbeatRuns.id, input.runId),
+    eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.agentId, input.agentId),
+    completionIssueId !== undefined ? eq(heartbeatRuns.nativeIssueId, completionIssueId) : undefined,
+  );
+}
+
+function isRunActiveForCapture(status: string, completionIssueId?: string) {
+  return status === "running" || (completionIssueId !== undefined && status === "succeeded");
+}
+
+async function captureRunIdentityFastPath<Scope extends RunIdentityReadScope | undefined = undefined>(
+  db: Db,
+  input: { companyId: string; runId: string; agentId: string },
+  options?: { readScope: Scope },
+  completionIssueId?: string,
+): Promise<RunIdentityCapture<Scope> | null> {
+  // Single non-locking MVCC snapshot: read the run, validate task identity, check for
+  // pending steered contexts, and load the active context without opening a transaction
+  // or acquiring FOR NO KEY UPDATE on issues/heartbeat_runs.
+  const [row] = await db
+    .select({
+      run: runIdentitySelectFields(options?.readScope),
+      context: runIdentityContexts,
+      taskNativeIssueId: heartbeatRuns.nativeIssueId,
+      taskIssueId: heartbeatRuns.issueId,
+      taskContext: runTaskContextColumn,
+      pendingIdentityContext: pendingIdentityContextSql,
+    })
+    .from(heartbeatRuns)
+    .leftJoin(
+      runIdentityContexts,
+      and(
+        eq(runIdentityContexts.id, heartbeatRuns.activeIdentityContextId),
+        eq(runIdentityContexts.runId, heartbeatRuns.id),
+      ),
+    )
+    .where(runIdentityWhere(input, completionIssueId));
+  if (!row) {
+    throw forbidden(
+      "Credential acquisition requires this agent's active run",
+    );
+  }
+  assertRunTaskIdentity({
+    nativeIssueId: row.taskNativeIssueId,
+    issueId: row.taskIssueId,
+    contextSnapshot: row.taskContext,
+  });
+  if (!isRunActiveForCapture(row.run.status, completionIssueId)) {
+    throw forbidden(
+      "Credential acquisition requires this agent's active run",
+    );
+  }
+  if (row.pendingIdentityContext) {
+    return null;
+  }
+  return { run: row.run, context: row.context ?? null } as RunIdentityCapture<Scope>;
+}
+
+async function captureRunIdentityLocked<Scope extends RunIdentityReadScope | undefined = undefined>(
   db: Db,
   input: { companyId: string; runId: string; agentId: string },
   options?: { readScope: Scope },
@@ -735,31 +819,11 @@ async function captureRunIdentityForPurpose<Scope extends RunIdentityReadScope |
   return db.transaction(async (tx) => {
     await lockIdentityTask(tx, input.companyId, input.runId);
     const [run] = await tx
-      .select(options?.readScope === "identity" ? runIdentityFields :
-        options?.readScope === "task_authorization" ? runIdentityTaskFields :
-        options?.readScope === "token_broker" ? runIdentityBrokerFields :
-        options?.readScope === "project_execution" ? runIdentityProjectFields :
-        options?.readScope === "github_credentials" || options?.readScope === "request_authentication" ? {
-        ...getTableColumns(heartbeatRuns),
-        contextSnapshot: sql<Record<string, unknown> | null>`case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
-          then jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId',
-            'taskId', ${heartbeatRuns.contextSnapshot}->'taskId', 'projectId', ${heartbeatRuns.contextSnapshot}->'projectId',
-            'executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy') else null end`,
-        runnerProfileJson: sql<Record<string, unknown> | null>`null`,
-        resultJson: sql<Record<string, unknown> | null>`null`,
-        stdoutExcerpt: sql<string | null>`null`, stderrExcerpt: sql<string | null>`null`,
-      } : getTableColumns(heartbeatRuns))
+      .select(runIdentitySelectFields(options?.readScope))
       .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.id, input.runId),
-          eq(heartbeatRuns.companyId, input.companyId),
-          eq(heartbeatRuns.agentId, input.agentId),
-          completionIssueId !== undefined ? eq(heartbeatRuns.nativeIssueId, completionIssueId) : undefined,
-        ),
-      )
+      .where(runIdentityWhere(input, completionIssueId))
       .for("no key update");
-    if (!run || (run.status !== "running" && !(completionIssueId !== undefined && run.status === "succeeded")))
+    if (!run || !isRunActiveForCapture(run.status, completionIssueId))
       throw forbidden(
         "Credential acquisition requires this agent's active run",
       );
@@ -799,12 +863,22 @@ async function captureRunIdentityForPurpose<Scope extends RunIdentityReadScope |
   });
 }
 
+async function captureRunIdentityForPurpose<Scope extends RunIdentityReadScope | undefined = undefined>(
+  db: Db,
+  input: { companyId: string; runId: string; agentId: string },
+  options?: { readScope: Scope },
+  completionIssueId?: string,
+): Promise<RunIdentityCapture<Scope>> {
+  const fast = await captureRunIdentityFastPath(db, input, options, completionIssueId);
+  if (fast) return fast;
+  return captureRunIdentityLocked(db, input, options, completionIssueId);
+}
+
 export const requestRunIdentityFields = {
   nativeIssueId: heartbeatRuns.nativeIssueId,
   issueId: heartbeatRuns.issueId,
   taskContext: runTaskContextColumn,
-  pendingIdentityContext: sql<boolean>`exists (select 1 from run_identity_contexts pending_context
-    where pending_context.run_id = "heartbeat_runs"."id" and pending_context.status = 'pending')`,
+  pendingIdentityContext: pendingIdentityContextSql,
   identityContext: sql<{ id: string; responsibleUserId: string | null } | null>`(select
     jsonb_build_object('id', active_context.id, 'responsibleUserId', active_context.responsible_user_id)
     from run_identity_contexts active_context

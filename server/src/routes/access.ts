@@ -1,3 +1,4 @@
+import { describeDownload } from "../middleware/download-context.js";
 import { userDisplayName } from "../services/user-display-name.js";
 import { assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
 import { notifyRetentionWork, writeJoinRequestChange } from "../services/retention-work-notifications.js";
@@ -71,6 +72,7 @@ import {
   channelScopePatternCovers,
 } from "../services/headless-common.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
+import { assignmentGrantsRemovedActivity, summarizeAssignmentGrants } from "../lib/assignment-grant-audit.js";
 import { runtimeCanonicalOrigin } from "../services/cloud-runtime-identity.js";
 
 /**
@@ -102,6 +104,7 @@ import {
   logActivity,
   notifyHireApproved
 } from "../services/index.js";
+import { publishActivity, type ActivityPublication } from "../services/activity-log.js";
 import {
   grantsForHumanRole,
   normalizeHumanRole,
@@ -3400,6 +3403,7 @@ export function accessRoutes(
 
   async function getInviteLogoAsset(companyId: string | null): Promise<{
     companyId: string | null;
+    id: string | null;
     objectKey: string;
     contentType: string | null;
     byteSize: number | null;
@@ -3409,6 +3413,7 @@ export function accessRoutes(
     const logoAsset = await db
       .select({
         companyId: companies.id,
+        id: assets.id,
         objectKey: assets.objectKey,
         contentType: assets.contentType,
         byteSize: assets.byteSize,
@@ -3423,6 +3428,7 @@ export function accessRoutes(
     if (!logoAsset?.objectKey) return null;
     return {
       companyId: logoAsset.companyId,
+      id: logoAsset.id,
       objectKey: logoAsset.objectKey,
       contentType: logoAsset.contentType,
       byteSize: logoAsset.byteSize,
@@ -3611,19 +3617,24 @@ export function accessRoutes(
 
   router.get("/invites/:token/logo", async (req, res, next) => {
     const token = (req.params.token as string).trim();
-    if (!token) throw notFound("Invite not found");
+    if (!token) {
+      describeDownload(res, { denied: true });
+      throw notFound("Invite not found");
+    }
     const invite = await db
       .select()
       .from(invites)
       .where(eq(invites.tokenHash, hashToken(token)))
       .then((rows) => rows[0] ?? null);
     const inviteJoinRequest = await resolveAcceptedInviteJoinRequest(db, req, invite);
+    describeDownload(res, { companyId: invite?.companyId });
     if (
       !invite ||
       invite.revokedAt ||
       inviteExpired(invite) ||
       (invite.acceptedAt && !inviteJoinRequest)
     ) {
+      describeDownload(res, { denied: true });
       throw notFound("Invite not found");
     }
 
@@ -3632,6 +3643,7 @@ export function accessRoutes(
       throw notFound("Invite logo not found");
     }
     const companyId = logoAsset.companyId;
+    describeDownload(res, { objectId: logoAsset.id });
 
     const storage = getStorageService();
     const logoHead = await storage.headObject(companyId, logoAsset.objectKey);
@@ -4782,24 +4794,54 @@ export function accessRoutes(
       const memberToUpdate = await access.getMemberById(companyId, memberId);
       if (!memberToUpdate) throw notFound("Member not found");
       await assertCanManageCompanyMember(req, access, companyId, memberToUpdate);
+      const activityActor = {
+        companyId,
+        actorType: "user" as const,
+        actorId: req.actor.userId ?? "board",
+      };
+      // Unreachable today: assertCanManageCompanyMember refuses non-human
+      // members. Kept so this route stays covered if that guard is relaxed.
+      const memberAgent = memberToUpdate.principalType === "agent"
+        ? await agents.getById(memberToUpdate.principalId)
+        : null;
+      // setMemberPermissions takes the member's grant lock and runs this audit
+      // in the same transaction as the write, so before/after describe only
+      // this change.
+      const publications: ActivityPublication[] = [];
       const updated = await access.setMemberPermissions(
         companyId,
         memberId,
         req.body.grants ?? [],
-        req.actor.userId ?? null
+        req.actor.userId ?? null,
+        async ({ tx, member: lockedMember, before, after }) => {
+          const grantsBefore = summarizeAssignmentGrants(before);
+          const grantsAfter = summarizeAssignmentGrants(after);
+          await logActivity(tx as unknown as Db, {
+            ...activityActor,
+            action: "company_member.permissions_updated",
+            entityType: "company_membership",
+            entityId: memberId,
+            details: {
+              grantCount: req.body.grants?.length ?? 0,
+              before: grantsBefore,
+              after: grantsAfter,
+            },
+          }, publications);
+          if (lockedMember.principalType !== "agent") return;
+          const grantsRemoved = assignmentGrantsRemovedActivity({
+            actor: activityActor,
+            agent: memberAgent?.companyId === companyId && memberAgent.id === lockedMember.principalId
+              ? memberAgent
+              : null,
+            before: grantsBefore,
+            after: grantsAfter,
+            sourceAction: "company_member.permissions_updated",
+          });
+          if (grantsRemoved) await logActivity(tx as unknown as Db, grantsRemoved, publications);
+        },
       );
       if (!updated) throw notFound("Member not found");
-      await logActivity(db, {
-        companyId,
-        actorType: "user",
-        actorId: req.actor.userId ?? "board",
-        action: "company_member.permissions_updated",
-        entityType: "company_membership",
-        entityId: memberId,
-        details: {
-          grantCount: req.body.grants?.length ?? 0,
-        },
-      });
+      for (const publication of publications) publishActivity(publication);
       const member = (await loadCompanyMemberRecords(db, companyId)).find(
         (entry) => entry.id === memberId,
       );

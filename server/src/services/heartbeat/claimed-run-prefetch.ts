@@ -13,6 +13,7 @@ export type ClaimedAgentRow = typeof agents.$inferSelect;
 export type ConversationIdentityRow = {
   conversationAgentId: string | null;
   conversationUserId: string | null;
+  priority: string | null;
 };
 
 export interface ClaimedRunPrefetchEntry {
@@ -89,6 +90,7 @@ export async function readIssueConversationIdentity(
     .select({
       conversationAgentId: issues.conversationAgentId,
       conversationUserId: issues.conversationUserId,
+      priority: issues.priority,
     })
     .from(issues)
     .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))

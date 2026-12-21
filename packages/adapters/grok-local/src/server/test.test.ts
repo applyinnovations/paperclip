@@ -9,6 +9,8 @@ const stageGrokHomeMock = vi.hoisted(() => vi.fn(async () => "/tmp/staged-grok-h
 vi.mock("@paperclipai/adapter-utils/execution-target", () => ({
   adapterExecutionTargetSetupEnv: (target: { kind?: string } | null | undefined, ownEnv: unknown, localEnv: unknown) =>
     target?.kind === "remote" ? ownEnv : localEnv,
+  adapterExecutionTargetCommandEnv: (target: { kind?: string } | null | undefined, env: Record<string, string>) =>
+    (target?.kind === "remote" ? { ...env } : { ...process.env, ...env }),
   describeAdapterExecutionTarget: () => "local",
   ensureAdapterExecutionTargetCommandResolvable: ensureCommandMock,
   ensureAdapterExecutionTargetDirectory: ensureDirectoryMock,

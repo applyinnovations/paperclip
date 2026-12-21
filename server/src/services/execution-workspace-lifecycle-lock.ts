@@ -1,7 +1,7 @@
 import { executionWorkspaces, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
-import { workspaceSourceIdentities, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
+import { inWorkspaceSweep, workspaceSourceIdentities, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
 
@@ -33,10 +33,16 @@ export async function withExecutionWorkspaceLifecycleLock<T>(
   ].filter((id): id is string => Boolean(id)))].sort();
   const workWithLifecycle = () => withDedicatedDbConnection(db, (connection) =>
     connection.transaction(async (tx) => {
-      const rows = await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtextextended(${`execution_workspace_lifecycle:${workspaceId}`}, 0)),
-          (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`,
-      );
+      // One round trip takes the lock and reads the session idle timeout. A
+      // workspace sweep must never wait behind a busy workspace, so it tries.
+      const lockKey = `execution_workspace_lifecycle:${workspaceId}`;
+      const sweep = inWorkspaceSweep();
+      const rows = sweep
+        ? await tx.execute(sql`select pg_try_advisory_xact_lock(hashtextextended(${lockKey}, 0)) as acquired,
+            (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`)
+        : await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0)),
+            (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`);
+      if (sweep && rows[0]?.acquired !== true) throw new Error("lifecycle_busy");
       if ((projectIds.length || issueIds.length) && source) {
         const [fresh] = await tx.select({ companyId: executionWorkspaces.companyId, projectId: executionWorkspaces.projectId,
           providerType: executionWorkspaces.providerType, sourceIssueId: executionWorkspaces.sourceIssueId, cwd: executionWorkspaces.cwd, providerRef: executionWorkspaces.providerRef }).from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
@@ -52,7 +58,7 @@ export async function withExecutionWorkspaceLifecycleLock<T>(
         Number(rows[0]?.idle_timeout_ms),
         () => work(tx),
       );
-    }),
+    }), { applicationName: "paperclip-workspace-lifecycle-lock" }
   );
   return (projectIds.length || issueIds.length) && source
     ? withWorkspaceSourceLocks(db, { companyId: source.companyId, projectIds, issueIds }, workWithLifecycle)

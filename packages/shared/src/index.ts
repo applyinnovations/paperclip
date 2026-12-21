@@ -13,6 +13,14 @@ export {
 } from "./validators/computer-file-upload.js";
 export type { InboxMineSnapshot, InboxSourceError } from "./types/inbox-mine.js";
 export * from "./slack-app-manifest.js";
+export {
+  DEFAULT_GITHUB_TOKEN_PROFILE,
+  GITHUB_TOKEN_PROFILES,
+  GITHUB_TOKEN_PROFILE_PERMISSIONS,
+  githubTokenProfileFromPermissions,
+  githubTokenProfileSchema,
+  type GitHubTokenProfile,
+} from "./github-token-profiles.js";
 export * from "./analytics-consent.js";
 export * from "./routine-suggestions.js";
 export * from "./responsibility-automation.js";
@@ -474,6 +482,8 @@ export {
   ISSUE_DOCUMENT_BATCH_MAX_IDS,
   INBOX_MINE_ISSUE_STATUSES,
   INBOX_MINE_ISSUE_STATUS_FILTER,
+  INBOX_MINE_ACTIVE_ISSUE_STATUSES,
+  INBOX_MINE_ACTIVE_ISSUE_STATUS_FILTER,
   ISSUE_PRIORITIES,
   ISSUE_REVIEW_POLICIES,
   ISSUE_SCOPES,
@@ -509,6 +519,7 @@ export {
   RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
   ONBOARDING_CHAT_ORIGIN_KIND,
   ONBOARDING_WELCOME_CHOICE_KEY_PREFIX,
+  ROUTINE_DISPATCH_FAILURE_ORIGIN_KIND,
   ISSUE_WATCHDOG_DISCOVERY_KINDS,
   ISSUE_SURFACE_VISIBILITIES,
   ISSUE_RECOVERY_ACTION_KINDS,
@@ -516,6 +527,9 @@ export {
   ISSUE_RECOVERY_ACTION_STATUSES,
   ISSUE_RECOVERY_ACTION_OWNER_TYPES,
   ISSUE_BLOCKER_STALLED_WAKE_REASON,
+  ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON,
+  ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
+  ISSUE_CANCEL_DEPENDENT_DISPOSITIONS,
   ISSUE_BLOCKER_STALL_RELATIONS,
   ISSUE_RECOVERY_ACTION_OUTCOMES,
   pluginOperationIssueOriginKind,
@@ -547,6 +561,7 @@ export {
   ISSUE_EXECUTION_MONITOR_STATE_STATUSES,
   ISSUE_EXECUTION_MONITOR_CLEAR_REASONS,
   ISSUE_EXECUTION_DECISION_OUTCOMES,
+  ISSUE_EXECUTION_DECISION_INPUTS,
   GOAL_LEVELS,
   GOAL_STATUSES,
   PROJECT_STATUSES,
@@ -591,7 +606,9 @@ export {
   AI_BILLING_POLICIES,
   AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE,
   PROJECT_COLORS,
+  CREATABLE_APPROVAL_TYPES,
   APPROVAL_TYPES,
+  ISSUE_EXECUTION_STAGE_APPROVAL_ID_PREFIX,
   APPROVAL_STATUSES,
   SECRET_PROVIDERS,
   SECRET_PROVIDER_CONFIG_STATUSES,
@@ -747,6 +764,7 @@ export {
   type IssueRecoveryActionStatus,
   type IssueRecoveryActionOwnerType,
   type IssueBlockerStallRelation,
+  type IssueCancelDependentDisposition,
   type IssueRecoveryActionOutcome,
   type IssueRelationType,
   type IssueTreeControlMode,
@@ -772,6 +790,7 @@ export {
   type IssueExecutionMonitorStateStatus,
   type IssueExecutionMonitorClearReason,
   type IssueExecutionDecisionOutcome,
+  type IssueExecutionDecisionInput,
   type GoalLevel,
   type GoalStatus,
   type ProjectStatus,
@@ -803,6 +822,7 @@ export {
   type RoutineRunStatus,
   type RoutineRunSource,
   type PauseReason,
+  type CreatableApprovalType,
   type AiBillingPolicy,
   type BudgetRunAttemptTrigger,
   type BudgetRunAttemptOutcome,
@@ -1100,6 +1120,7 @@ export type {
   SetupTokenTransportAdvisoryCode,
   AssetImage,
   Project,
+  ProjectDefaultExecutionPolicy,
   ProjectAccessMember,
   ProjectAccessSubjectType,
   ProjectDiscoverySummary,
@@ -1286,6 +1307,8 @@ export type {
   IssueBlockedInboxAttention,
   IssueUnblockDescriptor,
   IssueUnblockOwner,
+  IssueUnblockWakeTarget,
+  IssueUnblockWakeTargetKind,
   IssueBlockedInboxIssueRef,
   IssueBlockedInboxOwner,
   IssueBlockedInboxOwnerType,
@@ -1294,6 +1317,8 @@ export type {
   IssueBlockedInboxState,
   IssueRecoveryAction,
   IssueBlockerStalledWakeContext,
+  IssueTerminalBlockerStrandedWakeContext,
+  IssueBlockerCancelledWakeContext,
   IssueWatchdog,
   IssueWatchdogStatus,
   IssueWatchdogSummary,
@@ -1315,6 +1340,8 @@ export type {
   QualityReviewBinding,
   IssueExecutionState,
   IssueExecutionStage,
+  IssueExecutionStageAddedBy,
+  IssueExecutionStageAddedByType,
   IssueExecutionStageParticipant,
   IssueExecutionStagePrincipal,
   IssueExecutionDecision,
@@ -1453,6 +1480,14 @@ export type {
   ResponsibilitySummarySource,
   Approval,
   ApprovalComment,
+  IssueExecutionStageApprovalActor,
+  IssueExecutionStageApprovalPayload,
+  IssueExecutionStageApprovalPullRequest,
+  IssueExecutionStageApprovalPullRequestLive,
+  IssueExecutionStageApprovalPullRequestChecks,
+  IssueExecutionStageApprovalCiVerdict,
+  IssueExecutionStageApprovalGateState,
+  IssueExecutionStageApprovalReviewSummary,
   BudgetAttemptBreakdown,
   BudgetPolicy,
   BudgetPolicySummary,
@@ -1555,6 +1590,7 @@ export type {
   CompanyPortabilityAgentManifestEntry,
   CompanyPortabilitySkillManifestEntry,
   CompanyPortabilityProjectManifestEntry,
+  CompanyPortabilityProjectDefaultExecutionPolicy,
   CompanyPortabilityProjectWorkspaceManifestEntry,
   CompanyPortabilityIssueRoutineTriggerManifestEntry,
   CompanyPortabilityIssueRoutineManifestEntry,
@@ -1838,6 +1874,7 @@ export type {
   PluginManagedSkillDeclaration,
   PluginManagedSkillFileDeclaration,
   PluginLocalFolderDeclaration,
+  PluginSandboxDeclaration,
   PluginManagedAgentResolution,
   PluginManagedProjectResolution,
   PluginManagedRoutineResolution,
@@ -1863,6 +1900,7 @@ export type {
   PluginMigrationRecord,
   PluginStateRecord,
   PluginConfig,
+  PluginConfigManagedWithoutRow,
   PluginCompanySettings,
   PluginEntityRecord,
   PluginEntityQuery,
@@ -1940,6 +1978,15 @@ export {
   parseIssueReferenceHref,
   type IssueReferenceMatch,
 } from "./issue-references.js";
+export {
+  REVIEWED_SHA_TRAILER_KEY,
+  REVIEWED_TARGET_NO_PR,
+  REVIEWED_TARGET_TRAILER_KEY,
+  parseReviewedSha,
+  parseReviewedShas,
+  parseReviewedTarget,
+} from "./reviewed-sha.js";
+export * from "./concurrency-schedule.js";
 
 export {
   anchorSnapshotToSelector,
@@ -2051,6 +2098,17 @@ export {
 } from "./types/smoke-lab.js";
 
 export type { ServerGitInfo, ServerGitLocalChanges, ServerInfoSnapshot } from "./types/server-info.js";
+
+export {
+  AGENT_HANDOFF_DENY_PATTERN_MAX_COUNT,
+  AGENT_HANDOFF_DENY_PATTERN_MAX_LENGTH,
+  DEFAULT_AGENT_HANDOFF_DENY_PATTERNS,
+  agentHandoffDenyMessage,
+  agentHandoffDenyPatternError,
+  matchAgentHandoffDenyPattern,
+  type AgentHandoffDenyField,
+  type AgentHandoffDenyMatch,
+} from "./agent-handoff-guard.js";
 
 export {
   getClosedIsolatedExecutionWorkspaceMessage,
@@ -2200,6 +2258,8 @@ export {
   type CreateProjectWorkspace,
   type UpdateProjectWorkspace,
   projectExecutionWorkspacePolicySchema,
+  projectDefaultExecutionPolicySchema,
+  type ProjectDefaultExecutionPolicyInput,
   createDocumentAnnotationCommentSchema,
   documentAnnotationCommentReactionSchema,
   createDocumentAnnotationThreadSchema,
@@ -2229,6 +2289,9 @@ export {
   type CompanySearchQuery,
   MAX_ISSUE_KV_LABELS,
   MAX_ISSUE_SCHEMA_BLOCKS,
+  GITHUB_REPOSITORY_PATTERN,
+  issueUnblockWakeTargetSchema,
+  issueUnblockDescriptorSchema,
   createIssueSchema,
   issueSummariesQuerySchema,
   issueChatBootstrapQuerySchema,
@@ -2254,11 +2317,14 @@ export {
   issueExecutionPolicySchema,
   requiredQualityReviewSchema,
   issueExecutionMonitorPolicySchema,
+  issueExecutionMonitorOnlyPolicyUpdateSchema,
   issueExecutionStateSchema,
   resolveIssueRecoveryActionSchema,
   isValidExistingBranchName,
   retryWorkspaceExportSchema,
   recoverWorkspaceSchema,
+  attestExecutionDecisionReviewedShaSchema,
+  type AttestExecutionDecisionReviewedSha,
   taskRetrySchema,
   reconstructWorkspaceSchema,
   resumeWorkspaceFinalizationSchema,
@@ -2814,6 +2880,8 @@ export {
   portabilityCompanyManifestEntrySchema,
   portabilitySidebarOrderSchema,
   portabilityAgentManifestEntrySchema,
+  portabilityProjectDefaultExecutionPolicyStageSchema,
+  portabilityProjectDefaultExecutionPolicySchema,
   portabilityManifestSchema,
   portabilitySourceSchema,
   portabilityTargetSchema,
@@ -2822,6 +2890,7 @@ export {
   companyPortabilityExportSchema,
   companyPortabilityPreviewSchema,
   companyPortabilityImportSchema,
+  type PortabilityProjectDefaultExecutionPolicyInput,
   type CompanyPortabilityExport,
   type CompanyPortabilityPreview,
   type CompanyPortabilityImport,
@@ -2838,6 +2907,9 @@ export {
   pluginDatabaseDeclarationSchema,
   pluginApiRouteDeclarationSchema,
   pluginManifestV1Schema,
+  pluginSandboxDeclarationSchema,
+  pluginSandboxFsReadPathSchema,
+  PLUGIN_SANDBOX_FS_READ_MAX_ENTRIES,
   installPluginSchema,
   upsertPluginConfigSchema,
   patchPluginConfigSchema,
@@ -3243,7 +3315,7 @@ export { agentHarnessName, agentHarnessType, agentRuntimeSettingsHarness, agentR
 export { normalizeClaudeRunnerOptions, type AgentConfigurationWarning } from "./runner-configuration-warnings.js";
 export { EXTERNAL_AGENT_TOOL_GUIDANCE, DOT_AGENT_TOOL_GUIDANCE, GROK_BOT_AGENT_TOOL_GUIDANCE } from "./external-agent-guidance.js";
 
-export { AGENT_LIFECYCLE_STATES, type AgentLifecycleState, type AgentLifecycleOperation } from "./types/agent-lifecycle.js";
+export { AGENT_LIFECYCLE_STATES, type AgentLifecycleState, type AgentLifecycleOperation, type AgentHarnessTestCheckSummary, type AgentHarnessTestRunner, type AgentHarnessTestSummary, type AgentLifecycleOperationView, type AgentLifecycleView } from "./types/agent-lifecycle.js";
 
 export type { AgentLifecycleRequest, AgentLifecycleResult } from "./types/agent-lifecycle.js";
 
@@ -3293,6 +3365,11 @@ export {
   TASK_IDENTITY_CHANGED_FIELD,
   issueActivityChangesTaskIdentity,
 } from "./issue-activity-identity.js";
+export {
+  formatIssueExecutionStageApprovalId,
+  parseIssueExecutionStageApprovalId,
+  isIssueExecutionStageApprovalPayload,
+} from "./types/index.js";
 export { LINK_PREVIEW_BATCH_LIMIT, type LinkPreviewBatchResult, recognizeLinkPreview, type LinkPreviewTarget, type LinkPreviewState, type LinkPreview, type LinkPreviewResult } from "./link-preview.js";
 export * from "./mcp-apps.js";
 export * from "./tool-call-progress.js";

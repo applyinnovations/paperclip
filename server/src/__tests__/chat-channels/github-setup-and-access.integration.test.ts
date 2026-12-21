@@ -1,4 +1,5 @@
 import { chatHistoryActionBlocks } from "../helpers/chat-history-proof.js";
+import { grantTaskAssignment } from "../helpers/task-assignment.js";
 import { notifyChatEndpointConfiguration } from "../../services/chat-channels/configuration-work-notifications.js";
 import { conflict } from "../../errors.js";
 import { idleWorkSnapshot } from "../../services/task-admission.js";
@@ -4083,6 +4084,7 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
     await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
 
     const fixture = await seedCompany();
+    await grantTaskAssignment(db, fixture.companyId, fixture.assignedAgentId);
     const { callbacks, endpoint, service } = await configuredGitHubEndpoint(fixture);
     const [project] = await db
       .insert(projects)

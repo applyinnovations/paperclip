@@ -12,11 +12,14 @@ import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAI
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "./reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "./plugin-worker-unavailable-error.js";
 import { WORKSPACE_RUNTIME_UNAVAILABLE_CODE, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "./workspace-provider-failure.js";
+import { RUN_MCP_UNAVAILABLE_CODE } from "./run-mcp-availability.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "./environment-provider-unavailable-error.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "./repository-catalog-unavailable-error.js";
 import { REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE } from "./repository-busy-error.js";
 import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE } from "./managed-project-auth-check-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
+import { KUBERNETES_API_UNAVAILABLE_CODE } from "./kubernetes-api-unavailable-error.js";
+import { SANDBOX_LOST_CODE } from "./sandbox-lost.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { normalizeMaxTurnStopReason } from "./heartbeat-stop-metadata.js";
 import { claimedAdapterType, hasConversationContinuationPolicy } from "./conversation-continuation.js";
@@ -24,7 +27,8 @@ import { isClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, getTableColumns, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, isInOpenTransaction, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { executionStartedEventPredicate, isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -100,7 +104,9 @@ export function legacyExecutionNeedsReconciliation(
       || run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE || run.errorCode === WORKSPACE_RUNTIME_UNAVAILABLE_CODE
       || run.errorCode === RUNNER_REVISION_MISMATCH_CODE || run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
       || run.errorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE || run.errorCode === MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE
-      || run.errorCode === REPOSITORY_BUSY_CODE || run.errorCode === REPOSITORY_NOT_WRITABLE_CODE) &&
+      || run.errorCode === REPOSITORY_BUSY_CODE || run.errorCode === REPOSITORY_NOT_WRITABLE_CODE
+      || run.errorCode === RUN_MCP_UNAVAILABLE_CODE
+      || run.errorCode === KUBERNETES_API_UNAVAILABLE_CODE || run.errorCode === SANDBOX_LOST_CODE) &&
       evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false) return false;
   // A server restart or replacement stopped this setup before dispatch: no
   // provider action happened, so there is nothing to reconcile. Its
@@ -187,13 +193,14 @@ export async function terminalizeLegacyExecution(input: {
   workspaceRestoreSource?: LegacyWorkspaceRestoreSource;
 }) {
   const { db, run, status } = input;
-  let patch = input.patch;
   const issueId =
     run.nativeIssueId ?? run.issueId ??
     (typeof run.contextSnapshot?.issueId === "string"
       ? run.contextSnapshot.issueId
       : null);
-  return db.transaction(async (tx) => {
+  const runAttempt = () => {
+    let patch = input.patch;
+    return db.transaction(async (tx) => {
     await tx.execute(
       sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`,
     );
@@ -375,7 +382,9 @@ export async function terminalizeLegacyExecution(input: {
       });
     }
     return updated;
-  });
+    });
+  };
+  return isInOpenTransaction() ? runAttempt() : retryTransientLockContention(runAttempt);
 }
 
 export async function settleInterruptedNativeBootstrap(

@@ -221,6 +221,14 @@ export const INBOX_MINE_ISSUE_STATUSES = [
   "done",
 ] as const;
 export const INBOX_MINE_ISSUE_STATUS_FILTER = INBOX_MINE_ISSUE_STATUSES.join(",");
+/**
+ * Mine and unread candidates. Cancelled issues are admitted only so that one
+ * with an open human action for the viewer stays; the server's
+ * `inboxActiveForUserCondition` drops every other done or cancelled issue.
+ * Use only with `inboxArchivedByUserId`, which applies that condition.
+ */
+export const INBOX_MINE_ACTIVE_ISSUE_STATUSES = [...INBOX_MINE_ISSUE_STATUSES, "cancelled"] as const;
+export const INBOX_MINE_ACTIVE_ISSUE_STATUS_FILTER = INBOX_MINE_ACTIVE_ISSUE_STATUSES.join(",");
 
 export const ISSUE_PRIORITIES = ["critical", "high", "medium", "low"] as const;
 export type IssuePriority = (typeof ISSUE_PRIORITIES)[number];
@@ -434,6 +442,10 @@ export const RESPONSIBILITY_DASHBOARD_ORIGIN_KIND = "responsibility_dashboard";
 export const ONBOARDING_CHAT_ORIGIN_KIND = "onboarding_chat";
 export const ONBOARDING_WELCOME_CHOICE_KEY_PREFIX = "onboarding-welcome-choice:";
 
+// One open issue per routine and refusal cause, telling the routine's owner
+// that automatic runs could not be dispatched (APP-2772).
+export const ROUTINE_DISPATCH_FAILURE_ORIGIN_KIND = "routine_dispatch_failure";
+
 export const ISSUE_ORIGIN_KINDS = [
   "manual",
   "routine_execution",
@@ -451,6 +463,7 @@ export const ISSUE_ORIGIN_KINDS = [
   AUTOMATION_CONVERSATION_ORIGIN_KIND,
   RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND,
   RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
+  ROUTINE_DISPATCH_FAILURE_ORIGIN_KIND,
 ] as const;
 export type BuiltInIssueOriginKind = (typeof ISSUE_ORIGIN_KINDS)[number];
 export type PluginIssueOriginKind = `plugin:${string}`;
@@ -494,6 +507,32 @@ export type IssueRecoveryActionOwnerType = (typeof ISSUE_RECOVERY_ACTION_OWNER_T
  * that needs the board. Woken once per stall (one recovery action).
  */
 export const ISSUE_BLOCKER_STALLED_WAKE_REASON = "issue_blocker_stalled" as const;
+/**
+ * Wake reason for the agent that owns a terminal blocker (`todo` or
+ * `in_review`) which strands the work it blocks: no run, wake or recovery
+ * path for a while. Paperclip wakes the owner a bounded number of times before
+ * it asks the board (APP-761).
+ */
+export const ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON = "issue_terminal_blocker_stranded" as const;
+/**
+ * Wake reason for the agent that owns an open issue whose blocker was
+ * cancelled (APP-1133). A cancelled blocker never resolves a dependent
+ * (`issue_blockers_resolved` fires only for `done`), so the owner is told to
+ * re-point the dependency to its replacement, clear it, or close the issue.
+ */
+export const ISSUE_BLOCKER_CANCELLED_WAKE_REASON = "issue_blocker_cancelled" as const;
+/**
+ * What a cancel (`PATCH /issues/:id` with `status: "cancelled"`) does to the
+ * open issues the cancelled one blocks:
+ * - `keep_blocked` (default): nothing; each owner is told and decides.
+ * - `repoint`: swap the cancelled blocker for `repointBlockerIssueId`.
+ * - `clear`: remove the cancelled blocker.
+ * - `cancel_chain`: cancel each dependent whose only open blocker was this one.
+ * Only dependents the caller may change are touched; the rest are reported as
+ * skipped.
+ */
+export const ISSUE_CANCEL_DEPENDENT_DISPOSITIONS = ["keep_blocked", "repoint", "clear", "cancel_chain"] as const;
+export type IssueCancelDependentDisposition = (typeof ISSUE_CANCEL_DEPENDENT_DISPOSITIONS)[number];
 export const ISSUE_BLOCKER_STALL_RELATIONS = ["child", "blocker"] as const;
 export type IssueBlockerStallRelation = (typeof ISSUE_BLOCKER_STALL_RELATIONS)[number];
 
@@ -654,6 +693,9 @@ export type IssueExecutionMonitorClearReason = (typeof ISSUE_EXECUTION_MONITOR_C
 
 export const ISSUE_EXECUTION_DECISION_OUTCOMES = ["approved", "changes_requested"] as const;
 export type IssueExecutionDecisionOutcome = (typeof ISSUE_EXECUTION_DECISION_OUTCOMES)[number];
+
+export const ISSUE_EXECUTION_DECISION_INPUTS = ["approve", "request_changes"] as const;
+export type IssueExecutionDecisionInput = (typeof ISSUE_EXECUTION_DECISION_INPUTS)[number];
 
 export const GOAL_LEVELS = ["company", "team", "agent", "task"] as const;
 export type GoalLevel = (typeof GOAL_LEVELS)[number];
@@ -817,7 +859,12 @@ export type EnvironmentCustomImageSetupConnectionType =
 export const ROUTINE_STATUSES = ["active", "paused", "archived"] as const;
 export type RoutineStatus = (typeof ROUTINE_STATUSES)[number];
 
-export const ROUTINE_CONCURRENCY_POLICIES = ["coalesce_if_active", "always_enqueue", "skip_if_active"] as const;
+export const ROUTINE_CONCURRENCY_POLICIES = [
+  "coalesce_if_active",
+  "coalesce_if_pending",
+  "always_enqueue",
+  "skip_if_active",
+] as const;
 export type RoutineConcurrencyPolicy = (typeof ROUTINE_CONCURRENCY_POLICIES)[number];
 
 export const ROUTINE_CATCH_UP_POLICIES = ["skip_missed", "enqueue_missed_with_cap"] as const;
@@ -881,13 +928,21 @@ export const PROJECT_COLORS = [
   "#3b82f6", // blue
 ] as const;
 
-export const APPROVAL_TYPES = [
+export const CREATABLE_APPROVAL_TYPES = [
   "hire_agent",
   "approve_ceo_strategy",
   "budget_override_required",
   "request_board_approval",
 ] as const;
+export type CreatableApprovalType = (typeof CREATABLE_APPROVAL_TYPES)[number];
+
+export const APPROVAL_TYPES = [
+  ...CREATABLE_APPROVAL_TYPES,
+  "issue_execution_stage",
+] as const;
 export type ApprovalType = (typeof APPROVAL_TYPES)[number];
+
+export const ISSUE_EXECUTION_STAGE_APPROVAL_ID_PREFIX = "issue-stage:" as const;
 
 export const APPROVAL_STATUSES = [
   "pending",
@@ -1606,6 +1661,10 @@ export const PLUGIN_CAPABILITIES = [
   "issue.comments.create",
   "issue.comments.create_human_attributed",
   "issue.interactions.create",
+  // Upload attachment bytes (base64) to an issue in the plugin's company. The
+  // host reuses the attachment content-type allowlist and size ceiling, keeps
+  // the write company-scoped, and audit-logs it as the plugin.
+  "issue.attachments.write",
   // Respond to (accept/reject) an issue-thread interaction on behalf of a
   // paired board user. Impersonation surface: the host independently
   // re-verifies the actor is an active human member of the company at apply
@@ -1652,6 +1711,18 @@ export const PLUGIN_CAPABILITIES = [
   "api.routes.register",
   "http.outbound",
   "secrets.read-ref",
+  // Operator-owned GitHub Apps: mint the invocation company's installation token, and
+  // verify App webhook deliveries on the host. The App private key and webhook secret
+  // never reach the plugin.
+  "github.app.token",
+  "github.app.webhooks.verify",
+  // The shared approvals App: a token scoped to one operator-allowlisted repository of the
+  // invocation's company, for posting gate results. The key never reaches the plugin.
+  "github.approvals.token",
+  // Push provenance: record GitHub's host-verified push evidence, and read which runs
+  // updated a branch of the invocation's company.
+  "github.push-provenance.record",
+  "github.push-provenance.read",
   "environment.drivers.register",
   "local.folders",
   // Agent Tools
@@ -1951,6 +2022,8 @@ export const PLUGIN_EVENT_TYPES = [
   "issue.checked_out",
   "issue.released",
   "issue.assignment_wakeup_requested",
+  "issue.execution_decision.recorded",
+  "issue.execution_decision.amended",
   "agent.created",
   "agent.updated",
   "agent.status_changed",

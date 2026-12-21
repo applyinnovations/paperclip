@@ -37,6 +37,20 @@ export interface InstanceGeneralSettings {
    * Kubernetes sandbox provider and denies local/ssh execution.
    */
   executionMode?: InstanceExecutionMode;
+  /**
+   * Sandbox providers (plugin driver keys) that agents may also run on while
+   * `executionMode` is `"kubernetes"`. Kubernetes stays allowed and stays the
+   * default; an agent or instance default environment on a listed provider
+   * keeps it. Ignored when execution is unrestricted.
+   */
+  allowedSandboxProviders?: string[];
+  /**
+   * Regular expressions (case-insensitive) that an agent's hand-off to a user
+   * may not match in the issue title or description, such as a request to
+   * rerun CI. Absent = `DEFAULT_AGENT_HANDOFF_DENY_PATTERNS` (writing `null`
+   * restores them); `[]` turns the guard off. Board users are never affected.
+   */
+  agentHandoffDenyPatterns?: string[] | null;
 }
 
 export interface InstanceExperimentalSettings {

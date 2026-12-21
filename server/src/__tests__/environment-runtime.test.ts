@@ -903,7 +903,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
 
   async function seedReusablePluginSandboxLease(
     adapterType: string | null = null,
-    options: { timeoutMs?: number | null; defaultAcquireTimeoutMs?: number } = {},
+    options: { timeoutMs?: number | null; defaultAcquireTimeoutMs?: number; creationOperationVersion?: 1 } = {},
   ) {
     const pluginId = randomUUID();
     const { companyId, agentId, environment: baseEnvironment, runId } = await seedEnvironment();
@@ -936,6 +936,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
           displayName: "Fake Plugin",
           supportsReusableLeases: true,
           defaultAcquireTimeoutMs: options.defaultAcquireTimeoutMs,
+          creationOperationVersion: options.creationOperationVersion,
           configSchema: {
             type: "object",
             properties: {
@@ -1224,6 +1225,74 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
       expect(call.mock.calls.every(entry => entry[1] === "environmentStopLease")).toBe(true);
     },
   );
+
+  it("settles stop-only pending_cleanup when a provider without environmentStopLease confirms the sandbox is already destroyed via environmentInspectLease", async () => {
+    const seeded = await seedReusablePluginSandboxLease("paperclip_runner");
+    const lease = seeded.reusableLease;
+    await db.update(environmentLeases).set({
+      leasePolicy: "ephemeral",
+      metadata: { ...lease.metadata, reuseLease: false },
+    }).where(eq(environmentLeases.id, lease.id));
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, seeded.runId));
+
+    let sandboxState: "active" | "destroyed" = "destroyed";
+    const call = vi.fn(async (_id: string, method: string) => {
+      if (method === "environmentInspectLease") {
+        return { providerLeaseId: lease.providerLeaseId, state: sandboxState };
+      }
+      throw new Error(`Unexpected destructive or unsupported method: ${method}`);
+    });
+    const runtime = () => environmentRuntimeService(db, {
+      pluginWorkerManager: {
+        isRunning: () => true,
+        call,
+        // Simulates Kubernetes: no environmentStopLease, read-only environmentInspectLease supported.
+        getWorker: () => ({ supportedMethods: ["environmentReleaseLease", "environmentDestroyLease", "environmentInspectLease"] }),
+      } as unknown as PluginWorkerManager,
+    });
+
+    // While still active, stop-only cleanup stays pending without calling destroy.
+    sandboxState = "active";
+    await runtime().releaseRunLeases(seeded.runId, "released", undefined, "stop_and_retain");
+    expect(call).toHaveBeenCalledWith(seeded.pluginId, "environmentInspectLease", expect.objectContaining({
+      providerLeaseId: lease.providerLeaseId,
+    }), expect.any(Number));
+    expect(await environmentService(db).getLeaseById(lease.id)).toMatchObject({
+      status: "pending_cleanup",
+      cleanupStatus: "failed",
+    });
+
+    // A failed settle carries a closed, host-authored reason the sweep can log.
+    const pending = (await environmentService(db).getLeaseById(lease.id))!;
+    await expect(runtime().retryPendingSandboxTeardown({ environment: null, lease: pending }))
+      .rejects.toMatchObject({ name: "StopOnlyCleanupBlockedError", reason: "sandbox_still_present" });
+    call.mockImplementationOnce(async () => { throw new Error("provider-secret-token"); });
+    const inspectFailure = await runtime().retryPendingSandboxTeardown({ environment: null, lease: pending })
+      .then(() => null, (error: unknown) => error);
+    expect(inspectFailure).toMatchObject({ name: "StopOnlyCleanupBlockedError", reason: "inspect_failed" });
+    expect(JSON.stringify({ message: (inspectFailure as Error).message, cause: (inspectFailure as Error).cause }))
+      .not.toContain("provider-secret-token");
+
+    // Once the sandbox is confirmed gone, the sweep settles the lease cleanly without looping.
+    sandboxState = "destroyed";
+    await heartbeatService(db, { environmentRuntime: runtime() }).sweepPendingCleanupLeases({ backoffMs: 0 });
+    const settled = await environmentService(db).getLeaseById(lease.id);
+    expect(settled).toMatchObject({
+      status: "released",
+      cleanupStatus: "success",
+      failureReason: "workspace_source_unavailable",
+      metadata: {
+        remoteExecutionTermination: {
+          state: "destroyed",
+          providerLeaseId: lease.providerLeaseId,
+        },
+      },
+    });
+    expect(settled?.metadata?.sandboxStopAndRetain).toBeUndefined();
+    expect(settled?.metadata?.sandboxStopAndRetainReceipt).toBeUndefined();
+    expect(call.mock.calls.every(entry => entry[1] === "environmentInspectLease")).toBe(true);
+  });
 
   it("settles a plugin stop whose provider reports the sandbox gone (boxd, Daytona not found) through the cleanup sweep", async () => {
     const seeded = await seedReusablePluginSandboxLease("paperclip_runner");
@@ -1703,6 +1772,68 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     expect(next.lease.providerLeaseId).toBe(shouldResume ? "projectless-1" : "projectless-2");
     expect(acquisitions).toBe(shouldResume ? 1 : 2);
     expect(call.mock.calls.filter((entry) => entry[1] === "environmentResumeLease")).toHaveLength(shouldResume ? 1 : 0);
+  });
+
+  it.each(["found", "absent", "unsupported"])("recovers a failed sandbox provider creation: %s", async mode => {
+    const seeded = await seedReusablePluginSandboxLease(null, { creationOperationVersion: mode === "unsupported" ? undefined : 1 });
+    await environmentService(db).releaseLease(seeded.reusableLease.id, "expired");
+    const { companyId, runId, environment } = seeded;
+    const providerLeaseId = "pc-test";
+    const call = vi.fn(async (_id: string, method: string, params: Record<string, unknown>) => {
+      if (method === "environmentAcquireLease") throw new Error("lost reply");
+      if (method === "environmentInspectLease") {
+        if (mode === "absent") return { providerLeaseId, state: "destroyed" };
+        return { providerLeaseId, state: "active", creationCleanup: {
+          providerLeaseId, observedProviderLeaseId: "uid-1", companyId, runId, environmentId: environment.id,
+          attemptId: params.providerLeaseId, accountFingerprint: "a".repeat(64), labels: {},
+        } };
+      }
+      if (method === "environmentDestroyLease") return { providerLeaseId, state: "destroyed" };
+      throw new Error(method);
+    });
+    const worker = { isRunning: () => true, getWorker: () => ({
+      supportedMethods: ["environmentInspectLease", "environmentDestroyLease"],
+    }), call } as unknown as PluginWorkerManager;
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: worker });
+    await expect(runtime.acquireRunLease({ companyId, environment, issueId: null, heartbeatRunId: runId,
+      persistedExecutionWorkspace: null })).rejects.toThrow("lost reply");
+    const operations = () => db.select().from(sandboxCreationOperations).where(eq(sandboxCreationOperations.companyId, companyId));
+    const [operation] = await operations();
+    const due = (settled: boolean) => db.update(sandboxCreationOperations).set({
+      nextAttemptAt: new Date(0), metadata: { ...operation.metadata, creationControllerLost: true,
+        ...(settled ? { creationSettleAt: new Date(0).toISOString() } : {}) },
+    }).where(eq(sandboxCreationOperations.id, operation.id));
+    if (mode === "absent") {
+      await due(false);
+      await runtime.flushDeferredOrphanCleanups();
+      const [early] = await operations();
+      expect(early.state).toBe("pending");
+      expect(early.nextAttemptAt.getTime()).toBeGreaterThan(Date.now());
+    }
+    await due(true);
+    const warn = vi.spyOn(logger, "warn");
+    try {
+      await runtime.flushDeferredOrphanCleanups();
+      if (mode === "unsupported") {
+        expect((await operations())[0].state).toBe("needs_reconciliation");
+        expect(call.mock.calls.map(entry => entry[1])).toEqual(["environmentAcquireLease"]);
+        return;
+      }
+      expect(call.mock.calls[1][2].creationOperation).toEqual({ id: operation.id, runId });
+      if (mode === "found") {
+        const [pending] = await operations();
+        expect(pending.state).toBe("cleanup_pending");
+        expect(await environmentService(db).getLeaseById(pending.leaseId!)).toMatchObject({
+          status: "pending_cleanup", metadata: { failedCreateCleanup: { observedProviderLeaseId: "uid-1" } },
+        });
+        await heartbeatService(db, { environmentRuntime: runtime }).sweepPendingCleanupLeases({ backoffMs: 0 });
+        expect(call.mock.calls.map(entry => entry[1])).toContain("environmentDestroyLease");
+      }
+      expect((await operations())[0].state).toBe("resolved");
+      expect(warn).not.toHaveBeenCalledWith(expect.objectContaining({ errorKind: "sandbox_creation_needs_reconciliation" }), expect.anything());
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it.each(["pending", "inline", "foreign scope", "foreign environment", "foreign run", "malformed", "deleted environment", "forged error", "invalid diagnostic", "old worker"])("retains uncertain plugin creation for durable cleanup: %s", async (mode) => {

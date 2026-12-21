@@ -129,7 +129,18 @@ export async function testAntigravityConnection(context: AdapterEnvironmentTestC
       ? { identity, accountIdentity: accountIdentity ?? identity, home: context.managedAiCredentialHome }
       : undefined);
   }
-  if (target?.kind === "remote") return probeAntigravityExecutionTarget(target, { apiKey });
+  if (target?.kind === "remote") {
+    const remoteProbe = await probeAntigravityExecutionTarget(target, { apiKey });
+    if (remoteProbe.status === "fail") return remoteProbe;
+    // On managed remote sandboxes (e.g., Kubernetes exec sandboxes without a
+    // plugin Runner task), verify both the remote sandbox's patched provider
+    // pack and the selected Google account + exact model locally on the server
+    // (admission-only, no prompt) so lifecycle verification receives a real
+    // `antigravity_metadata_verified` pass receipt.
+    if (target.transport !== "sandbox" || pending || (!context.managedAiCredentialHome && !apiKey)) {
+      return remoteProbe;
+    }
+  }
   // Only the pending candidate needs the operator's grant; a released profile carries none.
   const admission = pending ? resolveAntigravityCandidateAdmission({ companyId: context.companyId, model,
     target: { platform: process.platform, architecture: process.arch } }) : undefined;
@@ -174,6 +185,10 @@ export async function testAntigravityConnection(context: AdapterEnvironmentTestC
     throw new Error("The selected Google runtime returned no matching account and model admission receipt.");
   }
   return { adapterType: "paperclip_runner", status: "pass", testedAt: new Date().toISOString(),
-    checks: [{ code: "antigravity_metadata_verified", level: "info",
-      message: "Google Antigravity verified the selected connection and exact model. No model prompt was sent." }] };
+    checks: [
+      ...(remote ? [{ code: "antigravity_remote_runtime_ready", level: "info" as const,
+        message: "This cloud environment has the verified Google Antigravity runtime." }] : []),
+      { code: "antigravity_metadata_verified", level: "info",
+        message: "Google Antigravity verified the selected connection and exact model. No model prompt was sent." },
+    ] };
 }

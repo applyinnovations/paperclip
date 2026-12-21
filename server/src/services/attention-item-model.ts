@@ -113,6 +113,7 @@ export const SOURCE_RANK: Record<AttentionSourceKind, number> = {
   blocker_attention: 2,
   budget_alert: 3,
   agent_error_alert: 4,
+  ai_connection_limit: 4,
   approval: 5,
   decision: 6,
   issue_thread_interaction: 7,

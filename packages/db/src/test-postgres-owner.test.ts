@@ -55,6 +55,26 @@ describe.skipIf(process.platform === "win32")("test PostgreSQL ownership", () =>
     expect(f.child.kill).not.toHaveBeenCalledWith("SIGKILL");
   });
 
+  it("discards a cluster with immediate shutdown only, skipping the fast-shutdown checkpoint", async () => {
+    const f = fixture();
+    const stop = f.owner.discard();
+    expect(f.owner.stop()).toBe(stop);
+    expect(f.child.kill.mock.calls).toEqual([["SIGQUIT"]]);
+    f.exit();
+    await stop;
+    expect(f.raw.stop).not.toHaveBeenCalled();
+  });
+
+  it("reports a discard that does not exit instead of declaring the process stopped", async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    const failure = expect(f.owner.discard()).rejects.toThrow("did not exit after immediate shutdown; its data directory is retained");
+    await vi.advanceTimersByTimeAsync(5_000);
+    await failure;
+    f.exit();
+    await f.owner.stop();
+  });
+
   it("reports a shutdown failure instead of declaring the process stopped", async () => {
     vi.useFakeTimers();
     const f = fixture();

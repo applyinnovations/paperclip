@@ -519,6 +519,13 @@ export interface IssueBlockerAttention {
   sampleStalledBlockerIdentifier: string | null;
   /** True when a blocker or one of its open descendants is actively progressing. */
   blockingTreeLive?: boolean;
+  /**
+   * True when the blocked issue names a concrete wake target: a structured or
+   * parsed `unblockDescriptor` GitHub issue/PR, routine, or descriptor monitor,
+   * or a scheduled issue monitor. Independent of `blockingTreeLive`.
+   */
+  hasWakeTarget?: boolean;
+  wakeTargetKind?: IssueUnblockWakeTargetKind | null;
   /** The direct blocker whose chain contains the sampled terminal blocker. */
   directBlockerIssueId?: string | null;
   /** The sampled blocker that requires action, rather than the blocked root. */
@@ -634,9 +641,28 @@ export interface IssueBlockedInboxAttention {
 
 export type IssueUnblockOwner = { agentId: string } | { userId: string } | "board";
 
+/**
+ * The concrete event that will wake a blocked issue's owner. Stored inside the
+ * existing `unblock_descriptor` jsonb column, so it needs no migration.
+ */
+export type IssueUnblockWakeTarget =
+  | {
+      kind: "github_issue";
+      repository: string;
+      number: number;
+      url?: string;
+      waitKind?: "provider_request" | "evidence";
+    }
+  | { kind: "github_pr"; repository: string; number: number; url?: string }
+  | { kind: "routine"; routineId: string; ownerAgentId?: string }
+  | { kind: "monitor"; nextCheckAt: string };
+
+export type IssueUnblockWakeTargetKind = IssueUnblockWakeTarget["kind"];
+
 export interface IssueUnblockDescriptor {
   owner: IssueUnblockOwner;
   action: string;
+  wakeTarget?: IssueUnblockWakeTarget;
 }
 
 /** Wake context of `issue_blocker_stalled`: the stalled issue and the recovery action it waits on. */
@@ -653,6 +679,58 @@ export interface IssueBlockerStalledWakeContext {
     status: string;
     ownerType: string;
     nextAction: string;
+  };
+}
+
+/**
+ * Wake context of `issue_terminal_blocker_stranded`: the woken issue blocks
+ * other work and nothing is moving it.
+ */
+export interface IssueTerminalBlockerStrandedWakeContext {
+  terminalIssueId: string;
+  terminalIssueIdentifier: string | null;
+  terminalIssueStatus: string;
+  /** Open issues this one blocks directly (a sample; see blockedIssueCount). */
+  blockedIssues: Array<{ id: string; identifier: string | null; title: string }>;
+  blockedIssueCount: number;
+  attempt: number;
+  maxAttempts: number;
+  /**
+   * Set when the woken agent is the blocker owner's manager, not its owner
+   * (APP-2066): the owner was woken without progress or cannot be woken.
+   */
+  escalation?: {
+    ownerAgentId: string;
+    ownerAgentName: string | null;
+    cause: string;
+    ownerWakeAttempts: number;
+  };
+}
+
+/**
+ * Wake context of `issue_blocker_cancelled`: a blocker of the woken issue was
+ * cancelled and the issue still lists it in `blockedBy`.
+ */
+export interface IssueBlockerCancelledWakeContext {
+  cancelledBlockerIssueId: string;
+  cancelledBlockerIssueIdentifier: string | null;
+  cancelledBlockerIssueTitle: string;
+  /** The cancel's `statusVersion`; a later cancel of the same blocker is a new event. */
+  cancelledBlockerStatusVersion: number;
+  /** Every blocker the issue still lists, the cancelled one included. */
+  blockerIssueIds: string[];
+  /**
+   * Set when the woken agent is not the issue's owner: the cancelled blocker
+   * has been left unresolved for a day, so its owner's manager (or the CTO)
+   * is asked to decide instead.
+   */
+  escalation?: {
+    ownerAgentId: string | null;
+    ownerAgentName: string | null;
+    ownerUserId: string | null;
+    /** When the owner was first told, ISO 8601. */
+    noticedAt: string;
+    target: "manager" | "cto";
   };
 }
 
@@ -771,11 +849,35 @@ export interface IssueExecutionStageParticipant extends IssueExecutionStagePrinc
   id: string;
 }
 
+export type IssueExecutionStageAddedByType = "agent" | "user" | "plugin";
+
+export interface IssueExecutionStageAddedBy {
+  type: IssueExecutionStageAddedByType;
+  id: string;
+}
+
 export interface IssueExecutionStage {
   id: string;
   type: IssueExecutionStageType;
   approvalsNeeded: 1;
   participants: IssueExecutionStageParticipant[];
+  /**
+   * Review stages only. When true, an approval of this stage must name the
+   * reviewed commit with a `Reviewed-SHA: <40-hex>` line in its decision
+   * comment (see `parseReviewedSha`); otherwise it is rejected with HTTP 422
+   * `reviewed_sha_required` and nothing is recorded.
+   */
+  requireReviewedSha?: boolean;
+  /**
+   * Server-recorded provenance of the actor that added this stage.
+   * Client-supplied values are ignored; existing stages preserve their stored value.
+   */
+  addedBy?: IssueExecutionStageAddedBy;
+  /**
+   * Approval stages only. References an approved board approval in the same
+   * company authorizing an agent-added Board approval stage.
+   */
+  boardDecisionRef?: string;
 }
 
 export interface IssueExecutionMonitorPolicy {
@@ -812,8 +914,10 @@ export interface IssueExecutionPolicy {
   authorizationPolicy?: TrustAuthorizationPolicy;
   /**
    * Maximum consecutive agent-initiated changes-requested rounds before the
-   * pending stage escalates to the responsible human. Null uses the server
-   * default. Human decisions reset the round counter.
+   * review loop escalates: to the return assignee's agent manager when one can
+   * be woken, otherwise the issue is blocked on the responsible human. Null
+   * uses the server default. Human decisions and escalations reset the round
+   * counter.
    */
   maxReviewRounds?: number | null;
 }
@@ -855,6 +959,20 @@ export interface IssueExecutionState {
   monitor?: IssueExecutionMonitorState | null;
   /** Consecutive agent-initiated changes-requested rounds on the current stage. */
   changesRequestedCount?: number;
+  /**
+   * True when the executor entered the review cycle by marking the work `done`
+   * (explicit completion). False or absent when the executor only requested
+   * review (`in_review`) with delivery still outstanding: approving the final
+   * stage then hands the issue back to the executor instead of closing it.
+   */
+  completionRequested?: boolean;
+  /**
+   * IDs of `issue_execution_decisions` rows recorded during the current review
+   * cycle. Cleared whenever `executionState` resets (for example on reopen from
+   * a terminal state) so approvals from previous cycles cannot satisfy a new
+   * cycle.
+   */
+  cycleDecisionIds?: string[];
 }
 
 export interface IssueExecutionDecision {
@@ -1139,6 +1257,10 @@ export type CompactIssue = Pick<
   archivedByRunId?: string | null;
   activeRecoveryAction: IssueRecoveryAction | null;
   successfulRunHandoff: SuccessfulRunHandoffState | null;
+  /** Present only when the list request opts in with `includeExecutionPolicy=true`. */
+  executionPolicy?: IssueExecutionPolicy | null;
+  /** Present only when the list request opts in with `includeExecutionPolicy=true`. */
+  executionState?: IssueExecutionState | null;
 };
 
 /**

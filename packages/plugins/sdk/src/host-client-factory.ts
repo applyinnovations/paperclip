@@ -159,6 +159,31 @@ export interface HostServices {
     ): Promise<string>;
   };
 
+  /**
+   * Provides `githubApp.getInstallationToken`, `githubApp.verifyWebhook`, `githubApp.getApprovalsToken`,
+   * `githubApp.recordPushEvidence` and `githubApp.listBranchUpdates`.
+   */
+  githubApp: {
+    getInstallationToken(
+      params: { companyId: string },
+      context?: WorkerHostCallContext,
+    ): Promise<WorkerToHostMethods["githubApp.getInstallationToken"][1]>;
+    verifyWebhook(
+      params: WorkerToHostMethods["githubApp.verifyWebhook"][0],
+    ): Promise<WorkerToHostMethods["githubApp.verifyWebhook"][1]>;
+    getApprovalsToken(
+      params: { repository: string; companyId: string },
+      context?: WorkerHostCallContext,
+    ): Promise<WorkerToHostMethods["githubApp.getApprovalsToken"][1]>;
+    recordPushEvidence(
+      params: WorkerToHostMethods["githubApp.recordPushEvidence"][0],
+    ): Promise<WorkerToHostMethods["githubApp.recordPushEvidence"][1]>;
+    listBranchUpdates(
+      params: Omit<WorkerToHostMethods["githubApp.listBranchUpdates"][0], "companyId"> & { companyId: string },
+      context?: WorkerHostCallContext,
+    ): Promise<WorkerToHostMethods["githubApp.listBranchUpdates"][1]>;
+  };
+
   /** Provides `environmentTasks.reportStartupStage`. */
   environmentTasks: {
     reportStartupStage(params: WorkerToHostMethods["environmentTasks.reportStartupStage"][0]): Promise<void>;
@@ -255,12 +280,15 @@ export interface HostServices {
     requestWakeups(params: WorkerToHostMethods["issues.requestWakeups"][0]): Promise<WorkerToHostMethods["issues.requestWakeups"][1]>;
     getOrchestrationSummary(params: WorkerToHostMethods["issues.summaries.getOrchestration"][0]): Promise<WorkerToHostMethods["issues.summaries.getOrchestration"][1]>;
     listComments(params: WorkerToHostMethods["issues.listComments"][0]): Promise<WorkerToHostMethods["issues.listComments"][1]>;
+    enterReviewStage(params: WorkerToHostMethods["issues.enterReviewStage"][0]): Promise<WorkerToHostMethods["issues.enterReviewStage"][1]>;
+    listExecutionDecisions(params: WorkerToHostMethods["issues.listExecutionDecisions"][0]): Promise<WorkerToHostMethods["issues.listExecutionDecisions"][1]>;
     createComment(params: WorkerToHostMethods["issues.createComment"][0]): Promise<WorkerToHostMethods["issues.createComment"][1]>;
     createInteraction(params: WorkerToHostMethods["issues.createInteraction"][0]): Promise<WorkerToHostMethods["issues.createInteraction"][1]>;
     listInteractions(params: WorkerToHostMethods["issues.listInteractions"][0]): Promise<WorkerToHostMethods["issues.listInteractions"][1]>;
     respondInteraction(params: WorkerToHostMethods["issues.respondInteraction"][0]): Promise<WorkerToHostMethods["issues.respondInteraction"][1]>;
     listAttachments(params: WorkerToHostMethods["issues.listAttachments"][0]): Promise<WorkerToHostMethods["issues.listAttachments"][1]>;
     getAttachmentContent(params: WorkerToHostMethods["issues.getAttachmentContent"][0]): Promise<WorkerToHostMethods["issues.getAttachmentContent"][1]>;
+    createAttachment(params: WorkerToHostMethods["issues.createAttachment"][0]): Promise<WorkerToHostMethods["issues.createAttachment"][1]>;
   };
 
   /** Provides `approvals.list`, `approvals.get`, `approvals.decide`. */
@@ -426,6 +454,13 @@ const METHOD_CAPABILITY_MAP: Record<WorkerToHostMethodName, PluginCapability | n
   // Secrets
   "secrets.resolve": "secrets.read-ref",
 
+  // Operator-owned GitHub Apps
+  "githubApp.getInstallationToken": "github.app.token",
+  "githubApp.verifyWebhook": "github.app.webhooks.verify",
+  "githubApp.getApprovalsToken": "github.approvals.token",
+  "githubApp.recordPushEvidence": "github.push-provenance.record",
+  "githubApp.listBranchUpdates": "github.push-provenance.read",
+
   // Activity
   "activity.log": "activity.log.write",
 
@@ -486,12 +521,15 @@ const METHOD_CAPABILITY_MAP: Record<WorkerToHostMethodName, PluginCapability | n
   "issues.requestWakeups": "issues.wakeup",
   "issues.summaries.getOrchestration": "issues.orchestration.read",
   "issues.listComments": "issue.comments.read",
+  "issues.enterReviewStage": "issues.update",
+  "issues.listExecutionDecisions": "issues.read",
   "issues.createComment": "issue.comments.create",
   "issues.createInteraction": "issue.interactions.create",
   "issues.listInteractions": "issue.interactions.read",
   "issues.respondInteraction": "issue.interactions.respond",
   "issues.listAttachments": "issue.attachments.read",
   "issues.getAttachmentContent": "issue.attachments.read",
+  "issues.createAttachment": "issue.attachments.write",
 
   // Approvals
   "approvals.list": "approvals.read",
@@ -699,6 +737,9 @@ export function createHostClientHandlers(
   ): void {
     const required = METHOD_CAPABILITY_MAP[method];
     if (required === null) return; // No capability required
+    if (method === "issues.enterReviewStage" && !capabilitySet.has("issues.wakeup")) {
+      throw new CapabilityDeniedError(pluginId, method, "issues.wakeup");
+    }
     if (capabilitySet.has(required)) return;
     if (method === "span.record" && capabilitySet.has("workspaces.manage")) return;
     throw new CapabilityDeniedError(pluginId, method, required);
@@ -803,6 +844,43 @@ export function createHostClientHandlers(
     "secrets.resolve": gated("secrets.resolve", async (params, context) => {
       const companyId = resolveRequiredCompanyId("secrets.resolve", params, context);
       return services.secrets.resolve({ ...params, companyId }, context);
+    }),
+
+    // Operator-owned GitHub Apps. The token is always for the invocation's company.
+    "githubApp.getInstallationToken": gated("githubApp.getInstallationToken", async (params, context) => {
+      const companyId = resolveRequiredCompanyId("githubApp.getInstallationToken", params, context);
+      return services.githubApp.getInstallationToken({ companyId }, context);
+    }),
+    "githubApp.verifyWebhook": gated("githubApp.verifyWebhook", async (params) => {
+      return services.githubApp.verifyWebhook({ headers: params.headers, rawBody: params.rawBody });
+    }),
+    // The approvals token is also for the invocation's company, and for one repository.
+    "githubApp.getApprovalsToken": gated("githubApp.getApprovalsToken", async (params, context) => {
+      const companyId = resolveRequiredCompanyId("githubApp.getApprovalsToken", params, context);
+      if (typeof params?.repository !== "string" || params.repository.trim() === "") {
+        throw new Error("githubApp.getApprovalsToken requires a repository");
+      }
+      return services.githubApp.getApprovalsToken({ repository: params.repository, companyId }, context);
+    }),
+    // The host verifies the delivery and takes its company from the verified App.
+    "githubApp.recordPushEvidence": gated("githubApp.recordPushEvidence", async (params) => {
+      return services.githubApp.recordPushEvidence({ headers: params.headers, rawBody: params.rawBody });
+    }),
+    // Provenance is read for the invocation's company only.
+    "githubApp.listBranchUpdates": gated("githubApp.listBranchUpdates", async (params, context) => {
+      const companyId = resolveRequiredCompanyId("githubApp.listBranchUpdates", params, context);
+      if (typeof params?.repository !== "string" || params.repository.trim() === "" ||
+          typeof params.ref !== "string" || params.ref.trim() === "") {
+        throw new Error("githubApp.listBranchUpdates requires a repository and ref");
+      }
+      return services.githubApp.listBranchUpdates({
+        repository: params.repository,
+        ref: params.ref,
+        ...(params.afterSha !== undefined ? { afterSha: params.afterSha } : {}),
+        ...(params.cursor !== undefined ? { cursor: params.cursor } : {}),
+        ...(params.limit !== undefined ? { limit: params.limit } : {}),
+        companyId,
+      }, context);
     }),
 
     // Activity
@@ -986,6 +1064,12 @@ export function createHostClientHandlers(
     "issues.listComments": gated("issues.listComments", async (params) => {
       return services.issues.listComments(params);
     }),
+    "issues.enterReviewStage": gated("issues.enterReviewStage", async (params) => {
+      return services.issues.enterReviewStage(params);
+    }),
+    "issues.listExecutionDecisions": gated("issues.listExecutionDecisions", async (params) => {
+      return services.issues.listExecutionDecisions(params);
+    }),
     "issues.createComment": gated("issues.createComment", async (params) => {
       if (params.actorUserId && !capabilitySet.has("issue.comments.create_human_attributed")) {
         throw new CapabilityDeniedError(
@@ -1010,6 +1094,9 @@ export function createHostClientHandlers(
     }),
     "issues.getAttachmentContent": gated("issues.getAttachmentContent", async (params) => {
       return services.issues.getAttachmentContent(params);
+    }),
+    "issues.createAttachment": gated("issues.createAttachment", async (params) => {
+      return services.issues.createAttachment(params);
     }),
 
     // Approvals

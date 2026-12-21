@@ -44,8 +44,8 @@ describe("HTTP logger connector credential redaction", () => {
     const logs = output.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
     expect(logs).toHaveLength(1);
     expect(logs[0].level).toBe(40);
-    expect(logs[0].reqBody.galleryKey).toBe("tailscale");
-    expect(logs[0].reqBody.configValues).toEqual({ tailnet: "-" });
+    expect(logs[0].reqBody).toBeUndefined();
+    expect(logs[0].reqBodyKeys).toEqual(Object.keys(body));
     expect(logs[0].msg).toBe("POST /api/companies/company-1/tools/apps/connect 422");
   });
 });

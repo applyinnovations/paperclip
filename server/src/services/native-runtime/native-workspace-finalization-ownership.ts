@@ -13,7 +13,7 @@ import os from "node:os";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { executionWorkspaces, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, workspaceOperations, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { currentNativeWorkspaceRecoveryResult } from "./native-workspace-recovery-binding.js";
-import { withWorkspaceLockKeepalive } from "./native-workspace-lock-keepalive.js";
+import { WorkspaceLockLeaseLost, withBoundedLockLease } from "./native-workspace-lock-keepalive.js";
 import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
 import {
   currentNativeControllerIdentity,
@@ -23,8 +23,17 @@ import {
 import { currentWorkspaceWorker, requestWorkspaceWorkerStopProof, type WorkspaceWorker, type WorkspaceWorkerStopProof } from "./native-workspace-platform-proof.js";
 import { currentProcessGroupId, proveCopybackOwnerGone, proveLocalWorkspaceOwnerStopped, type LocalWorkspaceOwnerStop } from "./native-workspace-owner-stop-proof.js";
 import { currentDeploymentIdentity, proveOwnerGone } from "../owner-proof.js";
+import { verifySingleReplicaLeaseHeld } from "../single-replica-lease.js";
+import { currentControllerProcessStamp } from "../controller-process-identity.js";
 
 const OWNER_KEY = "nativeWorkspaceFinalizationOwner";
+const DEFAULT_WORKSPACE_FINALIZATION_LOCK_MAX_HOLD_MS = 5 * 60_000;
+
+function workspaceFinalizationLockMaxHoldMs(override?: number): number {
+  if (override !== undefined && Number.isFinite(override) && override > 0) return Math.floor(override);
+  const value = Number(process.env.PAPERCLIP_WORKSPACE_FINALIZATION_LOCK_MAX_HOLD_MS);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : DEFAULT_WORKSPACE_FINALIZATION_LOCK_MAX_HOLD_MS;
+}
 
 export function nativeWorkspaceFinalizationLockKey(companyId: string, runId: string): string {
   return `native-workspace-finalization:${companyId}:${runId}`;
@@ -43,6 +52,7 @@ const joinedOwnerTokens = new Set<string>();
 type Owner = {
   token: string;
   controllerBootId?: string;
+  serverBootEpoch?: number;
   hostname: string;
   pid: number;
   processStartedAt: string;
@@ -65,6 +75,7 @@ export type NativeWorkspaceFinalizationWaitReason =
   | "binding_changed";
 
 export type NativeWorkspaceFinalizationOwnership = {
+  readonly signal: AbortSignal;
   token: string;
   /** Recheck both the physical lock connection and the durable owner before publishing. */
   assertHeld(): Promise<void>;
@@ -76,6 +87,22 @@ export class NativeWorkspaceFinalizationOwnershipLostError extends Error {
   constructor(options?: ErrorOptions) {
     super("native_workspace_finalization_ownership_lost", options);
   }
+}
+
+export function workspaceLockLeaseLostReason(error: unknown): WorkspaceLockLeaseLost["reason"] | null {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && current && typeof current === "object"; depth++) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    if (current instanceof WorkspaceLockLeaseLost) return current.reason;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return null;
+}
+
+export function isWorkspaceFinalizationHoldDeadlineError(error: unknown): boolean {
+  return workspaceLockLeaseLostReason(error) === "hold_deadline";
 }
 
 function readOwner(value: unknown): Owner | null {
@@ -108,7 +135,9 @@ export function nativeWorkspaceFinalizationOwnerCanUpgrade(profile: Record<strin
 export async function withNativeWorkspaceFinalizationOwnership<T>(
   input: { db: Db; companyId: string; runId: string; retainedRepairActionId?: string; remoteWorkspaceId?: string;
     /** The run's own live heartbeat; every other caller yields to it. */
-    liveHeartbeat?: boolean },
+    liveHeartbeat?: boolean;
+    /** Optional override for the lock hold cap (defaults to `PAPERCLIP_WORKSPACE_FINALIZATION_LOCK_MAX_HOLD_MS` or 5 minutes). */
+    maxHoldMs?: number },
   action: (ownership: NativeWorkspaceFinalizationOwnership) => Promise<T>,
 ): Promise<{ acquired: false; reason: NativeWorkspaceFinalizationWaitReason } | { acquired: true; value: T }> {
   // Its release wakes the workers again.
@@ -143,7 +172,8 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
   const owned = and(runScope, sql`${heartbeatRuns.runnerProfileJson}->${OWNER_KEY}->>'token' = ${owner.token}`);
   const runKey = nativeWorkspaceFinalizationLockKey(input.companyId, input.runId);
   let claimed = false;
-  let actionPromise: Promise<T> | undefined;
+  let ownerWork: Promise<unknown> | undefined;
+  let leaseLost: WorkspaceLockLeaseLost | null = null;
   const finishAcquisition = beginRunPhase("execution.workspace_ownership_wait");
   try {
     return await withDedicatedDbConnection(input.db, (dedicated) => dedicated.transaction(async (lock) => {
@@ -153,7 +183,13 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
         acquired: false,
         reason: !input.retainedRepairActionId && activeRunOwners.get(runKey)?.db === input.db ? "owner_active" : "busy",
       } as const;
-      return withWorkspaceLockKeepalive(lock as unknown as Db, Number(rows[0].idle_timeout_ms), async () => {
+      // A probe resets PostgreSQL's idle clock. Cap elapsed ownership as well,
+      // even when the server disables its idle timeout.
+      const maxHoldMs = workspaceFinalizationLockMaxHoldMs(input.maxHoldMs);
+      const idleMs = Math.min(Number(rows[0].idle_timeout_ms) || maxHoldMs, maxHoldMs);
+      await lock.execute(sql`select set_config('idle_in_transaction_session_timeout', ${idleMs + "ms"}, true),
+        set_config('statement_timeout', ${maxHoldMs + "ms"}, true)`);
+      const work = async (signal: AbortSignal) => {
         // Reads and durable progress use the ordinary pool, not the lock transaction.
         const [run] = await input.db.select({ profile: heartbeatRuns.runnerProfileJson,
           issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
@@ -161,6 +197,17 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
         if (!run) throw new Error("native_workspace_finalization_binding_missing");
         const rawPrior = run.profile?.[OWNER_KEY];
         const prior = readOwner(rawPrior);
+        const lease = await verifySingleReplicaLeaseHeld(input.db);
+        if (lease.held && lease.bootId === identity.bootId) owner.serverBootEpoch = lease.epoch;
+        // Older receipts predate the epoch. Only the exclusive writer may
+        // replace another boot without an independent physical stop proof.
+        const singleReplicaProof = prior && prior.controllerBootId !== identity.bootId
+          && lease.held && lease.bootId === identity.bootId
+          && (prior.serverBootEpoch == null || (Number.isSafeInteger(prior.serverBootEpoch)
+            && prior.serverBootEpoch > 0 && prior.serverBootEpoch < lease.epoch))
+          ? { reason: "single_replica_lease", bootId: lease.bootId, epoch: lease.epoch,
+              priorBootId: prior.controllerBootId ?? null, priorHostname: prior.hostname }
+          : null;
         let automaticResultId: string | undefined;
         const currentRecoveryResult = async (db: Db) => {
           if (!run.issueId) return null;
@@ -210,27 +257,43 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
             // Rechecking the same physical owner is not a new recovery attempt.
             if (existing?.cause === NATIVE_WORKSPACE_OWNER_UNVERIFIED && existing.fingerprint === fingerprint) {
               if (!existing.evidence?.workspaceOwnerStop) {
-                await input.db.update(issueRecoveryActions).set({ nextAction, updatedAt: new Date(),
-                  evidence: sql`jsonb_set(coalesce(${issueRecoveryActions.evidence}, '{}'::jsonb), '{workspaceOwnerRecovery}', '{"state":"operator_required"}'::jsonb)`,
-                }).where(and(
-                  eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, existing.id),
-                  eq(issueRecoveryActions.fingerprint, fingerprint), eq(issueRecoveryActions.cause, NATIVE_WORKSPACE_OWNER_UNVERIFIED),
-                  inArray(issueRecoveryActions.status, ["active", "escalated"]),
-                  sql`${issueRecoveryActions.evidence}->'workspaceOwnerStop' is null`,
-                  sql`(${issueRecoveryActions.nextAction} is distinct from ${nextAction} or ${issueRecoveryActions.evidence}#>>'{workspaceOwnerRecovery,state}' is distinct from 'operator_required')`,
-                ));
+                const existingState = (existing.evidence?.workspaceOwnerRecovery as { state?: unknown } | undefined)?.state;
+                const transitioningToOperatorRequired = existingState !== "operator_required";
+                if (existing.nextAction !== nextAction || transitioningToOperatorRequired) {
+                  await input.db.transaction(async (tx) => {
+                    if (transitioningToOperatorRequired) {
+                      await notifyQueuedRunDispatch(tx, { companyId: input.companyId });
+                    }
+                    await tx.update(issueRecoveryActions).set({
+                      nextAction,
+                      updatedAt: new Date(),
+                      evidence: sql`jsonb_set(coalesce(${issueRecoveryActions.evidence}, '{}'::jsonb), '{workspaceOwnerRecovery}', '{"state":"operator_required"}'::jsonb)`,
+                    }).where(and(
+                      eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, existing.id),
+                      eq(issueRecoveryActions.fingerprint, fingerprint), eq(issueRecoveryActions.cause, NATIVE_WORKSPACE_OWNER_UNVERIFIED),
+                      inArray(issueRecoveryActions.status, ["active", "escalated"]),
+                      sql`${issueRecoveryActions.evidence}->'workspaceOwnerStop' is null`,
+                      sql`(${issueRecoveryActions.nextAction} is distinct from ${nextAction} or ${issueRecoveryActions.evidence}#>>'{workspaceOwnerRecovery,state}' is distinct from 'operator_required')`,
+                    ));
+                  });
+                }
               }
               return { acquired: false, reason: waitReason() } as const;
             }
-            if (run.issueId) await recovery.upsertSourceScoped({
-              companyId: input.companyId, sourceIssueId: run.issueId,
-              kind: "active_run_watchdog", ownerType: "board", returnOwnerAgentId: run.agentId,
-              cause: NATIVE_WORKSPACE_OWNER_UNVERIFIED,
-              fingerprint,
-              evidence: { runId: input.runId, owner: rawPrior, workspaceOwnerRecovery: { state: "operator_required" } },
-              nextAction,
-              wakePolicy: null, maxAttempts: 1, supersedeOnIdentityChange: true,
-            });
+            if (run.issueId) {
+              await input.db.transaction(async (tx) => {
+                await notifyQueuedRunDispatch(tx, { companyId: input.companyId });
+                await issueRecoveryActionService(tx as unknown as Db).upsertSourceScoped({
+                  companyId: input.companyId, sourceIssueId: run.issueId!,
+                  kind: "active_run_watchdog", ownerType: "board", returnOwnerAgentId: run.agentId,
+                  cause: NATIVE_WORKSPACE_OWNER_UNVERIFIED,
+                  fingerprint,
+                  evidence: { runId: input.runId, owner: rawPrior, workspaceOwnerRecovery: { state: "operator_required" } },
+                  nextAction,
+                  wakePolicy: null, maxAttempts: 1, supersedeOnIdentityChange: true,
+                });
+              });
+            }
             return { acquired: false, reason: waitReason() } as const;
           };
           // The harness checks the exact owned deployment, including orphaned children.
@@ -240,7 +303,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
             return { acquired: false, reason: input.retainedRepairActionId ? "owner_unverified"
               : activeRunOwners.get(runKey)?.db === input.db ? "owner_active" : "busy" } as const;
           }
-          if (prior?.worker) {
+          if (!singleReplicaProof && prior?.worker) {
             // A restart onto a newer deployment of a volume-backed service is
             // proof by itself: the platform stopped the old deployment first.
             const replaced = await proveOwnerGone({ kind: "local", scope: "native_workspace_finalization", generation: null,
@@ -260,7 +323,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
           const knownJoinedHere = prior.controllerBootId === identity.bootId
             && prior.pid === identity.pid && joinedOwnerTokens.has(prior.token)
             && !activeOwnerTokens.has(prior.token);
-          if (!platformProof && !deploymentProof && !knownJoinedHere) {
+          if (!singleReplicaProof && !platformProof && !deploymentProof && !knownJoinedHere) {
             // Shared prover: the receipt's PID space, or this host for older receipts.
             if ((await proveCopybackOwnerGone(prior)).verdict !== "gone") return requireStopVerification();
             // A dead parent may have orphaned tar/Git children. Only a durable
@@ -289,6 +352,8 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
         // Claim before the potentially ambiguous write so finally can remove
         // only our token even if the server committed but its response was lost.
         const claimOwner = async (db: Db) => {
+          signal.throwIfAborted();
+          currentControllerProcessStamp();
           activeOwnerTokens.add(owner.token);
           activeRunOwners.set(runKey, { token: owner.token, db: input.db });
           claimed = true;
@@ -302,7 +367,9 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
         };
         // A stop proof (platform or local) shows the old worker exited, not that its
         // task is still current. Revalidate after the proof and atomically with the CAS.
-        const claimedRun = platformProof || localProof || deploymentProof ? await input.db.transaction(async tx => {
+        const stopDetails = singleReplicaProof ? { singleReplicaProof } : platformProof ? { proof: platformProof }
+          : deploymentProof ? { deploymentProof } : localProof ? { localProof } : null;
+        const claimedRun = stopDetails ? await input.db.transaction(async tx => {
           const result = await currentRecoveryResult(tx as unknown as Db);
           if (!result) return null;
           const claimedRun = await claimOwner(tx as unknown as Db);
@@ -317,18 +384,25 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
           claimed = false;
           return { acquired: false, reason: "binding_changed" } as const;
         }
-        if ((platformProof || localProof || deploymentProof) && run.issueId) await logActivity(input.db, {
+        if (stopDetails && run.issueId) await logActivity(input.db, {
           companyId: input.companyId, actorType: "system", actorId: "workspace-recovery",
           action: "issue.workspace_owner_stop_verified", entityType: "issue", entityId: run.issueId,
-          runId: input.runId, details: platformProof ? { proof: platformProof } : deploymentProof ? { deploymentProof } : { localProof },
+          runId: input.runId, details: stopDetails,
         });
         if (prior) joinedOwnerTokens.delete(prior.token);
         const ownership: NativeWorkspaceFinalizationOwnership = {
+          signal,
           token: owner.token,
           assertHeld: async () => {
             try {
               // A failed transaction is never transparently reconnected by the DB client.
+              signal.throwIfAborted();
               await lock.execute(sql`select 1`);
+              if (owner.serverBootEpoch != null) {
+                const currentLease = await verifySingleReplicaLeaseHeld(input.db);
+                if (!currentLease.held || currentLease.bootId !== identity.bootId || currentLease.epoch !== owner.serverBootEpoch)
+                  throw new Error("single_replica_lease_lost");
+              }
               const [current] = await input.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(owned).limit(1);
               if (!current) throw new Error("owner_replaced");
               if (automaticResultId) {
@@ -336,12 +410,12 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
                 if (result?.id !== automaticResultId) throw new Error("task_replaced");
               }
             } catch (cause) {
-              throw new NativeWorkspaceFinalizationOwnershipLostError({ cause });
+              throw new NativeWorkspaceFinalizationOwnershipLostError({ cause: leaseLost ?? cause });
             }
           },
         };
         await ownership.assertHeld();
-        if ((platformProof || localProof || deploymentProof) && run.issueId) await input.db.update(issueRecoveryActions).set({
+        if (stopDetails && run.issueId) await input.db.update(issueRecoveryActions).set({
           evidence: sql`jsonb_set(coalesce(${issueRecoveryActions.evidence}, '{}'::jsonb), '{workspaceOwnerRecovery}', '{"state":"resuming"}'::jsonb)`,
           updatedAt: new Date(),
         }).where(and(
@@ -351,20 +425,34 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
           inArray(issueRecoveryActions.status, ["active", "escalated"]),
         ));
         finishAcquisition();
-        actionPromise = action(ownership);
-        const value = await actionPromise;
+        signal.throwIfAborted();
+        const value = await action(ownership);
         await ownership.assertHeld();
         return { acquired: true, value } as const;
-      });
-    }));
+      };
+      return withBoundedLockLease(lock, idleMs, signal => {
+        const running = work(signal);
+        ownerWork = running;
+        return running;
+      }, { label: "workspace_finalization", maxHoldMs, details: { runId: input.runId },
+        onLost: (error) => {
+          leaseLost = error;
+          return dedicated.$client.end({ timeout: 0 });
+        } });
+    }), { applicationName: "paperclip-workspace-finalization-lock" });
   } catch (error) {
     finishAcquisition(true);
+    // Rolling back over the closed lock socket can replace the original lease
+    // loss with a driver connection error; preserve the exact lease-loss cause.
+    if (leaseLost) {
+      throw new NativeWorkspaceFinalizationOwnershipLostError({ cause: leaseLost });
+    }
     throw error;
   } finally {
     finishAcquisition();
     // postgres.js may reject the transaction when the socket dies before the
     // callback settles. Join that callback before releasing its durable fence.
-    await actionPromise?.catch(() => undefined);
+    await ownerWork?.catch(() => undefined);
     if (claimed) {
       activeOwnerTokens.delete(owner.token);
       if (activeRunOwners.get(runKey)?.token === owner.token) activeRunOwners.delete(runKey);

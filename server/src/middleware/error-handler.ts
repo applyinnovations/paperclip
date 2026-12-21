@@ -13,6 +13,7 @@ import {
   secretSensitiveRouteFamily,
 } from "./http-log-policy.js";
 import { SecretSensitiveRequestError } from "./secret-sensitive-request-error.js";
+import { setResponseLogErrorCode } from "./http-log-error-code.js";
 import {
   collectSensitiveStringValues,
   redactSensitiveValueOccurrences,
@@ -82,6 +83,38 @@ function attachErrorContext(
   if (rawError) {
     (res as any).err = rawError;
   }
+}
+
+/**
+ * Structured reason for a 4xx response, read by the HTTP logger so a rejected
+ * request can be diagnosed from logs alone (e.g. which guard returned a 422).
+ * Kept apart from `__errorContext`, which marks a server fault. Secret-sensitive
+ * routes record only the status family.
+ */
+export interface ClientErrorReason {
+  message?: string;
+  code?: string;
+  details?: unknown;
+}
+
+function attachClientErrorReason(
+  req: Request,
+  res: Response,
+  err: HttpError,
+  sanitizedDetails: unknown,
+) {
+  if (isSecretSensitiveHttpRequest(req.method, req.originalUrl)) return;
+  const details =
+    err.details && typeof err.details === "object" && !Array.isArray(err.details)
+      ? (err.details as Record<string, unknown>)
+      : null;
+  (res as any).__clientErrorReason = {
+    message: sanitizeSecretSensitiveResponse(req, err.message) as string,
+    ...(typeof details?.code === "string" ? { code: details.code } : {}),
+    ...(sanitizedDetails !== undefined && sanitizedDetails !== null
+      ? { details: sanitizedDetails }
+      : {}),
+  } satisfies ClientErrorReason;
 }
 
 function sanitizeSecretSensitiveError(req: Request, error: Error): Error {
@@ -229,6 +262,9 @@ export function errorHandler(
         ? (responseDetailsValue as Record<string, unknown>)
         : null;
     recordResponsibleUserDenialFromHttpError(req, details);
+    if (err.status >= 400 && err.status < 500) {
+      attachClientErrorReason(req, res, err, responseDetailsValue);
+    }
     if (err.status >= 500) {
       const reportableError = sanitizeSecretSensitiveError(req, err);
       attachErrorContext(
@@ -260,6 +296,7 @@ export function errorHandler(
     const secretSensitiveServerError =
       err.status >= 500 &&
       isSecretSensitiveHttpRequest(req.method, req.originalUrl);
+    if (!secretSensitiveServerError) setResponseLogErrorCode(res, responseDetails?.code, responseDetails);
     res.status(err.status).json(
       secretSensitiveServerError
         ? { error: "Internal server error" }
@@ -399,6 +436,7 @@ export function errorHandler(
   if (isObjectJournalBusyError(rootError)) {
     if (!res.headersSent) {
       res.set("Retry-After", "2");
+      setResponseLogErrorCode(res, rootError.code);
       res.status(503).json({ error: rootError.message, code: rootError.code });
     } else {
       res.end();
@@ -413,6 +451,7 @@ export function errorHandler(
   if (providerRefusal) {
     if (!res.headersSent) {
       res.set("Retry-After", "30");
+      setResponseLogErrorCode(res, ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE);
       res.status(503).json({ error: providerRefusal.message, code: ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE });
     } else {
       res.end();
@@ -425,6 +464,7 @@ export function errorHandler(
       "File storage was unavailable for a request");
     if (!res.headersSent) {
       res.set("Retry-After", "30");
+      setResponseLogErrorCode(res, STORAGE_UNAVAILABLE_CODE);
       res.status(503).json({ error: STORAGE_TEMPORARILY_UNAVAILABLE_MESSAGE, code: STORAGE_UNAVAILABLE_CODE });
     } else {
       res.end();

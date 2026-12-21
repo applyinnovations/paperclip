@@ -18,7 +18,7 @@ import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { verifiedRecordedIsolatedRemoteSource, withIsolatedRepositorySourceLock } from "./isolated-remote-workspace-source.js";
-import { workspaceSourceIdentities, retainCurrentWorkspaceSource, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
+import { withWorkspaceSweep, workspaceSweepSkip, currentWorkspaceSourceSignal, workspaceSourceIdentities, retainCurrentWorkspaceSource, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 import { expireReconstructableGitWorkspace, gitWorkspaceLastActivityAt, hasPendingGitExpiration, listIssuesUsingGitWorkspace } from "./git-workspace-expiration.js";
 import { expireIsolatedTaskDirectory, hasPendingTaskDirectoryRetention, isIsolatedTaskDirectoryWorkspace, isRetryableTaskDirectorySkip,
@@ -31,7 +31,8 @@ import { hasPendingNestedCloneMigration, isNestedCloneMigrationCandidate, nextNe
 import type { StorageService } from "../storage/types.js";
 import { getStorageService } from "../storage/index.js";
 import { readGitCacheRestoration, restoreGitCacheBase, recoverGitCacheExpirationLocks, GitCacheRestorationFailure, gitRestorePointExpired,
-  classifyWorkspaceRestorationError, type GitCacheRestorationStep, type WorkspaceRestorationFailureKind } from "./git-workspace-restoration.js";
+  classifyWorkspaceRestorationError, verifyRemoteGitCommit, type GitCacheRestorationStep, type WorkspaceRestorationFailureKind } from "./git-workspace-restoration.js";
+import { WORKSPACE_REBUILD_FAILED_MESSAGE, workspaceReopenFailureMessage } from "./workspace-reopen-failure.js";
 
 export const GIT_RESTORE_POINT_EXPIRED_WARNING = "The saved state of this workspace expired, so it was reopened as a fresh workspace on its branch. Unpushed and uncommitted work from before it was cleaned up is no longer available.";
 import { parseObject } from "../adapters/utils.js";
@@ -72,6 +73,7 @@ import path from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { and, asc, desc, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { loadStageParticipantLoads } from "./stage-participant-loads.js";
 import {
   executionWorkspaces,
   agents,
@@ -133,6 +135,7 @@ import {
   listCurrentRuntimeServicesForProjectWorkspaces,
   selectConfiguredRuntimeServiceRows,
 } from "./workspace-runtime-read-model.js";
+import { retentionSettingsKey, type ExecutionWorkspaceRetentionSettings } from "../workspace-retention-config.js";
 
 export type TaskWorkspaceBindingPatch = Partial<Pick<typeof issues.$inferInsert,
   "executionWorkspaceId" | "projectWorkspaceId" | "executionWorkspacePreference" | "executionWorkspaceSettings"
@@ -416,6 +419,13 @@ export type ExecutionWorkspaceServiceOptions = {
   // before it re-checks the guard under the lifecycle lock.
   afterWorkspaceCompactionMove?: (workspace: ExecutionWorkspaceRow) => Promise<void>;
   inspectGitCloseReadiness?: typeof inspectGitCloseReadiness;
+  /**
+   * The current retention settings, when they can change while the server runs
+   * (PAPERCLIP_RELOADABLE_ENV_DIR). Each terminal-workspace sweep takes them at
+   * its start, so one sweep never mixes old and new values; a change also
+   * resets the sweep's in-memory schedule, as a restart would.
+   */
+  currentRetentionSettings?: () => ExecutionWorkspaceRetentionSettings;
 };
 
 function parseGitHubRepository(repoUrl: string | null) {
@@ -608,7 +618,7 @@ async function hasGitMarkerInPathOrAncestors(start: string) {
 }
 
 async function runGit(args: string[], cwd: string) {
-  return await execFileAsync("git", ["-C", cwd, ...args], { cwd });
+  return await execFileAsync("git", ["-C", cwd, ...args], { cwd, signal: currentWorkspaceSourceSignal() });
 }
 
 async function runExpensiveGitStatus(input: {
@@ -1641,7 +1651,11 @@ const WORKSPACE_COMPACTION_TRASH_STALE_MS = 60 * 60 * 1000;
 const WORKSPACE_COMPACTION_TRASH_PURGE_INTERVAL_MS = 30 * 60 * 1000;
 const TERMINAL_HOLD_RESET_LIMIT = 65_536;
 
-export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServiceOptions = {}) {
+export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspaceServiceOptions = {}) {
+  // A copy, so the retention settings can be replaced between sweeps.
+  const initialRetentionSettings = serviceOpts.currentRetentionSettings?.();
+  const opts: ExecutionWorkspaceServiceOptions = { ...serviceOpts, ...initialRetentionSettings };
+  let currentRetentionKey = initialRetentionSettings ? retentionSettingsKey(initialRetentionSettings) : null;
   const destroyRemoteLease: DestroyRemoteWorkspaceLease = input => opts.destroyRemoteWorkspaceLease
     ? opts.destroyRemoteWorkspaceLease(input)
     : import("./environment-runtime.js").then(({ environmentRuntimeService }) => environmentRuntimeService(db).destroyRemoteWorkspaceLease(input));
@@ -2107,10 +2121,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   // archives the workspace. A value of 0 disables the cooldown, so the reaper
   // archives a terminal workspace on the same sweep. A negative value also
   // disables the cooldown.
-  const workspaceReaperCooldownMs = Math.max(
+  const reaperCooldownMs = () => Math.max(
     0,
     (opts.workspaceReaperCooldownDays ?? 1) * 24 * 60 * 60 * 1000,
   );
+  let workspaceReaperCooldownMs = reaperCooldownMs();
   const workspaceCompactionDelayMs = typeof opts.workspaceCompactionDelayMs === "number"
     ? Math.max(0, opts.workspaceCompactionDelayMs)
     : null;
@@ -2251,6 +2266,37 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   // removes the upper bound and makes the scan chase newer churn again. This
   // flag lets only one sweep run at a time, so one sweep owns the shared state.
   let terminalSweepInProgress = false;
+
+  // Called at the start of a sweep, while no other sweep runs. On a change,
+  // forget every deadline and memo derived from the old settings, as a
+  // restart would; the compaction memos do not depend on them and stay.
+  function refreshRetentionSettings() {
+    const next = serviceOpts.currentRetentionSettings?.();
+    if (!next) return;
+    const key = retentionSettingsKey(next);
+    if (key === currentRetentionKey) return;
+    currentRetentionKey = key;
+    Object.assign(opts, next);
+    workspaceReaperCooldownMs = reaperCooldownMs();
+    terminalSweepCursor = null;
+    terminalSweepBoundary = null;
+    terminalSweepRescanRequested = false;
+    terminalInspections.clear();
+    terminalWorkspaceDeadlines.clear();
+    isolatedRehomeDeadlines.clear();
+    isolatedRehomeNotBefore.clear();
+    isolatedOrphanSweepDueAt = 0;
+    isolatedOrphanCursor = null;
+    isolatedOrphanKept = false;
+    taskDirectoryDeadlines.clear();
+    taskDirectoryWalkDueAt = 0;
+    taskDirectoryWalkCursor = null;
+    taskDirectoryWalkRetryAt = null;
+    taskDirectoryFolderDue.clear();
+    taskDirectoryHints.clear();
+    taskDirectoryRowSkips.clear();
+    logger.info({ event: "execution_workspace.retention_settings_changed" }, "Workspace retention settings changed; the reaper starts a new rotation");
+  }
 
   async function listWorkspaceIssueTree(workspace: Pick<ExecutionWorkspaceRow, "companyId" | "sourceIssueId">) {
     const sourceIssueId = workspace.sourceIssueId;
@@ -3860,7 +3906,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     // `compact: false` skips workspace compaction and compaction-trash deletion
     // for this sweep only. Pending compactions keep their deadlines, so a later
     // sweep runs them.
-    sweepTerminalWorkspaces: async (limit = 50, signal?: AbortSignal, options: { compact?: boolean; allowRemoteDeliveryChecks?: boolean; targets?: TerminalWorkspaceTargets } = {}) => {
+    sweepTerminalWorkspaces: async (limit = 50, signal?: AbortSignal, options: { compact?: boolean; allowRemoteDeliveryChecks?: boolean; targets?: TerminalWorkspaceTargets } = {}) => withWorkspaceSweep(async () => {
       // Skip this sweep while another sweep runs. A concurrent sweep would share
       // the cursor and the boundary and could corrupt the rotation state. A
       // skipped tick is safe: the next tick runs the sweep with intact state.
@@ -3882,6 +3928,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           compactionFailed: 0,
         };
       }
+      refreshRetentionSettings();
       const previousCursor = terminalSweepCursor;
       const previousBoundary = terminalSweepBoundary;
       terminalSweepInProgress = true;
@@ -4057,6 +4104,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
 
       for (const candidate of candidates) {
         signal?.throwIfAborted();
+        try {
         let workspace = await releaseEndedTerminalHold(candidate.workspace);
         // Trash deletion is part of compaction, so a sweep that skips compaction
         // also leaves leftover trash for a later sweep.
@@ -4301,6 +4349,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             else if (!cleanup.cleaned) result.cleanupFailed += 1;
             else { result.archived += 1; terminalWorkspaceDeadlines.delete(workspace.id); await settleTerminalWorkspaceRetry(workspace); }
           } catch (error) {
+            if (workspaceSweepSkip(error)) throw error;
             result.cleanupFailed += 1;
             await backOffTerminalWorkspace(workspace, terminalWorkspaceFailure(error));
             await markTerminalCleanupFailedFenced({ workspaceId: workspace.id, capturedGeneration: generation,
@@ -4574,6 +4623,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             else if (!cleanup.cleaned) result.cleanupFailed += 1;
             else { result.archived += 1; terminalWorkspaceDeadlines.delete(workspace.id); await settleTerminalWorkspaceRetry(workspace); }
           } catch (error) {
+            if (workspaceSweepSkip(error)) throw error;
             result.cleanupFailed += 1;
             await backOffTerminalWorkspace(workspace, terminalWorkspaceFailure(error));
             await markTerminalCleanupFailedFenced({ workspaceId: workspace.id, capturedGeneration: generation,
@@ -4710,6 +4760,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           else if (!cleanup.cleaned) result.cleanupFailed += 1;
           else { result.archived += 1; await settleTerminalWorkspaceRetry(archived); }
         } catch (error) {
+          if (workspaceSweepSkip(error)) throw error;
           result.cleanupFailed += 1;
           if (archived.providerType === "plugin" || remoteWorkspace) await backOffTerminalWorkspace(archived, terminalWorkspaceFailure(error));
           const failure = error instanceof Error ? error.message : String(error);
@@ -4733,6 +4784,14 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             details: { sourceIssueId: archived.sourceIssueId, failure },
           });
         }
+        } catch (error) {
+          signal?.throwIfAborted();
+          const reason = workspaceSweepSkip(error);
+          if (!reason) throw error;
+          result.skippedRace += 1;
+          terminalWorkspaceDeadlines.set(candidate.workspace.id, now().getTime() + 60_000);
+          logger.info({ executionWorkspaceId: candidate.workspace.id, reason }, "Skipped terminal workspace");
+        }
       }
       if (rotationCompleted && completedRotationStartedAt !== null) {
         for (const [key, at] of terminalHoldResets) if (at < completedRotationStartedAt) terminalHoldResets.delete(key);
@@ -4749,6 +4808,83 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       } finally {
         terminalSweepInProgress = false;
       }
+    }),
+
+    /**
+     * Retry local `cleanup_failed` workspaces. A cleanup can fail for reasons
+     * that go away (a full disk while writing the operation log, a held lock),
+     * and the terminal sweep never revisits such rows, so their worktrees stay
+     * on disk. A row is retried only when its worktree is clean and HEAD is
+     * merged into the base or verified on the remote, so no work is lost when
+     * the worktree and its local branch are removed. A failed retry bumps the
+     * row's `updatedAt`, which moves it to the back of the queue.
+     */
+    retryCleanupFailedWorkspaces: async (limit = 10, signal?: AbortSignal, options: { minAgeMs?: number } = {}) => {
+      const minAgeMs = options.minAgeMs ?? 30 * 60 * 1000;
+      const cutoff = new Date(now().getTime() - minAgeMs);
+      const retryable = and(
+        eq(executionWorkspaces.status, "cleanup_failed"),
+        eq(executionWorkspaces.providerType, "git_worktree"),
+        sql`(${executionWorkspaces.metadata}->'remoteWorkspace') IS NULL`,
+        sql`(${executionWorkspaces.metadata}->'gitCacheExpiration') IS NULL`,
+        sql`(${executionWorkspaces.metadata}->>${EXECUTION_WORKSPACE_REOPEN_PENDING_METADATA_KEY}) IS DISTINCT FROM 'true'`,
+      );
+      const rows = await db.select().from(executionWorkspaces).where(and(retryable, lte(executionWorkspaces.updatedAt, cutoff)))
+        .orderBy(asc(executionWorkspaces.updatedAt), asc(executionWorkspaces.id)).limit(limit);
+      // `nextDueAt`: when the oldest remaining row becomes retryable (null when none remain).
+      const outcome: { retried: number; recovered: number; nextDueAt?: number | null } = { retried: 0, recovered: 0 };
+      const touch = (id: string, reason: string) => db.update(executionWorkspaces)
+        .set({ cleanupReason: reason, updatedAt: now() })
+        .where(and(eq(executionWorkspaces.id, id), eq(executionWorkspaces.status, "cleanup_failed")));
+      const markArchived = (row: ExecutionWorkspaceRow, generation: number) => fenceLifecycleGenerationWrite<boolean>({
+        workspaceId: row.id,
+        expectedGeneration: generation,
+        isWriteTarget: (fresh) => fresh.status === "cleanup_failed",
+        skipLog: { event: "execution_workspace.cleanup_retry_skipped", message: "cleanup_failed retry skipped because the workspace changed" },
+        onSkip: () => false,
+        write: async ({ tx }) => {
+          await tx.update(executionWorkspaces)
+            .set({ status: "archived", cleanupReason: `${ISSUE_TERMINAL_WORKSPACE_CLEANUP_REASON} | cleanup retried`, updatedAt: now() })
+            .where(eq(executionWorkspaces.id, row.id));
+          return true;
+        },
+      });
+      for (const row of rows) {
+        signal?.throwIfAborted();
+        const generation = readExecutionWorkspaceLifecycleGeneration(row.metadata as Record<string, unknown> | null);
+        const workspacePath = readNullableString(row.providerRef) ?? readNullableString(row.cwd);
+        outcome.retried += 1;
+        try {
+          if (await workspaceHasActiveRun(row)) { await touch(row.id, "cleanup retry deferred: active run"); continue; }
+          const present = workspacePath ? await fs.lstat(workspacePath).then(() => true, () => false) : false;
+          if (!present) {
+            if (await markArchived(row, generation)) outcome.recovered += 1;
+            continue;
+          }
+          const inspected = await inspectWorkspace(toExecutionWorkspace(row));
+          const git = inspected.git;
+          if (!inspected.statusInspectionSucceeded || !git?.headSha) { await touch(row.id, "cleanup retry deferred: git status unavailable"); continue; }
+          if (git.hasDirtyTrackedFiles || git.hasUntrackedFiles) { await touch(row.id, "cleanup retry deferred: worktree has uncommitted changes"); continue; }
+          let preserved = git.isMergedIntoBase === true;
+          if (!preserved && row.repoUrl && row.sourceIssueId) {
+            preserved = await verifyRemoteGitCommit(row.repoUrl, git.headSha,
+              createIssueGitRemoteAuthProvider(db, row.companyId, row.sourceIssueId), signal).then(() => true, () => false);
+          }
+          if (!preserved) { await touch(row.id, "cleanup retry deferred: HEAD is not merged or pushed"); continue; }
+          const cleanup = await cleanupTerminalWorkspace(row, git.headSha, generation);
+          if (cleanup.cleaned && !cleanup.skippedReopened && await markArchived(row, generation)) outcome.recovered += 1;
+        } catch (error) {
+          signal?.throwIfAborted();
+          await markTerminalCleanupFailedFenced({ workspaceId: row.id, capturedGeneration: generation,
+            cleanupReason: `${ISSUE_TERMINAL_WORKSPACE_CLEANUP_REASON} | retry failed: ${error instanceof Error ? error.message : String(error)}` })
+            .catch(() => undefined);
+          logger.warn({ err: error, executionWorkspaceId: row.id }, "cleanup_failed workspace retry failed; a later sweep retries");
+        }
+      }
+      const [oldest] = await db.select({ at: sql<string | Date | null>`min(${executionWorkspaces.updatedAt})` })
+        .from(executionWorkspaces).where(retryable);
+      outcome.nextDueAt = oldest?.at ? new Date(oldest.at).getTime() + minAgeMs : null;
+      return outcome;
     },
 
     hasTerminalWorkspaceSweepContinuation: () => terminalSweepCursor !== null || terminalSweepRescanRequested,
@@ -4979,7 +5115,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         logger.warn({ event: "execution_workspace.reopen", outcome: "rebuild_failed", executionWorkspaceId: snapshot.id,
           issueId: issue.id, companyId: issue.companyId, ...diagnostic }, "execution workspace reopen rebuild failed");
         return { ok: false, code: "rebuild_failed", diagnostic, cause: error,
-          message: restoration ? new GitCacheRestorationFailure().message : "Failed to rebuild the execution workspace" };
+          message: workspaceReopenFailureMessage(diagnostic, error, restoration) };
       };
       try { recipe = readGitCacheRestoration(snapshot); }
       catch (error) { return rebuildFailed("recipe", error, true); }
@@ -5240,7 +5376,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
                 });
               };
             },
-            skipHostProvision: trust.kind === "low_trust_review" || copyOnlyProvisioning,
+            // Reopen restores files only; the consuming run provisions where it executes.
+            skipHostProvision: true,
             beforeSourceCopy: verifyCopyIdentity,
             afterSourceCopy: freshCheckouts ? async (sourceCwd: string, targetCwd: string) => {
               await verifyCopyIdentity?.(sourceCwd, targetCwd);
@@ -5344,7 +5481,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             },
           });
           return { ok: false, code: "rebuild_failed", cause: rebuildCause, ...(rebuildDiagnostic ? { diagnostic: rebuildDiagnostic } : {}),
-            message: recipe ? new GitCacheRestorationFailure().message : "Failed to rebuild the execution workspace" };
+            message: workspaceReopenFailureMessage(rebuildDiagnostic, rebuildCause, recipe !== null) };
         }
 
         // The rebuild succeeded. Publish the row as active in one write, and clear
@@ -5433,8 +5570,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           for (const id of identities.issueIds) issueIds.add(id);
         }
       } catch {
-        return { ok: false, code: "rebuild_failed", message: freshSnapshot.metadata?.gitCacheRestoration
-          ? new GitCacheRestorationFailure().message : "Failed to rebuild the execution workspace" };
+        return { ok: false, code: "rebuild_failed", message: WORKSPACE_REBUILD_FAILED_MESSAGE };
       }
       return withWorkspaceSourceLocks(db, { companyId: freshSnapshot.companyId, projectIds: [...projectIds], issueIds: [...issueIds] }, reopenSource);
       };
@@ -5547,7 +5683,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           .where(and(eq(executionWorkspaces.id, input.id), eq(executionWorkspaces.companyId, identity.companyId)))
           .for("no key update")
           .then((rows) => rows[0] ?? null));
-        if (!fresh || isClosedExecutionWorkspaceStatus(fresh.status)) {
+        // A `cleanup_failed` row is closed but still holds its files (for example
+        // a cleanup that hit ENOSPC). Archiving it again is the retry: it raises
+        // the generation and the caller runs the fenced cleanup once more.
+        const retryingFailedCleanup = fresh?.status === "cleanup_failed";
+        if (!fresh || (isClosedExecutionWorkspaceStatus(fresh.status) && !retryingFailedCleanup)) {
           // The row is missing or already closed by a concurrent path. Do not
           // archive again.
           return null;
@@ -5572,7 +5712,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           .set({
             ...nextPatch,
             status: "archived",
-            closedAt: input.closedAt,
+            closedAt: retryingFailedCleanup ? fresh.closedAt ?? input.closedAt : input.closedAt,
             cleanupReason: null,
             metadata: archiveMetadata,
             updatedAt: new Date(),
@@ -5580,6 +5720,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           .where(and(
             eq(executionWorkspaces.id, input.id),
             eq(executionWorkspaces.companyId, fresh.companyId),
+            eq(executionWorkspaces.status, fresh.status),
             // Defense in depth: never archive a reopen-pending row even if the
             // flag appears between the read above and this write. The lifecycle
             // lock already serializes reopen and archive, so this predicate only
@@ -5945,6 +6086,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           const requestedStatus = quarantineRestoreRequestedSourceStatus(sourceBefore);
           const policy = normalizeIssueExecutionPolicy(sourceBefore.executionPolicy ?? null);
           const transition = applyIssueExecutionPolicyTransition({
+            ...(await loadStageParticipantLoads(tx as unknown as Db, lockedWorkspace.companyId, policy)),
             issue: sourceBefore,
             policy,
             previousPolicy: policy,

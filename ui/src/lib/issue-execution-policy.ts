@@ -138,6 +138,7 @@ export function buildExecutionPolicy(input: {
       type: "review" as const,
       approvalsNeeded: 1 as const,
       participants: reviewParticipants,
+      ...(existingReviewStage?.requireReviewedSha ? { requireReviewedSha: true } : {}),
     });
   }
 
@@ -149,6 +150,9 @@ export function buildExecutionPolicy(input: {
       type: "approval" as const,
       approvalsNeeded: 1 as const,
       participants: approvalParticipants,
+      ...(existingApprovalStage?.boardDecisionRef
+        ? { boardDecisionRef: existingApprovalStage.boardDecisionRef }
+        : {}),
     });
   }
 

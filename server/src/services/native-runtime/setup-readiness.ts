@@ -2,7 +2,12 @@ import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
-import { CODEX_CHATGPT_MODEL_REJECTION_RE, codexChatGptRetirementHint } from "@paperclipai/adapter-codex-local";
+import {
+  CODEX_CHATGPT_MODEL_REJECTION_RE,
+  codexChatGptRetirementHint,
+  isCodexCyberAccessProgram,
+  type CodexCyberAccessProgram,
+} from "@paperclipai/adapter-codex-local";
 import { copyBackCodexAuth } from "@paperclipai/adapter-codex-local/server";
 import type { AdapterEnvironmentTestContext, AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE } from "@paperclipai/shared";
@@ -90,6 +95,7 @@ async function probeRemoteNativeCodex(options: {
   context: AdapterEnvironmentTestContext;
   model: string | null;
   reasoningEffort?: string;
+  cyberAccessProgram?: CodexCyberAccessProgram;
   environment: Record<string, string>;
   sourceCodexHome: string;
   credentialRefreshAuthPath?: string;
@@ -140,6 +146,7 @@ async function probeRemoteNativeCodex(options: {
     let signalSpawned!: () => void;
     const spawned = new Promise<void>(resolve => { signalSpawned = resolve; });
     return { runtimeDirectory: runtimeDirectory, provider: "codex", model: options.model, reasoningEffort: options.reasoningEffort,
+      ...(options.cyberAccessProgram ? { cyberAccessProgram: options.cyberAccessProgram } : {}),
       workingDirectory: remoteWorkspace, environment, timeoutMs: options.timeoutMs,
       transportOptions: {
         externallySandboxed: target.transport === "sandbox",
@@ -216,6 +223,9 @@ export async function testNativeRunnerAuthentication(context: AdapterEnvironment
   delete environment[configKey];
   let sourceCodexHome: string | null | undefined;
   const effort = context.config.modelReasoningEffort ?? context.config.reasoningEffort ?? context.config.effort;
+  const cyberAccessProgram = isCodexCyberAccessProgram(context.config.cyberAccessProgram)
+    ? context.config.cyberAccessProgram
+    : undefined;
   const timeoutMs = remote ? 90_000 : 45_000;
   let runtimeDirectory: string | undefined;
   let sourceAuthJson: string | undefined;
@@ -247,7 +257,8 @@ export async function testNativeRunnerAuthentication(context: AdapterEnvironment
     let receipt: Awaited<ReturnType<typeof probeNativeRunnerEnvironment>>;
     if (context.executionTarget?.kind === "remote") {
       receipt = await probeRemoteNativeCodex({ context, model, environment, sourceCodexHome: sourceCodexHome ?? "", credentialRefreshAuthPath, sourceAuthJson, timeoutMs,
-        ...(typeof effort === "string" && effort ? { reasoningEffort: effort } : {}) });
+        ...(typeof effort === "string" && effort ? { reasoningEffort: effort } : {}),
+        ...(cyberAccessProgram ? { cyberAccessProgram } : {}) });
     } else {
       const runnerBinary = resolvePaperclipRunnerBinary();
       runtimeDirectory = await realpath(await mkdtemp(join(tmpdir(), "paperclip-native-setup-")));
@@ -255,6 +266,7 @@ export async function testNativeRunnerAuthentication(context: AdapterEnvironment
         const probeSourceCodexHome = await prepareProbeCodexSource(runtimeDirectory!, sourceCodexHome ?? "", sourceAuthJson);
         return { runtimeDirectory: runtimeDirectory!, provider, model, environment, timeoutMs,
           ...(provider === "codex" && typeof effort === "string" && effort ? { reasoningEffort: effort } : {}),
+          ...(provider === "codex" && cyberAccessProgram ? { cyberAccessProgram } : {}),
           onCleanupConfirmed: async () => { await rm(runtimeDirectory!, { recursive: true, force: true }); },
           transportOptions: { runnerBinary, sourceCodexHome: probeSourceCodexHome, externallySandboxed: false },
           ...(credentialRefreshAuthPath ? { onCodexCredentialRefresh: async (filename: string) => {

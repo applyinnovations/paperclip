@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { grantTaskAssignment } from "../../__tests__/helpers/task-assignment.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issues } from "@paperclipai/db";
@@ -70,6 +71,7 @@ describe("native Studio test authorization", () => {
 
   it("still creates ordinary tasks for a standard run", async () => {
     const fixture = await server.fixture({ disableWakeOnDemand: true });
+    await grantTaskAssignment(server.db, fixture.companyId, fixture.agentId);
     await fixture.authority.execute({ tool: "create_task", callId: randomUUID(), arguments: {
       title: "Normal child task", idempotencyKey: "standard-create", assigneeActorId: fixture.agentId,
     } });

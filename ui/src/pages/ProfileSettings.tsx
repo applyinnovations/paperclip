@@ -7,6 +7,7 @@ import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { assetsApi } from "@/api/assets";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
+import { healthApi } from "@/api/health";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -17,6 +18,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { describeError } from "@/api/errors";
+import { OidcSignIn } from "@/components/OidcSignIn";
 
 function deriveInitials(name: string) {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -43,6 +45,13 @@ export function ProfileSettings() {
   const isWaitingForSession =
     sessionQuery.isLoading || !isQueryViewSettled(sessionView.kind);
   usePageContentReady(!isWaitingForSession);
+  // Linking confirms a local password, which OIDC-only instances refuse.
+  const healthQuery = useQuery({
+    queryKey: queryKeys.health,
+    queryFn: () => healthApi.get(),
+    retry: false,
+  });
+  const passwordLoginDisabled = healthQuery.data?.passwordLoginDisabled === true;
   const name = nameDraft ?? sessionQuery.data?.user.name ?? "";
   const image = imageDraft ?? sessionQuery.data?.user.image ?? "";
 
@@ -180,6 +189,7 @@ export function ProfileSettings() {
       ) : null}
 
       <section className="min-w-0 max-w-full space-y-8">
+        {passwordLoginDisabled ? null : <OidcSignIn link />}
         <Card className="block relative min-w-0 max-w-full overflow-hidden rounded-(--rad-28) border-border/70">
           <div className="absolute inset-x-0 top-0 h-32 bg-(image:--gradient-extract-26)" />
           <div className="absolute inset-0 bg-(image:--gradient-extract-7)" />

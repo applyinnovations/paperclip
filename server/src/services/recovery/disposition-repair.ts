@@ -10,9 +10,15 @@ import {
   issueThreadInteractions,
   issueWorkProducts,
   issues,
+  routines,
 } from "@paperclipai/db";
 import { parseIssueExecutionState } from "../issue-execution-policy.js";
 import { visibleIssueCondition } from "../issue-visibility.js";
+import {
+  parsedUnblockWakeTarget,
+  resolveUnblockWakeTarget,
+  unblockWakeTargetDurableReason,
+} from "../unblock-wake-target.js";
 
 const ACTIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
 const ACTIVE_WAKEUP_STATUSES = ["queued", "deferred_issue_execution", "claimed"] as const;
@@ -40,7 +46,7 @@ type DispositionRepairIssue = Pick<
   | "executionPolicy"
   | "executionState"
   | "monitorNextCheckAt"
->;
+> & Partial<Pick<typeof issues.$inferSelect, "unblockDescriptor">>;
 
 export const dispositionRepairIssueFields = {
   id: issues.id,
@@ -51,6 +57,7 @@ export const dispositionRepairIssueFields = {
   executionPolicy: issues.executionPolicy,
   executionState: issues.executionState,
   monitorNextCheckAt: issues.monitorNextCheckAt,
+  unblockDescriptor: issues.unblockDescriptor,
 };
 
 export type DispositionRepairSourceState = {
@@ -102,12 +109,16 @@ export type DurableWaitingFacts = {
   hasBlocker: boolean;
   hasPendingInteraction: boolean;
   hasPendingApproval: boolean;
+  /** Present when the descriptor names a routine: whether it is active in the issue's company. */
+  hasActiveWakeRoutine?: boolean;
 };
 
 export type ActiveRecoveryReadinessTarget = {
   actionId: string;
   companyId: string;
   issueId: string;
+  /** The routine the issue's unblock descriptor hands off to (see `unblockWakeRoutineId`). */
+  wakeRoutineId?: string | null;
 };
 
 export type ActiveRecoveryReadinessFacts = DurableWaitingFacts & {
@@ -115,6 +126,26 @@ export type ActiveRecoveryReadinessFacts = DurableWaitingFacts & {
   hasOpenChild: boolean;
   hasNewSourcePath: boolean;
 };
+
+/**
+ * A blocked issue whose `unblockDescriptor` names a GitHub issue/PR, an active
+ * routine, or a future monitor is waiting on that target, not on nothing.
+ */
+function unblockWakeTargetReason(issue: DispositionRepairIssue, facts: DurableWaitingFacts) {
+  if (issue.status !== "blocked") return null;
+  const resolved = resolveUnblockWakeTarget(issue);
+  const target = resolved?.target.kind === "routine" && !facts.hasActiveWakeRoutine
+    ? parsedUnblockWakeTarget(issue)?.target
+    : resolved?.target;
+  return target ? unblockWakeTargetDurableReason(target.kind) : null;
+}
+
+/** The routine a blocked issue's descriptor hands off to, when it names one. */
+export function unblockWakeRoutineId(issue: DispositionRepairIssue) {
+  if (issue.status !== "blocked") return null;
+  const target = resolveUnblockWakeTarget(issue)?.target;
+  return target?.kind === "routine" ? target.routineId : null;
+}
 
 function dispositionRepairDurablePathReason(issue: DispositionRepairIssue, facts: DurableWaitingFacts) {
   return issue.assigneeUserId
@@ -129,7 +160,7 @@ function dispositionRepairDurablePathReason(issue: DispositionRepairIssue, facts
             ? "interaction"
             : facts.hasPendingApproval
               ? "approval"
-              : null;
+              : unblockWakeTargetReason(issue, facts);
 }
 
 export function resolveDispositionRepairDurableWaitingState(
@@ -150,14 +181,16 @@ export async function readActiveRecoveryReadinessBatch(
   const actionIds = targets.map((target) => target.actionId);
   const companyIds = targets.map((target) => target.companyId);
   const issueIds = targets.map((target) => target.issueId);
+  const wakeRoutineIds = targets.map((target) => target.wakeRoutineId ?? null);
 
   const rows = await db.execute<ActiveRecoveryReadinessFacts>(sql`with targets as (
     select *
     from unnest(
       ${sql.param(actionIds)}::uuid[],
       ${sql.param(companyIds)}::uuid[],
-      ${sql.param(issueIds)}::uuid[]
-    ) as t(action_id, company_id, issue_id)
+      ${sql.param(issueIds)}::uuid[],
+      ${sql.param(wakeRoutineIds)}::uuid[]
+    ) as t(action_id, company_id, issue_id, wake_routine_id)
   ),
   null_issue_active_wakes as materialized (
     select
@@ -197,6 +230,15 @@ export async function readActiveRecoveryReadinessBatch(
         and ${issueApprovals.issueId} = target.issue_id
         and ${approvals.status} in ('pending', 'revision_requested')
     ) as "hasPendingApproval",
+    (
+      target.wake_routine_id is not null
+      and exists (
+        select 1 from ${routines}
+        where ${routines.companyId} = target.company_id
+          and ${routines.id} = target.wake_routine_id
+          and ${routines.status} = 'active'
+      )
+    ) as "hasActiveWakeRoutine",
     exists (
       select 1 from ${issues}
       where ${issues.companyId} = target.company_id
@@ -234,6 +276,43 @@ export async function readActiveRecoveryReadinessBatch(
   return byActionId;
 }
 
+/** Current wait facts for recovery resolution, without collecting retry fingerprints. */
+export async function readDispositionRepairDurableWaitingState(
+  db: Db,
+  input: { issue: DispositionRepairIssue },
+): Promise<Pick<DispositionRepairSourceState, "hasDurableWaitingPath" | "durablePathReason">> {
+  const issue = input.issue;
+  const wakeRoutineId = unblockWakeRoutineId(issue);
+  const [facts] = await db.execute<DurableWaitingFacts>(sql`select
+    exists (select 1 from ${issueRelations}
+      inner join ${issues} on ${issues.companyId} = ${issueRelations.companyId}
+        and ${issues.id} = ${issueRelations.issueId}
+      where ${issueRelations.companyId} = ${issue.companyId}
+        and ${issueRelations.relatedIssueId} = ${issue.id}
+        and ${issueRelations.type} = 'blocks'
+        and ${issues.status} not in ('done', 'cancelled')
+        and ${issues.hiddenAt} is null) as "hasBlocker",
+    exists (select 1 from ${issueThreadInteractions}
+      where ${issueThreadInteractions.companyId} = ${issue.companyId}
+        and ${issueThreadInteractions.issueId} = ${issue.id}
+        and ${issueThreadInteractions.status} = 'pending') as "hasPendingInteraction",
+    exists (select 1 from ${issueApprovals}
+      inner join ${approvals} on ${issueApprovals.approvalId} = ${approvals.id}
+        and ${issueApprovals.companyId} = ${approvals.companyId}
+      where ${issueApprovals.companyId} = ${issue.companyId}
+        and ${approvals.companyId} = ${issue.companyId}
+        and ${issueApprovals.issueId} = ${issue.id}
+        and ${approvals.status} in ('pending', 'revision_requested')) as "hasPendingApproval",
+    ${wakeRoutineId
+      ? sql`exists (select 1 from ${routines}
+          where ${routines.companyId} = ${issue.companyId}
+            and ${routines.id} = ${wakeRoutineId}
+            and ${routines.status} = 'active')`
+      : sql`false`} as "hasActiveWakeRoutine"`);
+  const durablePathReason = dispositionRepairDurablePathReason(issue, facts!);
+  return { hasDurableWaitingPath: durablePathReason !== null, durablePathReason };
+}
+
 export async function collectDispositionRepairSourceState(
   db: Db,
   input: {
@@ -243,7 +322,8 @@ export async function collectDispositionRepairSourceState(
   },
 ): Promise<DispositionRepairSourceState> {
   const issue = input.issue;
-  const [blockers, children, interactions, linkedApprovals, workProducts, activeRuns, queuedWakes] =
+  const wakeRoutineId = unblockWakeRoutineId(issue);
+  const [blockers, children, interactions, linkedApprovals, workProducts, activeRuns, queuedWakes, wakeRoutines] =
     await Promise.all([
       db
         .select({ id: issues.id, status: issues.status, assigneeAgentId: issues.assigneeAgentId })
@@ -345,12 +425,19 @@ export async function collectDispositionRepairSourceState(
               : sql`true`,
           ),
         ),
+      wakeRoutineId
+        ? db
+          .select({ id: routines.id, status: routines.status })
+          .from(routines)
+          .where(and(eq(routines.companyId, issue.companyId), eq(routines.id, wakeRoutineId)))
+        : Promise.resolve([] as Array<{ id: string; status: string }>),
     ]);
 
   const durablePathReason = dispositionRepairDurablePathReason(issue, {
     hasBlocker: blockers.length > 0,
     hasPendingInteraction: interactions.some((row) => row.status === "pending"),
     hasPendingApproval: linkedApprovals.some((row) => row.status === "pending" || row.status === "revision_requested"),
+    hasActiveWakeRoutine: wakeRoutines.some((row) => row.status === "active"),
   });
 
   const durableState = {

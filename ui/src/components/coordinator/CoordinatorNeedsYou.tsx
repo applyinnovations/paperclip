@@ -7,7 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as R
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight, ChevronDown, FileText, Image as ImageIcon, Loader2, X } from "lucide-react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
-import { attentionCardType, type AttentionCloseMode, type AttentionItem, type AttentionPersonalView, type DecisionHistoryItem } from "@paperclipai/shared";
+import { attentionCardType, type Approval, type AttentionCloseMode, type AttentionItem, type AttentionPersonalView, type DecisionHistoryItem } from "@paperclipai/shared";
 import { useOptionalToastActions } from "@/context/ToastContext";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
@@ -35,6 +35,7 @@ import { AttentionInteractionResolver } from "@/components/AttentionInteractionR
 import { ApprovalResolver, JoinRequestResolver } from "@/components/AttentionQueueRow";
 import { AttentionObligationEvidence } from "@/components/AttentionObligationEvidence";
 import { DecisionHistoryPanel } from "@/components/DecisionHistoryPanel";
+import { ExecutionStageApprovalCard } from "@/components/ExecutionStageApprovalCard";
 import { DecisionResolver } from "@/components/DecisionResolver";
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { useSidePanelTabs } from "@/components/side-panel";
@@ -660,6 +661,10 @@ export function CoordinatorNeedsYou() {
     const interaction = item.sourceKind === "issue_thread_interaction" && isInlineResolvable(item) && issueId;
     const decision = item.sourceKind === "decision" && isInlineResolvable(item);
     const stalledReview = item.sourceKind === "review" && item.subject.kind === "issue" && isInlineResolvable(item) && item.subject.metadata?.reviewAttentionState === "stalled";
+    const executionStageApproval = item.sourceKind === "review" && item.subject.kind === "issue" && isInlineResolvable(item)
+      && item.subject.metadata?.executionStageApproval && typeof item.subject.metadata.executionStageApproval === "object"
+      ? (item.subject.metadata.executionStageApproval as Approval)
+      : null;
     const failedRun = item.sourceKind === "failed_run" && isInlineResolvable(item);
     const budget = item.sourceKind === "budget_alert" && isInlineResolvable(item);
     // PAP-775 (UX1): approvals and join requests are answered on the card.
@@ -765,6 +770,7 @@ export function CoordinatorNeedsYou() {
         onResolved(item, selectedCompanyId);
       }} />
         : decision ? <DecisionResolver companyId={selectedCompanyId!} decisionId={item.subject.id} originIssue={item.relatedIssue} agentMap={agentMap} leading={strictMaskTaskLink} onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={(err) => onResolveFailed(item, selectedCompanyId, err)} onResolved={() => onResolved(item, selectedCompanyId)} />
+        : executionStageApproval ? <ExecutionStageApprovalCard approval={executionStageApproval} agents={agentQuery.data} embedded onResolved={refetchAll} />
         : stalledReview ? <><div className="space-y-1.5"><h2>Choose how this task continues</h2><p className="text-sm text-muted-foreground">This task is still in review with no active reviewer or continuation. Return it to work, request changes, or mark the task done.</p></div><BlockedTaskCardBody item={item} companyId={selectedCompanyId!} agentMap={agentMap} userLabelMap={userLabelMap} leading={taskLink} footerContext={footerContext} onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={() => onResolveFailed(item, selectedCompanyId)} onResolved={() => { if (finishOptimisticResolve(item, selectedCompanyId)) refetchAll(); }} /></>
         : failedRun ? <>{heading}<FailedRunActions item={item} companyId={selectedCompanyId!} leading={taskLink} footerContext={footerContext} presentation="card" onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={() => onResolveFailed(item, selectedCompanyId)} onResolved={() => { if (finishOptimisticResolve(item, selectedCompanyId)) refetchAll(); }} /></>
         : budget ? <>{heading}<BudgetAlertActions item={item} companyId={selectedCompanyId!} leading={taskLink} footerContext={footerContext} presentation="card" onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={() => onResolveFailed(item, selectedCompanyId)} onResolved={() => { if (finishOptimisticResolve(item, selectedCompanyId)) refetchAll(); }} /></>

@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  closeTestDatabase,
   createDb,
   getEmbeddedPostgresTestSupport,
   projects,
@@ -104,8 +105,7 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
     await appShutdown?.();
-    await db?.$client.end();
-    await temporary?.cleanup();
+    await closeTestDatabase(db, temporary);
     if (tempHomeDir) {
       await rm(tempHomeDir, { recursive: true, force: true }).catch(() => {});
     }

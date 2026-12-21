@@ -16,6 +16,11 @@ import {
   type NoticeMetadataRow,
   type NoticeMetadataSection,
 } from "./notice-format.js";
+import {
+  formatUnreachableExecutionStage,
+  type UnreachableExecutionStage,
+} from "../issue-execution-policy.js";
+import { buildUnavailableOwnerNextAction } from "./paused-owner-delegate.js";
 
 /** The saved version is unchanged by a failed restore; the run names the failed step. */
 export const REMOTE_WORKSPACE_RESTORE_NEXT_ACTION =
@@ -94,6 +99,7 @@ const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string
   remote_workspace_restore_failed: { title: "Saved workspace could not be restored", nextAction: REMOTE_WORKSPACE_RESTORE_NEXT_ACTION },
   plugin_worker_unavailable: { title: "Environment plugin was not running", nextAction: "The plugin that starts this agent's sandbox was not running, so no agent work started. Press Retry once it is running again." },
   plugin_runner_task_cleanup_pending: { title: "Previous sandbox cleanup was still finishing", nextAction: "The previous sandbox for this task was still finishing cleanup, so no agent work started. Paperclip tries again automatically." },
+  run_mcp_unavailable: { title: "Run MCP server was unavailable at run start", nextAction: "Paperclip retried automatically, but a run MCP server this agent uses still could not be reached, so no agent work started. The run error names the server and reason: for unreachable or timeout, check that the server is Ready; for api_url_unconfigured or run_token_unavailable, set PAPERCLIP_API_URL or the agent JWT secret. Then press Retry." },
   workspace_storage_pending: { title: "Project storage was still being prepared", nextAction: "The project's workspace storage was not ready yet, so no agent work started. Press Retry once the project's storage is ready." },
   workspace_storage_incomplete: { title: "Workspace storage operation did not finish", nextAction: "Preparing the task's workspace storage did not finish, so no agent work started. Press Retry to try the same workspace again." },
   workspace_runtime_updating: { title: "Agent computer was still updating", nextAction: "The agent computer was applying an update and did not accept new work, so no agent work started. Paperclip waited up to an hour for the update. Press Retry once the computer has finished updating." },
@@ -107,12 +113,21 @@ const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string
   workspace_git_scan_cancelled: { title: "Workspace scan was cancelled", nextAction: "Preparing the task's files was stopped, so no agent work started. Press Retry to start it again." },
 };
 
+const PRE_START_FAILURE_CODES = new Set(["setup_failed", "workspace_validation_failed"]);
+
 const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
   runner_revision_mismatch: {
     title: "Remote Runner is out of date",
     body: "The remote Runner does not match this Paperclip version, which is expected for a few minutes while a release updates the Runner. "
       + "Paperclip retried before the agent started, but the Runner was still not updated.",
     nextAction: "Check that the remote Runner received the update for this release, then retry the task.",
+    tone: "danger",
+  },
+  native_interaction_self_approval: {
+    title: "Agent cannot use its own approval",
+    body: "The agent was woken with a confirmation it accepted itself, and an agent may not act on its own approval, "
+      + "so the agent was not started. Running it again with the same wake is refused again.",
+    nextAction: "Ask the agent that requested the confirmation (or a person) to continue, or reassign the task, then retry it.",
     tone: "danger",
   },
   binding_not_allowed: {
@@ -460,7 +475,31 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
   };
 }
 
-export function buildExecutionReviewParticipantRecoveryNoticeSeed(): StrandedRecoveryNoticeSeed {
+// When the pending review can never finish because a stage after the active
+// one has no participant besides the executor, retrying or repairing the
+// reviewer does nothing: name the stage and the policy fix instead.
+function buildUnreachableExecutionStageNoticeSeed(deadlock: UnreachableExecutionStage): StrandedRecoveryNoticeSeed {
+  const stageName = `stage ${deadlock.stageIndex + 1} (${deadlock.stageType})`;
+  const cause = deadlock.reason === "no_participants"
+    ? `execution ${stageName} has no participants`
+    : "the executor is the only participant of execution " + stageName;
+  return {
+    body:
+      `Paperclip cannot finish this review because ${cause}. ${formatUnreachableExecutionStage(deadlock)} ` +
+      "Retrying the reviewer will not help: every approval fails until the policy changes. Moving it to `blocked` " +
+      "so the board can fix the policy.",
+    title: "Review can never complete",
+    tone: "danger",
+    nextAction:
+      `Board operator: add a participant other than the executor to ${stageName} of the execution policy, ` +
+      "or reassign the executor, then return the issue to review. Otherwise record an intentional resolution.",
+  };
+}
+
+export function buildExecutionReviewParticipantRecoveryNoticeSeed(input?: {
+  deadlock?: UnreachableExecutionStage | null;
+}): StrandedRecoveryNoticeSeed {
+  if (input?.deadlock) return buildUnreachableExecutionStageNoticeSeed(input.deadlock);
   return {
     body:
       "The reviewer for this task did not finish the review, even after Paperclip asked again. " +
@@ -470,7 +509,31 @@ export function buildExecutionReviewParticipantRecoveryNoticeSeed(): StrandedRec
   };
 }
 
-export function buildExecutionReviewParticipantUnavailableNoticeSeed(): StrandedRecoveryNoticeSeed {
+export function buildExecutionReviewParticipantUnavailableNoticeSeed(input?: {
+  deadlock?: UnreachableExecutionStage | null;
+  owner?: {
+    name: string | null;
+    status: string | null;
+    pauseReason: string | null;
+  } | null;
+  delegateName?: string | null;
+}): StrandedRecoveryNoticeSeed {
+  if (input?.deadlock) return buildUnreachableExecutionStageNoticeSeed(input.deadlock);
+  if (input?.owner) {
+    const nextAction = buildUnavailableOwnerNextAction({
+      ownerName: input.owner.name,
+      ownerStatus: input.owner.status,
+      ownerPauseReason: input.owner.pauseReason,
+      delegateName: input.delegateName ?? null,
+      isReview: true,
+    });
+    return {
+      body: nextAction,
+      title: "Review recovery stalled",
+      tone: "danger",
+      nextAction,
+    };
+  }
   return {
     body:
       "The reviewer for this task cannot take work right now, so the review could not continue. " +
@@ -490,7 +553,9 @@ export function buildStrandedRecoveryEscalationNotice(input: {
   recoveryActionId: string;
   continuesAutomatically?: boolean;
   retryOffered?: boolean;
+  preferSeedOverRunError?: boolean;
   recoveryOwner: { id: string; name: string | null } | null | undefined;
+  delegate?: { id: string; name: string | null } | null;
   sourceRun: {
     id: string;
     agentId?: string | null;
@@ -499,22 +564,34 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     errorSummary?: string | null;
   } | null | undefined;
 }): StrandedRecoveryEscalationNotice {
-  const scanNotice = WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
+  const preferSeed = input.preferSeedOverRunError === true && Boolean(input.seed);
+  const scanNotice = preferSeed ? undefined : WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
   const retriesItself = TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && input.continuesAutomatically === true;
   const workspaceScan = scanNotice && TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && !retriesItself
     ? { ...scanNotice, nextAction: scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }
     : scanNotice;
-  const seed = workspaceScan ? {
-    ...workspaceScan,
-    body: retriesItself
-      ? `Paperclip could not prepare the workspace before the agent started. ${workspaceScan.nextAction}`
-      : `Paperclip could not prepare the workspace before the agent started. Automatic recovery could not continue. ${workspaceScan.nextAction}`,
-    tone: "danger" as const,
-  } : SETUP_FAILURE_NOTICES[input.sourceRun?.errorCode ?? ""] ?? input.seed;
+  const seed = preferSeed
+    ? input.seed
+    : workspaceScan ? {
+      ...workspaceScan,
+      body: retriesItself
+        ? `Paperclip could not prepare the workspace before the agent started. ${workspaceScan.nextAction}`
+        : `Paperclip could not prepare the workspace before the agent started. Automatic recovery could not continue. ${workspaceScan.nextAction}`,
+      tone: "danger" as const,
+    } : SETUP_FAILURE_NOTICES[input.sourceRun?.errorCode ?? ""] ?? input.seed;
   const fallbackBody = input.fallbackBody?.trim();
   const honest = (text: string) => input.retryOffered === false ? withoutRetryInstruction(text) : text;
-  const body = honest(seed?.body ?? (fallbackBody || DEFAULT_STRANDED_RECOVERY_NOTICE_BODY));
+  const baseBody = seed?.body ?? (fallbackBody || DEFAULT_STRANDED_RECOVERY_NOTICE_BODY);
+  // APP-3029: a run that failed before the agent started carries its cause and
+  // remediation in its error. Put it in the body so the block explains itself.
+  const preStartFailure = !preferSeed && !workspaceScan && !SETUP_FAILURE_NOTICES[input.sourceRun?.errorCode ?? ""]
+    && PRE_START_FAILURE_CODES.has(input.sourceRun?.errorCode?.trim() ?? "")
+    ? input.sourceRun?.errorSummary?.trim() : null;
+  const body = honest(preStartFailure
+    ? `${baseBody}\n\nThe latest run failed before the agent started: ${preStartFailure}`
+    : baseBody);
   const title =
+    (preferSeed ? seed?.title : undefined) ??
     STRANDED_RECOVERY_NOTICE_TITLES_BY_RUN_ERROR_CODE[input.sourceRun?.errorCode?.trim() ?? ""] ??
     seed?.title ??
     STRANDED_RECOVERY_NOTICE_TITLES_BY_CAUSE[input.recoveryCause ?? ""] ??
@@ -529,6 +606,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
           // A pre-dispatch provider outage needs no board decision, only Retry.
           input.recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE ? "Retry when ready" : "Waiting for you",
         ),
+    ...(input.delegate ? [agentLinkRow("Delegate", input.delegate)] : []),
     keyValueRow(
       "Next action",
       honest(seed?.nextAction ?? (input.recoveryOwner
@@ -557,7 +635,8 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     metadata: {
       version: 1,
       recoveryResponsibility: input.recoveryCause === "configuration_incomplete" ||
-        ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed"].includes(input.sourceRun?.errorCode ?? "")
+        ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed",
+          "native_interaction_self_approval"].includes(input.sourceRun?.errorCode ?? "")
         ? "user" : "system",
       sourceRunId: input.sourceRun?.id ?? null,
       sections,

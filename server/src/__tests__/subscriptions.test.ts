@@ -6,9 +6,10 @@ import { createDb, databaseStatementCount, companies, agents, authUsers, company
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { monthlySubscriptionCents, subscriptionPlan, subscriptionPriceSchema } from "@paperclipai/shared";
 import { subscriptionService, type SubscriptionActor, type SubscriptionConnection } from "../services/subscriptions.js";
+import { aiConnectionService } from "../services/ai-connections.js";
 import { subscriptionCostReport } from "../services/subscription-report.js";
 import { refreshSubscriptionConnection } from "../services/subscription-refresh.js";
-import { subscriptionCredentialIdentity, probeSubscriptionIdentity } from "../services/subscription-identity.js";
+import { subscriptionCredentialIdentity, probeSubscriptionIdentity, subscriptionIdentityKey } from "../services/subscription-identity.js";
 import { costService } from "../services/costs.js";
 import { financeService } from "../services/finance.js";
 import { toolAccessService } from "../services/tool-access.js";
@@ -27,9 +28,14 @@ const token = (workspace = "workspace", seat = "alice", plan = "plus", generatio
 } });
 const fixtureRequest = (body: unknown) => vi.fn<typeof fetch>().mockImplementation(async () => Response.json(body));
 const usage = (plan = "plus") => ({ plan_type: plan, rate_limit: { primary_window: { used_percent: 1, reset_at: 1800000000, limit_window_seconds: 18000 } } });
-async function verifiedConnection(input: SubscriptionConnection) {
-  const observed = await probeSubscriptionIdentity(input.companyId, input.provider, input.credential, fixtureRequest(usage()));
-  return subscriptionService(db).register(input, observed);
+// Simulate existing, independently confirmed billing records. New quota
+// readings and editable login data never provide this proof.
+async function verifiedConnection(input: SubscriptionConnection, seat = "existing-seat", plan: string | null = "plus") {
+  return subscriptionService(db).register(input, {
+    ...subscriptionCredentialIdentity(input.companyId, input.provider, input.credential),
+    accountKey: subscriptionIdentityKey(input.companyId, input.provider, ["confirmed", seat]),
+    verified: true, plan,
+  });
 }
 
 beforeAll(async () => { database = await startEmbeddedPostgresTestDatabase("paperclip-subscriptions-"); db = createDb(database.connectionString); }, 90000);
@@ -60,22 +66,79 @@ async function event(companyId: string, subscriptionId: string | null, billingTy
   return agentId;
 }
 
+describe("subscription activity for quota coverage", () => {
+  it("uses only recent owner receipts for the exact connection and grant", async () => {
+    const companyId = await company();
+    const shared = await connection(companyId, token(), "openai", null);
+    const personal = await connection(companyId);
+    const subscriptionId = await verifiedConnection(shared);
+    expect(await verifiedConnection(personal)).toBe(subscriptionId);
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: owner.userId });
+    await db.update(toolConnections).set({
+      config: { ai: { provider: "openai", method: "subscription" }, aiIsolatedSubscription: true },
+      healthStatus: "ok",
+    }).where(eq(toolConnections.companyId, companyId));
+    await db.update(connectionGrants).set({
+      createdByUserId: owner.userId, createdAt: new Date(Date.now() - 48 * 3_600_000),
+    }).where(eq(connectionGrants.companyId, companyId));
+    const member = { companyId, grantId: shared.grantId, subjectType: "user" as const, subjectId: owner.userId };
+    await db.insert(connectionGrantMembers).values(member);
+    const [agent] = await db.insert(agents).values({ companyId, name: "Worker", role: "engineer", adapterType: "codex_local" }).returning();
+    async function run(user: string, grantId = shared.grantId, connectionId = shared.connectionId) {
+      const [row] = await db.insert(heartbeatRuns).values({
+        companyId, agentId: agent.id, responsibleUserId: user,
+        contextSnapshot: { aiConnection: { grantId, connectionId, subscriptionId, provider: "openai" } },
+      }).returning();
+      return row.id;
+    }
+    const valid = await run(owner.userId);
+    const at = Date.now() - 60_000;
+    const receipt = {
+      companyId, agentId: agent.id, heartbeatRunId: valid, subscriptionId, inputTokens: 1, costCents: 0,
+      provider: "openai", model: "fixture", biller: "openai", billingType: "subscription_included", occurredAt: new Date(at + 1000),
+    };
+    const read = async (connectionId: string) =>
+      (await aiConnectionService(db).listUsageTargets()).find(t => t.connectionId === connectionId)?.lastActivitySeconds;
+    await db.insert(costEvents).values([
+      { ...receipt, occurredAt: new Date(at - 24 * 3_600_000) }, { ...receipt, occurredAt: new Date(at + 3_600_000) },
+      { ...receipt, inputTokens: 0 }, { ...receipt, billingType: "metered_api" }, { ...receipt, provider: "google" },
+      { ...receipt, responsibleUserId: other.userId }, { ...receipt, heartbeatRunId: await run(other.userId) },
+      { ...receipt, heartbeatRunId: await run(owner.userId, personal.grantId) },
+      { ...receipt, heartbeatRunId: await run(owner.userId, shared.grantId, personal.connectionId) },
+      { ...receipt, subscriptionId: null }, { ...receipt, companyId: await company() },
+    ]);
+    expect(await read(shared.connectionId)).toBeNull();
+    await db.insert(costEvents).values([
+      { ...receipt, occurredAt: new Date(at - 1000) },
+      { ...receipt, occurredAt: new Date(at), inputTokens: 0, cachedInputTokens: 4 },
+    ]);
+    expect(await read(shared.connectionId)).toBe(at / 1000);
+    expect(await read(personal.connectionId)).toBeNull();
+    await db.insert(costEvents).values({
+      ...receipt, billingType: "subscription_overage", inputTokens: 0, outputTokens: 1,
+      heartbeatRunId: await run(owner.userId, personal.grantId, personal.connectionId),
+    });
+    expect(await read(personal.connectionId)).toBe((at + 1000) / 1000);
+    expect(await read(shared.connectionId)).toBe(at / 1000);
+    await db.insert(connectionGrantMembers).values({ ...member, subjectId: other.userId });
+    expect(await read(shared.connectionId)).toBeNull();
+    await db.delete(connectionGrantMembers).where(eq(connectionGrantMembers.grantId, shared.grantId));
+    expect(await read(shared.connectionId)).toBeNull();
+    await db.delete(companyMemberships).where(eq(companyMemberships.companyId, companyId));
+    expect(await read(personal.connectionId)).toBeNull();
+  });
+});
+
 describe("subscription identity and price rules", () => {
-  it("requires provider authentication, a seat and a workspace, and never persists a credential or email", async () => {
-    const observed = (companyId: string, credential: string) => probeSubscriptionIdentity(companyId, "openai", credential, fixtureRequest(usage()));
-    const a = await observed("company", token());
-    expect(a.verified).toBe(true);
-    expect(a.accountKey).toBe((await observed("company", token("workspace", "alice", "plus", "2"))).accountKey);
-    expect(a.accountKey).not.toBe((await observed("company", token("workspace", "bob"))).accountKey);
-    expect(a.accountKey).not.toBe((await observed("other-company", token())).accountKey);
-    expect(JSON.stringify(a)).not.toMatch(/workspace|alice|access-1|signature/);
-    expect(subscriptionCredentialIdentity("company", "openai", token()).verified).toBe(false);
-    expect(subscriptionCredentialIdentity("company", "openai", '{"tokens":{"account_id":"workspace"}}').verified).toBe(false);
-    await expect(probeSubscriptionIdentity("company", "openai", token(), async () => new Response(null, { status: 401 }))).rejects.toThrow();
-    const opaque = JSON.parse(token()); opaque.tokens.access_token = "opaque-bearer";
-    expect((await observed("company", JSON.stringify(opaque))).verified).toBe(false);
-    const wrongWorkspace = JSON.parse(token()); wrongWorkspace.tokens.account_id = "another-workspace";
-    expect((await observed("company", JSON.stringify(wrongWorkspace))).verified).toBe(false);
+  it.each(["anthropic", "openai", "google"] as const)("does not verify a %s billing seat from local claims or contact an OAuth endpoint", async provider => {
+    const request = fixtureRequest(usage());
+    const credential = token();
+    const identity = subscriptionCredentialIdentity("company", provider, credential);
+    expect(identity.verified).toBe(false);
+    expect(identity.accountKey).not.toBe(subscriptionCredentialIdentity("other-company", provider, credential).accountKey);
+    expect(JSON.stringify(identity)).not.toMatch(/workspace|alice|signature/);
+    await expect(probeSubscriptionIdentity("company", provider, credential, request)).rejects.toThrow("unavailable");
+    expect(request).not.toHaveBeenCalled();
   });
   it("keeps ambiguous tiers unknown and uses exact monthly equivalents", () => {
     expect(subscriptionPlan("openai", "pro")).toBeNull();
@@ -86,15 +149,6 @@ describe("subscription identity and price rules", () => {
     expect(monthlySubscriptionCents("1", "year")).toBe("0.0833333");
     expect(monthlySubscriptionCents("0", "month")).toBe("0.0000000");
     expect(subscriptionPriceSchema.safeParse({ expectedRevision: 0, plan: "Max", amountCents: "-1", currency: "USD", cadence: "month", status: "active" }).success).toBe(false);
-  });
-  it("uses a Claude account and organization profile, never infers a Max tier from token usage", async () => {
-    const request = fixtureRequest({ account: { uuid: "person" }, organization: { uuid: "org", organization_type: "claude_max", rate_limit_tier: "default_claude_max_20x" } });
-    const observed = await probeSubscriptionIdentity("company", "anthropic", "selected-secret", request);
-    expect(observed.plan).toBe("max_20x");
-    expect(observed.verified).toBe(true);
-    expect(JSON.stringify(observed)).not.toContain("selected-secret");
-    expect(request).toHaveBeenCalledWith("https://api.anthropic.com/api/oauth/profile", expect.objectContaining({ redirect: "error", headers: expect.objectContaining({ Authorization: "Bearer selected-secret" }) }));
-    await expect(probeSubscriptionIdentity("company", "anthropic", "selected-secret", fixtureRequest({}))).rejects.toThrow();
   });
 });
 
@@ -158,6 +212,8 @@ describe("durable subscription reporting", () => {
     await expect(price(c, id, "0", { status: "excluded" }, other)).rejects.toMatchObject({ status: 403 });
     await db.update(aiSubscriptions).set({ lastCheckedAt: new Date(0) }).where(eq(aiSubscriptions.id, provisional));
     await refreshSubscriptionConnection(db, second, provisional, fixtureRequest(usage()));
+    await expect(price(c, id, "1900", {}, other)).rejects.toMatchObject({ status: 403 });
+    await verifiedConnection(second);
     await price(c, id, "1900", {}, other);
     await price(c, id, "1800", {}, owner);
     const report = await subscriptionCostReport(db, c, other);
@@ -169,7 +225,7 @@ describe("durable subscription reporting", () => {
     const a = await connection(c), b = await connection(c, token("workspace", "alice", "plus", "rotated"));
     const [first, second] = await Promise.all([verifiedConnection(a), verifiedConnection(b)]);
     expect(first).toBe(second);
-    expect(await verifiedConnection(await connection(c, token("workspace", "bob"), "openai", "bob"))).not.toBe(first);
+    expect(await verifiedConnection(await connection(c, token("workspace", "bob"), "openai", "bob"), "different-seat")).not.toBe(first);
     expect(await verifiedConnection(await connection(await company()))).not.toBe(first);
     const report = await subscriptionCostReport(db, c, owner, { allTime: true });
     expect(report.activeCount).toBe(1);
@@ -207,7 +263,7 @@ describe("durable subscription reporting", () => {
     await price(c, id, "20000", { status: "ended" });
     expect((await subscriptionCostReport(db, c, owner)).activeCount).toBe(0);
   });
-  it("deduplicates profile observations, preserves manual prices, and reuses promoted credentials", async () => {
+  it("preserves manual prices and keeps Claude accounts separate until confirmed", async () => {
     const c = await company(), service = subscriptionService(db);
     const first = await connection(c, "claude-first", "anthropic");
     const second = await connection(c, "claude-second", "anthropic");
@@ -220,6 +276,10 @@ describe("durable subscription reporting", () => {
     const third = await connection(c, "claude-second", "anthropic"), thirdId = await service.register(third);
     expect(thirdId).not.toBe(firstId);
     await refreshSubscriptionConnection(db, third, thirdId, profile);
+    expect(profile).not.toHaveBeenCalled();
+    expect(await service.register(third)).toBe(thirdId);
+    expect((await subscriptionCostReport(db, c, owner)).accounts).toHaveLength(3);
+    for (const input of [first, second, third]) await verifiedConnection(input, "existing-seat", "max_5x");
     expect(await service.register(third)).toBe(firstId);
     const report = await subscriptionCostReport(db, c, owner, { allTime: true });
     expect(report.accounts).toHaveLength(1);
@@ -229,14 +289,14 @@ describe("durable subscription reporting", () => {
   it("records detected plan changes without rewriting earlier prices or treating an unknown tier as zero", async () => {
     const c = await company(), input = await connection(c), id = await verifiedConnection(input);
     await db.update(aiSubscriptions).set({ lastCheckedAt: new Date(0) }).where(eq(aiSubscriptions.id, id));
-    await refreshSubscriptionConnection(db, input, id, fixtureRequest(usage("pro")));
+    await verifiedConnection(input, "existing-seat", "pro");
     const report = await subscriptionCostReport(db, c, owner);
     expect((await db.select().from(aiSubscriptionPrices).where(eq(aiSubscriptionPrices.subscriptionId, id)).orderBy(aiSubscriptionPrices.revision)).map(price => price.amountCents)).toEqual(["2000.0000000", null]);
     expect(report.monthlyTotals).toEqual([]);
     expect(report.unknownPriceCount).toBe(1);
     const observedAt = report.accounts[0].observedAt;
     await db.update(aiSubscriptions).set({ lastCheckedAt: new Date(0) }).where(eq(aiSubscriptions.id, id));
-    await refreshSubscriptionConnection(db, input, id, fixtureRequest({ ...usage(), plan_type: null }));
+    await verifiedConnection(input, "existing-seat", null);
     const after = (await subscriptionCostReport(db, c, owner)).accounts[0];
     expect(after.observedAt).toBe(observedAt);
     expect(after.detectedPlan).toBe("pro");
@@ -285,6 +345,8 @@ describe("durable subscription reporting", () => {
     const profile = fixtureRequest({ account: { uuid: "seat" }, organization: { uuid: "org", rate_limit_tier: "default_claude_max_5x" } });
     const order = sharedFirst ? [[shared, sharedId], [personal, personalId]] as const : [[personal, personalId], [shared, sharedId]] as const;
     for (const [input, id] of order) await refreshSubscriptionConnection(db, input, id, profile);
+    expect(profile).not.toHaveBeenCalled();
+    for (const [input] of order) await verifiedConnection(input, "existing-seat", "max_5x");
     const report = await subscriptionCostReport(db, c, owner);
     expect(report.accounts).toHaveLength(1);
     const id = report.accounts[0].id;
@@ -459,22 +521,22 @@ describe("durable subscription reporting", () => {
       expect(unlinked.subscriptionId).toBeNull();
     }
   });
-  it("preserves successful observations and manual prices through provider failures", async () => {
-    const c = await company(), input = await connection(c), service = subscriptionService(db), id = await service.register(input);
+  it("preserves confirmed observations and manual prices when metadata refresh has no supported provider", async () => {
+    const c = await company(), input = await connection(c), id = await verifiedConnection(input);
     const request = fixtureRequest(usage());
     await Promise.all([refreshSubscriptionConnection(db, input, id, request), refreshSubscriptionConnection(db, input, id, request)]);
-    expect(request).toHaveBeenCalledTimes(1);
+    expect(request).not.toHaveBeenCalled();
     await refreshSubscriptionConnection(db, input, id, request);
-    expect(request).toHaveBeenCalledTimes(1);
+    expect(request).not.toHaveBeenCalled();
     await price(c, id, "1750");
     await db.update(aiSubscriptions).set({ lastCheckedAt: new Date(0) }).where(eq(aiSubscriptions.id, id));
     await refreshSubscriptionConnection(db, input, id, vi.fn<typeof fetch>().mockRejectedValue(new Error("SECRET raw provider failure")));
     const report = await subscriptionCostReport(db, c, owner);
-    expect(report.accounts[0]).toMatchObject({ detectedPlan: "plus", refreshStatus: "unavailable", price: { amountCents: "1750.0000000" } });
+    expect(report.accounts[0]).toMatchObject({ detectedPlan: "plus", refreshStatus: "ok", price: { amountCents: "1750.0000000" } });
     expect(report.accounts[0].observedAt).not.toBeNull();
     expect(JSON.stringify(report)).not.toContain("SECRET");
     await db.update(aiSubscriptions).set({ lastCheckedAt: new Date(0) }).where(eq(aiSubscriptions.id, id));
-    await refreshSubscriptionConnection(db, input, id, fixtureRequest(usage("pro")));
+    await verifiedConnection(input, "existing-seat", "pro");
     expect((await subscriptionCostReport(db, c, owner)).accounts[0].price.amountCents).toBe("1750.0000000");
   });
   it("keeps one unverified account through OAuth refreshes and separates a reconnect", async () => {
@@ -512,14 +574,10 @@ describe("durable subscription reporting", () => {
   });
   it("ignores a delayed provider observation after reconnecting another account", async () => {
     const c = await company(), input = await connection(c), service = subscriptionService(db), id = await service.register(input);
-    let finish!: (response: Response) => void;
-    let started!: () => void;
-    const ready = new Promise<void>(resolve => { started = resolve; });
-    const request = vi.fn<typeof fetch>().mockImplementation(() => { started(); return new Promise<Response>(resolve => { finish = resolve; }); });
-    const pending = refreshSubscriptionConnection(db, input, id, request);
-    await ready;
+    const old = subscriptionCredentialIdentity(c, input.provider, input.credential);
     const next = await service.register({ ...input, credential: token("new-workspace") });
-    finish(Response.json(usage("pro"))); await pending;
+    expect(next).not.toBe(id);
+    await service.register(input, { ...old, plan: "pro" });
     const [binding] = await db.select().from(aiSubscriptionConnections).where(and(eq(aiSubscriptionConnections.companyId, c), eq(aiSubscriptionConnections.grantId, input.grantId)));
     expect(binding.subscriptionId).toBe(next);
     expect((await db.select().from(aiSubscriptions).where(eq(aiSubscriptions.id, next)))[0].detectedPlan).toBe("plus");
@@ -614,16 +672,16 @@ describe("durable subscription reporting", () => {
       })),
     );
 
-    const personalId = await verifiedConnection(await connection(c, token("ws-personal", aliceId), "openai", aliceId));
+    const personalId = await verifiedConnection(await connection(c, token("ws-personal", aliceId), "openai", aliceId), "seat-personal");
     const restrictedGrant = await connection(c, token("ws-restricted", "org-1"), "openai", null);
-    const restrictedId = await verifiedConnection(restrictedGrant);
+    const restrictedId = await verifiedConnection(restrictedGrant, "seat-restricted");
     await db.insert(connectionGrantMembers).values({
       companyId: c,
       grantId: restrictedGrant.grantId,
       subjectType: "user",
       subjectId: bobId,
     });
-    const unrestrictedId = await verifiedConnection(await connection(c, token("ws-open", "org-2"), "openai", null));
+    const unrestrictedId = await verifiedConnection(await connection(c, token("ws-open", "org-2"), "openai", null), "seat-open");
 
     const apiAgentIds = Array.from({ length: 5 }, () => randomUUID());
     await db.insert(agents).values(

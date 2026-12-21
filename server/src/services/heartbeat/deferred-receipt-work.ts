@@ -40,7 +40,11 @@ export function registerDeferredReceiptWork(
     return registerScopedDeadlineWork<Entry, DeferredExecutionScope>(coordinator, {
       queue,
       batchSize: kind === "native" ? 100 : undefined,
-      reconstructionIntervalMs: 30_000,
+      // The interval bounds rescans of broad scopes. A hint naming one saved
+      // request (notifyDeferredWakesForIssue: its last gate just cleared) reads
+      // one row and must act now, even if that request was checked moments ago
+      // and refused; otherwise it waits out the earlier scan's interval.
+      reconstructionIntervalMs: scope => scope?.requestId ? 0 : 30_000,
       beforePass: async () => {
         enabled = !(await owner.schedulingSuppressed());
         if (kind === "native") dispatchNative = owner.createNativeBatch();

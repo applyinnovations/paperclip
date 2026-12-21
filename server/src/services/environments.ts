@@ -164,7 +164,13 @@ export interface KubernetesEnvironmentConfigInput {
   backend?: "sandbox-cr" | "job";
   inCluster?: boolean;
   runtimeClassName?: string;
-  egressMode?: "cilium" | "standard";
+  egressMode?: "cilium" | "standard" | "proxy";
+  /** Required by the plugin when `egressMode` is `proxy`. */
+  egressProxy?: {
+    url: string;
+    enforcement: "observe" | "enforce";
+    noProxy?: string[];
+  };
   egressAllowFqdns?: string[];
   egressAllowCidrs?: string[];
   namespacePrefix?: string;
@@ -178,6 +184,11 @@ export interface KubernetesEnvironmentConfigInput {
    * environment config and validated by the sandbox config schema.
    */
   timeoutMs?: number;
+  /** Requests and limits for each Sandbox pod; the plugin's defaults apply when unset. */
+  defaultResources?: {
+    requests?: { cpu?: string; memory?: string };
+    limits?: { cpu?: string; memory?: string };
+  };
   adapters?: import("@paperclipai/shared").AdapterRegistryEntry[];
   [key: string]: unknown;
 }
@@ -809,6 +820,10 @@ export function environmentService(db: Db) {
         };
       },
     );
+    if (reconciliation.action === "updated" || providerReactivated) {
+      const { recoverProviderArtifacts } = await import("./provider-artifact-recovery.js");
+      await recoverProviderArtifacts(db, { environmentId: reconciliation.environment.id });
+    }
     if (reconciliation.action !== "unchanged" || trackingInitialized) {
       const action = reconciliation.action === "added"
         ? "environment.managed_stock_added"
@@ -1287,6 +1302,10 @@ export function environmentService(db: Db) {
           }
           throw error;
         });
+      if (row && (changesTarget || patch.status === "active")) {
+        const { recoverProviderArtifacts } = await import("./provider-artifact-recovery.js");
+        await recoverProviderArtifacts(writeDb as Db, { environmentId: id });
+      }
       return row ? toEnvironment(row) : null;
     },
 

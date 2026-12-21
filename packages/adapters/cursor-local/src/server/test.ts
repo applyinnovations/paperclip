@@ -8,7 +8,6 @@ import {
   asString,
   asStringArray,
   parseObject,
-  ensurePathInEnv,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
   adapterExecutionTargetSetupEnv,
@@ -19,6 +18,7 @@ import {
   runAdapterExecutionTargetProcess,
   describeAdapterExecutionTarget,
   resolveAdapterExecutionTargetCwd,
+  adapterExecutionTargetCommandEnv,
 } from "@paperclipai/adapter-utils/execution-target";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -165,7 +165,7 @@ export async function testEnvironment(
   });
   command = finalSandboxCommand.command;
   env = finalSandboxCommand.env;
-  const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
+  const runtimeEnv = adapterExecutionTargetCommandEnv(target, env);
   const setupEnv = await adapterExecutionTargetSetupEnv(target, env, runtimeEnv);
   try {
     await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, setupEnv);

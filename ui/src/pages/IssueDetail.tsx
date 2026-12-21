@@ -293,6 +293,7 @@ import { IssueFieldChangeReceipt } from "../components/IssueFieldChangeReceipt";
 import { IssueWriteDenialNotice } from "../components/IssueWriteDenialNotice";
 import { issueWriteDenialForActivity } from "../lib/issue-write-denial-activity";
 import { hasVisibleMonitorSurface } from "../lib/issue-monitor";
+import { ExecutionStageApprovalBanner } from "../components/ExecutionStageApprovalBanner";
 import {
   getPendingExecutionStageForUser,
   statusRequiresExecutionStageDecision,
@@ -9639,6 +9640,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                           className="mb-2"
                         />
                       ) : null}
+                      <ExecutionStageApprovalBanner
+                        issue={issue}
+                        currentUserId={currentUserId}
+                        className={hasVisibleMonitorSurface(issue, hasLiveRuns) ? "mb-2" : undefined}
+                      />
                       {hasVisibleMonitorSurface(issue, hasLiveRuns) ? (
                         <Suspense fallback={null}>
                           <LazyIssueMonitorComposerStrip

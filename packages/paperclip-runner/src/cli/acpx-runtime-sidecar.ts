@@ -680,6 +680,15 @@ async function dispatch(
   }
   if (request.command === "session.snapshot") {
     const activeHost = requireHost();
+    if (request.params.readSubscriptionQuota === true) {
+      const expectedRun = runId, expectedTurn = turnId;
+      const quota = await activeHost.readSubscriptionQuota?.(AbortSignal.timeout(8_000));
+      return {
+        identity: acpxProviderSessionIdentity(activeHost.identity(), activeHost.binding()),
+        runId, turnId,
+        subscriptionQuota: host === activeHost && expectedRun === runId && expectedTurn === turnId ? quota ?? null : null,
+      };
+    }
     const status = sanitizeRuntimeStatus(await readSidecarHostStatusWithin(activeHost));
     return {
       identity: acpxProviderSessionIdentity(
@@ -1817,7 +1826,7 @@ function safeRateLimit(event: unknown): Record<string, unknown> {
     ? Math.min(info.utilization, 10)
     : null;
   const resetsAt = safeNonNegativeNumber(info.resetsAt);
-  if (status === null && utilization === null) return {};
+  if (status === null && utilization === null && resetsAt === null) return {};
   return { rateLimit: { status, rateLimitType, utilization, resetsAt } };
 }
 

@@ -15,6 +15,7 @@ import {
 import {
   codexCliVersionAtLeast,
   codexLocalReasoningEffortsForModel,
+  isCodexCyberAccessProgram,
   isCodexLocalKnownModel,
   minimumCodexCliVersionForModel,
 } from "@paperclipai/adapter-codex-local";
@@ -30,7 +31,11 @@ import {
   claudeCodeVersionForAgentSdk,
   minimumClaudeCliVersionForModel,
 } from "@paperclipai/adapter-claude-local/server";
-import { parseNativeCursorCloudConfig, type NativeCursorCloudConfig } from "../../vendor/paperclip-runner/index.js";
+import {
+  parseNativeCursorCloudConfig,
+  type NativeCodexCyberAccessProgram,
+  type NativeCursorCloudConfig,
+} from "../../vendor/paperclip-runner/index.js";
 
 export const QUALIFIED_OPENCODE_RUNNER_VERSION = "1.18.34" as const;
 export const DEFAULT_OPENCODE_RUNNER_MODEL =
@@ -101,6 +106,7 @@ export type PaperclipRunnerNativeProviderInput =
       codexApprovalPolicy: "never" | "on-request" | "untrusted";
       codexReasoningEffort?: string;
       codexWebSearch?: "disabled";
+      codexCyberAccessProgram?: NativeCodexCyberAccessProgram;
     }
   | {
       provider: "opencode";
@@ -194,7 +200,7 @@ export function resolvePaperclipRunnerCursorCloudConfig(config: Record<string, u
       throw new PaperclipRunnerProviderProfileError("paperclip_runner_cursor_cloud_config_invalid", `Choose one matching value for ${current} and ${legacy}.`);
     }
   }
-  const unsupported = ["codexPermissionMode", "opencodePermissionMode", "acpxPermissionMode", "acpxSessionMode", "command", "extraArgs", "promptTemplate", "bootstrapPromptTemplate", "modelReasoningEffort", "reasoningEffort", "effort", "modelParams", "executionPlacement", "providerApiPlacement", "controllerPlacement", "apiOnly", "cwd", "workspaceRuntime", "workspaceStrategy"]
+  const unsupported = ["codexPermissionMode", "cyberAccessProgram", "opencodePermissionMode", "acpxPermissionMode", "acpxSessionMode", "command", "extraArgs", "promptTemplate", "bootstrapPromptTemplate", "modelReasoningEffort", "reasoningEffort", "effort", "modelParams", "executionPlacement", "providerApiPlacement", "controllerPlacement", "apiOnly", "cwd", "workspaceRuntime", "workspaceStrategy"]
     .filter(key => config[key] !== undefined && config[key] !== "" && !(Array.isArray(config[key]) && config[key].length === 0));
   if (config.lifecycleMode !== undefined && config.lifecycleMode !== "per_turn") unsupported.push("lifecycleMode");
   if (config.homeMode === "preconfigured") unsupported.push("homeMode");
@@ -281,6 +287,9 @@ export function projectPaperclipRunnerTaskConfig(
   }
   if (model !== null) config.model = model;
   if (effortKey !== undefined) config[grok ? "reasoningEffort" : "modelReasoningEffort"] = task[effortKey];
+  if (backend === "codex_app_server" && "cyberAccessProgram" in task) {
+    config.cyberAccessProgram = task.cyberAccessProgram;
+  }
   return config;
 }
 
@@ -963,15 +972,27 @@ export function resolvePaperclipRunnerNativeProviderInput(input: {
     };
   }
   const effort = config.modelReasoningEffort ?? config.reasoningEffort ?? config.effort;
-  const allowedEfforts = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+  const allowedEfforts = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
   if (effort !== undefined && effort !== null && effort !== "" && (
     typeof effort !== "string" || !allowedEfforts.includes(effort)
     || (profile.model && isCodexLocalKnownModel(profile.model)
-      && !codexLocalReasoningEffortsForModel(profile.model).includes(effort as "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"))
+      && !codexLocalReasoningEffortsForModel(profile.model).includes(effort as "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"))
   )) {
     throw new PaperclipRunnerProviderProfileError(
       "paperclip_runner_codex_effort_invalid",
       "Paperclip Runner Codex reasoning effort is not supported for this model.",
+    );
+  }
+  const cyberAccessProgram = config.cyberAccessProgram;
+  if (
+    cyberAccessProgram !== undefined
+    && cyberAccessProgram !== null
+    && cyberAccessProgram !== ""
+    && !isCodexCyberAccessProgram(cyberAccessProgram)
+  ) {
+    throw new PaperclipRunnerProviderProfileError(
+      "paperclip_runner_codex_cyber_access_program_invalid",
+      "Paperclip Runner Codex cyberAccessProgram must be standard, daybreakBlue, or daybreakRed.",
     );
   }
   return {
@@ -984,5 +1005,8 @@ export function resolvePaperclipRunnerNativeProviderInput(input: {
     ) as "never" | "on-request" | "untrusted",
     ...(typeof effort === "string" && effort ? { codexReasoningEffort: effort } : {}),
     ...(config.search === false ? { codexWebSearch: "disabled" as const } : {}),
+    ...(isCodexCyberAccessProgram(cyberAccessProgram)
+      ? { codexCyberAccessProgram: cyberAccessProgram }
+      : {}),
   };
 }

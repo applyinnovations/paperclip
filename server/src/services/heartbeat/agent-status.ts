@@ -89,7 +89,7 @@ export function createHeartbeatAgentStatus(db: Db) {
     agentId: string,
     outcome: Outcome,
     failureReason?: string | null,
-    options?: { keepIdleOnFailure?: boolean; wasFirstHeartbeat?: boolean },
+    options?: { keepIdleOnFailure?: boolean; wasFirstHeartbeat?: boolean; providerArtifactError?: Record<string, unknown> },
   ) {
     const result = await db.transaction(async (tx) => {
       const [existing] = await tx.select().from(agents)
@@ -107,6 +107,9 @@ export function createHeartbeatAgentStatus(db: Db) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
       const [updated] = await tx.update(agents).set({
         status: nextStatus,
+        metadata: nextStatus === "error" && options?.providerArtifactError
+          ? { ...existing.metadata, providerArtifactError: options.providerArtifactError }
+          : sql`${agents.metadata} - 'providerArtifactError'`,
         errorReason: nextStatus === "error" ? errorReason(failureReason) : null,
         lastHeartbeatAt: now,
         updatedAt: now,
@@ -157,11 +160,17 @@ export function createHeartbeatAgentStatus(db: Db) {
           lte(agents.updatedAt, cutoff), settledAgentWorkCondition(liveRunIds(), now),
         ));
         if (!current) return null;
-        const [lastRun] = await tx.select({ status: heartbeatRuns.status, error: heartbeatRuns.error })
+        const [lastRun] = await tx.select({
+          status: heartbeatRuns.status, error: heartbeatRuns.error, errorCode: heartbeatRuns.errorCode,
+          errorFamily: sql<string | null>`${heartbeatRuns.resultJson} ->> 'errorFamily'`,
+        })
           .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, candidate.companyId),
             eq(heartbeatRuns.agentId, candidate.id)))
           .orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-        const nextStatus = settledStatus(lastRun?.status);
+        // An exhausted provider allowance is a wait, not an agent fault; run
+        // completion keeps such agents idle, and so must this reconciliation.
+        const nextStatus = settledStatus(lastRun?.status,
+          lastRun?.errorFamily === "provider_quota" || lastRun?.errorCode === "provider_quota");
         await notifyAttentionRetentionWork(tx, { companyId: candidate.companyId, sourceKind: "agent_error_alert" });
         // Settling the agent's runs records a heartbeat, as finalizeAgentStatus
         // does; see the agent rule in recovery/changed-tasks.ts.

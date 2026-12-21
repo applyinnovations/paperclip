@@ -2,7 +2,7 @@ import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { describeError } from "../api/errors";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { useEffect, useMemo, useState } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
+import { Link, Navigate, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { approvalsApi } from "../api/approvals";
 import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
@@ -21,10 +21,19 @@ import { isQueryViewSettled, QueryErrorState, useQueryView } from "../components
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { CheckCircle2, ChevronRight, Sparkles } from "lucide-react";
-import type { ApprovalComment } from "@paperclipai/shared";
+import {
+  isIssueExecutionStageApprovalPayload,
+  parseIssueExecutionStageApprovalId,
+  type ApprovalComment,
+} from "@paperclipai/shared";
 import { MarkdownBody } from "../components/MarkdownBody";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
+import { ExecutionStageApprovalCard } from "../components/ExecutionStageApprovalCard";
+import {
+  findExecutionStageApprovalByIdentifier,
+  isIssueIdentifierRef,
+} from "../lib/approval-board";
 
 export function ApprovalDetail() {
   const { approvalId } = useParams<{ approvalId: string }>();
@@ -37,21 +46,41 @@ export function ApprovalDetail() {
   const [error, setError] = useState<string | null>(null);
   const [showRawPayload, setShowRawPayload] = useState(false);
 
-  const approvalQuery = useQuery({
+  // `/approvals/APP-1154` is a short, shareable alias for that issue's active
+  // Board approval stage; resolve it from the company approvals list.
+  const identifierRef = isIssueIdentifierRef(approvalId) ? approvalId! : null;
+  const identifierListQuery = useQuery({
+    queryKey: queryKeys.approvals.list(selectedCompanyId ?? ""),
+    queryFn: () => approvalsApi.list(selectedCompanyId!),
+    enabled: !!identifierRef && !!selectedCompanyId,
+  });
+  const identifierApproval = identifierRef
+    ? findExecutionStageApprovalByIdentifier(identifierListQuery.data, identifierRef)
+    : null;
+
+  const parsedStageApproval = identifierApproval
+    ? parseIssueExecutionStageApprovalId(identifierApproval.id)
+    : approvalId
+      ? parseIssueExecutionStageApprovalId(approvalId)
+      : null;
+
+  const detailQuery = useQuery({
     queryKey: queryKeys.approvals.detail(approvalId!),
     queryFn: () => approvalsApi.get(approvalId!),
-    enabled: !!approvalId,
+    enabled: !!approvalId && !identifierRef,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
-  const { data: approval } = approvalQuery;
-  const approvalView = useQueryView(approvalQuery);
+  const identifierListView = useQueryView(identifierListQuery);
+  const detailView = useQueryView(detailQuery);
+  const approvalView = identifierRef ? identifierListView : detailView;
+  const approval = identifierRef ? (identifierApproval ?? undefined) : detailQuery.data;
   const resolvedCompanyId = approval?.companyId ?? selectedCompanyId;
 
   const { data: comments } = useQuery({
     queryKey: queryKeys.approvals.comments(approvalId!),
     queryFn: () => approvalsApi.listComments(approvalId!),
-    enabled: !!approvalId,
+    enabled: !!approvalId && !parsedStageApproval && !identifierRef,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
@@ -66,7 +95,7 @@ export function ApprovalDetail() {
   const { data: linkedIssues } = useQuery({
     queryKey: queryKeys.approvals.issues(approvalId!),
     queryFn: () => approvalsApi.listIssues(approvalId!),
-    enabled: !!approvalId,
+    enabled: !!approvalId && !parsedStageApproval && !identifierRef,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
@@ -92,9 +121,9 @@ export function ApprovalDetail() {
   useEffect(() => {
     setBreadcrumbs([
       { label: "Approvals", href: "/approvals" },
-      { label: approval?.id?.slice(0, 8) ?? approvalId ?? "Approval" },
+      { label: identifierRef ?? approval?.id?.slice(0, 8) ?? approvalId ?? "Approval" },
     ]);
-  }, [setBreadcrumbs, approval, approvalId]);
+  }, [setBreadcrumbs, approval, approvalId, identifierRef]);
 
   const refresh = () => {
     if (!approvalId) return;
@@ -169,6 +198,20 @@ export function ApprovalDetail() {
 
   if (!approvalId) return <p className="text-sm text-muted-foreground">Approval not found.</p>;
   if (!isQueryViewSettled(approvalView.kind)) return <PageSkeleton variant="detail" />;
+  if (parsedStageApproval) {
+    if (approval && isIssueExecutionStageApprovalPayload(approval.payload)) {
+      return (
+        <div className="max-w-3xl">
+          <ExecutionStageApprovalCard
+            approval={approval}
+            agents={agents}
+            onResolved={() => navigate("/approvals/pending", { replace: true })}
+          />
+        </div>
+      );
+    }
+    return <Navigate to={`/issues/${encodeURIComponent(parsedStageApproval.issueId)}`} replace />;
+  }
   if (approvalView.kind === "error") {
     if (approvalView.errorKind === "not_found") {
       return <p className="text-sm text-muted-foreground">Approval not found.</p>;
@@ -181,6 +224,16 @@ export function ApprovalDetail() {
         onRetry={approvalView.retry}
         retrying={approvalView.isFetching}
       />
+    );
+  }
+  if (identifierRef && !approval) {
+    return (
+      <div className="space-y-2 text-sm text-muted-foreground" data-testid="approval-identifier-not-found">
+        <p>No pending Board approval for {identifierRef}.</p>
+        <Link to={`/issues/${encodeURIComponent(identifierRef)}`} className="text-foreground underline">
+          Open {identifierRef}
+        </Link>
+      </div>
     );
   }
   if (!approval) return <p className="text-sm text-muted-foreground">Approval not found.</p>;

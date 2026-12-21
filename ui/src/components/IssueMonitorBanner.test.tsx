@@ -249,6 +249,7 @@ it.each([
   ["provider_limit_wait", "Provider usage limit"],
   ["runtime_update_wait", "Waiting for computer update"],
   ["runner_revision_wait", "Waiting for Runner update"],
+  ["provider_artifact_wait", "Waiting for provider update"],
   ["storage_unavailable_wait", "Waiting for file storage"],
   ["ai_connection_busy", "Waiting for AI connection"],
   ["interrupted_preparation", "Restarting interrupted setup"],

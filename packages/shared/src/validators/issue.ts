@@ -6,6 +6,7 @@ import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_DOCUMENT_BATCH_MAX_IDS, ISSUE_SUMMA
 import { normalizeIssueIdentifier } from "../issue-references.js";
 
 import {
+  ISSUE_EXECUTION_DECISION_INPUTS,
   ISSUE_EXECUTION_DECISION_OUTCOMES,
   ISSUE_EXECUTION_MONITOR_CLEAR_REASONS,
   ISSUE_EXECUTION_MONITOR_KINDS,
@@ -14,6 +15,7 @@ import {
   ISSUE_EXECUTION_POLICY_MODES,
   ISSUE_EXECUTION_STAGE_TYPES,
   ISSUE_EXECUTION_STATE_STATUSES,
+  ISSUE_CANCEL_DEPENDENT_DISPOSITIONS,
   ISSUE_COMMENT_AUTHOR_TYPES,
   ISSUE_COMMENT_METADATA_ROW_TYPES,
   ISSUE_COMMENT_PRESENTATION_KINDS,
@@ -496,11 +498,36 @@ export const issueExecutionStageParticipantSchema =
       }
     });
 
+export const ISSUE_EXECUTION_STAGE_ADDED_BY_TYPES = ["agent", "user", "plugin"] as const;
+
+export const issueExecutionStageAddedBySchema = z.object({
+  type: z.enum(ISSUE_EXECUTION_STAGE_ADDED_BY_TYPES),
+  id: z.string().trim().min(1),
+});
+
 export const issueExecutionStageSchema = z.object({
   id: z.string().guid().optional(),
   type: z.enum(ISSUE_EXECUTION_STAGE_TYPES),
   approvalsNeeded: z.literal(1).optional().default(1),
   participants: z.array(issueExecutionStageParticipantSchema).default([]),
+  requireReviewedSha: z.boolean().optional(),
+  addedBy: issueExecutionStageAddedBySchema.optional(),
+  boardDecisionRef: z.string().max(200).optional(),
+}).superRefine((value, ctx) => {
+  if (value.requireReviewedSha && value.type !== "review") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "requireReviewedSha is only supported on review stages",
+      path: ["requireReviewedSha"],
+    });
+  }
+  if (value.boardDecisionRef?.trim() && value.type !== "approval") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "boardDecisionRef is only supported on approval stages",
+      path: ["boardDecisionRef"],
+    });
+  }
 });
 
 export const issueExecutionMonitorPolicySchema = z.object({
@@ -546,6 +573,11 @@ export const issueExecutionMonitorPolicySchema = z.object({
     .nullable()
     .default(null),
 });
+
+/** Issue update body that only schedules or clears the execution-policy monitor. */
+export const issueExecutionMonitorOnlyPolicyUpdateSchema = z.object({
+  monitor: issueExecutionMonitorPolicySchema.nullable(),
+}).strict();
 
 export const requiredQualityReviewSchema = z.object({
   version: z.literal(1),
@@ -642,6 +674,8 @@ export const issueExecutionStateSchema = z.object({
   lastDecisionOutcome: z.enum(ISSUE_EXECUTION_DECISION_OUTCOMES).nullable(),
   monitor: issueExecutionMonitorStateSchema.optional().nullable(),
   changesRequestedCount: z.number().int().nonnegative().optional().default(0),
+  completionRequested: z.boolean().optional(),
+  cycleDecisionIds: z.array(z.string().guid()).optional(),
 });
 
 export const issueRecoveryActionReadModelSchema = z.object({
@@ -720,6 +754,18 @@ export const retryWorkspaceExportSchema = z.object({
   runId: z.string().guid(),
   repairNote: z.string().trim().min(20).max(12000),
 }).strict();
+
+/**
+ * Body of `POST /api/issues/:id/execution-decisions/:decisionId/reviewed-sha`.
+ * The SHA is a full 40-character lowercase hex commit id, as
+ * `parseReviewedSha` accepts; the comment says why it is attested late.
+ */
+export const attestExecutionDecisionReviewedShaSchema = z.object({
+  reviewedSha: z.string().regex(/^[0-9a-f]{40}$/, "reviewedSha must be a full 40-character lowercase hex commit id"),
+  comment: z.string().trim().min(1).max(12000),
+}).strict();
+
+export type AttestExecutionDecisionReviewedSha = z.infer<typeof attestExecutionDecisionReviewedShaSchema>;
 
 export const taskRetrySchema = z.object({
   idempotencyKey: z.string().guid(),
@@ -889,6 +935,60 @@ function withCreateIssueStatusDefault<T extends z.ZodRawShape>(
   }, schema);
 }
 
+/** `owner/repo`, as GitHub spells a repository. */
+export const GITHUB_REPOSITORY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+$/;
+
+const githubRepositorySchema = z.string().trim().max(200).regex(GITHUB_REPOSITORY_PATTERN, {
+  message: "repository must be owner/repo",
+});
+const githubNumberSchema = z.number().int().positive().max(2_147_483_647);
+const githubUrlSchema = z.string().trim().url().max(2_000).refine(
+  (value) => /^https:\/\/github\.com\//i.test(value),
+  { message: "url must be a https://github.com/ URL" },
+);
+
+/**
+ * The concrete event that wakes a blocked issue's owner. Monitor times are
+ * normalized to canonical UTC ISO strings so stored values sort as text.
+ */
+export const issueUnblockWakeTargetSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("github_issue"),
+    repository: githubRepositorySchema,
+    number: githubNumberSchema,
+    url: githubUrlSchema.optional(),
+    waitKind: z.enum(["provider_request", "evidence"]).optional(),
+  }).strict(),
+  z.object({
+    kind: z.literal("github_pr"),
+    repository: githubRepositorySchema,
+    number: githubNumberSchema,
+    url: githubUrlSchema.optional(),
+  }).strict(),
+  z.object({
+    kind: z.literal("routine"),
+    routineId: z.string().guid(),
+    ownerAgentId: z.string().guid().optional(),
+  }).strict(),
+  z.object({
+    kind: z.literal("monitor"),
+    nextCheckAt: z.string().trim().datetime({ offset: true })
+      .transform((value) => new Date(value).toISOString()),
+  }).strict(),
+]);
+
+export const issueUnblockDescriptorSchema = z
+  .object({
+    owner: z.union([
+      z.object({ agentId: z.string().guid() }).strict(),
+      z.object({ userId: z.string().trim().min(1) }).strict(),
+      z.literal("board"),
+    ]),
+    action: multilineTextSchema.pipe(z.string().trim().min(1).max(2_000)),
+    wakeTarget: issueUnblockWakeTargetSchema.optional(),
+  })
+  .strict();
+
 const createIssueBaseSchema = z.object({
   projectId: z.string().guid().optional().nullable(),
   projectWorkspaceId: z.string().guid().optional().nullable(),
@@ -896,18 +996,7 @@ const createIssueBaseSchema = z.object({
   visibility: z.enum(["open", "private"]).optional().default("open"),
   parentId: z.string().guid().optional().nullable(),
   blockedByIssueIds: z.array(z.string().guid()).optional(),
-  unblockDescriptor: z
-    .object({
-      owner: z.union([
-        z.object({ agentId: z.string().guid() }).strict(),
-        z.object({ userId: z.string().trim().min(1) }).strict(),
-        z.literal("board"),
-      ]),
-      action: multilineTextSchema.pipe(z.string().trim().min(1).max(2_000)),
-    })
-    .strict()
-    .optional()
-    .nullable(),
+  unblockDescriptor: issueUnblockDescriptorSchema.optional().nullable(),
   /**
    * Inherit the project and workspace strategy of this issue. The new task never
    * shares the source issue's realized workspace; it gets its own from the project base.
@@ -1133,6 +1222,15 @@ export const updateIssueSchema = objectWithoutDefaults(
     expectedStatusVersion: z.number().int().nonnegative().optional(),
     /** Reject a policy write if the policy changed after the caller read it. */
     expectedExecutionPolicy: z.record(z.string(), z.unknown()).optional().nullable(),
+    /**
+     * A body of only `{ monitor }` sets or clears the wait and keeps the rest
+     * of the stored policy, including any pending review stage. Any other
+     * body replaces the policy.
+     */
+    executionPolicy: z
+      .union([issueExecutionMonitorOnlyPolicyUpdateSchema, issueExecutionPolicySchema])
+      .optional()
+      .nullable(),
     /** Reject a stage decision unless this stage is still pending with the caller as its active participant. */
     expectedExecutionStageId: z.string().guid().optional(),
     /** Reject a stage decision unless the pending stage attempt matches (distinguishes resubmitted review rounds). */
@@ -1143,6 +1241,7 @@ export const updateIssueSchema = objectWithoutDefaults(
     comment: multilineTextSchema.pipe(z.string().min(1)).optional(),
     summary: multilineTextSchema.pipe(z.string().min(1)).optional(),
     output: z.record(z.string(), z.unknown()).optional(),
+    decision: z.enum(ISSUE_EXECUTION_DECISION_INPUTS).optional(),
     commentClientRequestId: z.string().uuid().optional(),
     commentKvLabels: issueKvLabelsSchema.optional(),
     commentSchemaBlocks: issueSchemaBlocksSchema.optional(),
@@ -1156,7 +1255,31 @@ export const updateIssueSchema = objectWithoutDefaults(
     interrupt: z.boolean().optional(),
     /** Assignment-only handoff; the following structured goal action owns the wake. */
     deferWakeForGoal: z.boolean().optional(),
+    /**
+     * Board-only administrative close. With `status: "done"` or `"cancelled"`
+     * and a comment, closes directly without starting or waiting for the
+     * execution policy's review/approval stages, clears `executionState` and
+     * wakes no reviewer. Agents get 403.
+     */
+    skipExecutionPolicy: z.boolean().optional(),
     hiddenAt: z.string().datetime().nullable().optional(),
+    /**
+     * Only with `status: "cancelled"`: the issue that replaces this one. Every
+     * open issue this one blocks is re-pointed to it in the same transaction,
+     * with the same checks as `blockedByIssueIds` (no cycles, no self-blocks,
+     * same company). A failed check leaves the cancel undone.
+     */
+    replacementIssueId: z.string().guid().optional(),
+    /**
+     * Only with `status: "cancelled"`: what happens to the open issues this
+     * one blocks. `keep_blocked` (the default) leaves them for their owners;
+     * `repoint` needs `repointBlockerIssueId`; `clear` drops the edge;
+     * `cancel_chain` cancels dependents whose only open blocker was this one.
+     * Dependents the caller may not change are skipped and reported.
+     */
+    dependentDisposition: z.enum(ISSUE_CANCEL_DEPENDENT_DISPOSITIONS).optional(),
+    /** Only with `dependentDisposition: "repoint"`: the issue that replaces this one as a blocker. */
+    repointBlockerIssueId: z.string().guid().optional(),
   });
 
 export type UpdateIssue = z.infer<typeof updateIssueSchema>;

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import express from "express";
 import request from "supertest";
@@ -239,6 +240,9 @@ function registerRouteMocks() {
 
   vi.doMock("../services/activity-log.js", () => ({
     logActivity: mockLogActivity,
+    // Fork recordIssueExecutionDecision persists its activity in the decision transaction.
+    persistActivity: vi.fn(async () => ({ publication: { action: "issue.execution_decision.recorded" } })),
+    publishActivity: vi.fn(),
   }));
 
   vi.doMock("../services/cross-issue-influence-limit.js", () => ({
@@ -266,6 +270,8 @@ function registerRouteMocks() {
   });
 
   vi.doMock("../services/index.js", () => ({
+    // Fork recordIssueExecutionDecision hands its activity to publishActivity after commit.
+    publishActivity: vi.fn(),
     issueTreeControlService: () => mockIssueTreeControlService,
     ISSUE_LIST_DEFAULT_LIMIT: 100,
     ISSUE_LIST_MAX_LIMIT: 500,
@@ -2889,6 +2895,119 @@ describe("agent issue mutation checkout ownership", () => {
       expect(mockLogActivity).not.toHaveBeenCalled();
     });
 
+    it("retries the entire recovery-resolution transaction on 55P03 lock contention without duplicating recovery actions", async () => {
+      const { db, order } = setupChatRecovery();
+      const lockError = Object.assign(new Error("Failed query"), {
+        cause: Object.assign(
+          new Error('could not obtain lock on row in relation "agents"'),
+          { code: "55P03" },
+        ),
+      });
+      let prepareAttempt = 0;
+      mockChatRunRetries.prepareFailedChatRunRetry.mockImplementation(
+        async () => {
+          prepareAttempt += 1;
+          if (prepareAttempt <= 2) {
+            throw lockError;
+          }
+          order.push("stage");
+          expect(mockIssueService.update).not.toHaveBeenCalled();
+          expect(
+            mockIssueRecoveryActionService.resolveActiveForIssue,
+          ).not.toHaveBeenCalled();
+          return { actionId: chatRetryActionId, issueId };
+        },
+      );
+
+      const res = await request(
+        await createApp(boardActor(), db, {
+          chatRunRetries: mockChatRunRetries,
+        }),
+      )
+        .post(`/api/issues/${issueId}/recovery-actions/resolve`)
+        .send(retryRequest);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.issue).toMatchObject({
+        id: issueId,
+        status: "todo",
+        activeRecoveryAction: null,
+      });
+      expect(res.body.recoveryAction).toMatchObject({
+        id: recoveryActionId,
+        status: "resolved",
+      });
+      expect(order).toEqual([
+        "begin",
+        "rollback",
+        "begin",
+        "rollback",
+        "begin",
+        "stage",
+        "commit",
+        "dispatch",
+      ]);
+      expect(mockChatRunRetries.prepareFailedChatRunRetry).toHaveBeenCalledTimes(
+        3,
+      );
+      expect(mockIssueService.update).toHaveBeenCalledTimes(1);
+      expect(
+        mockIssueRecoveryActionService.resolveActiveForIssue,
+      ).toHaveBeenCalledTimes(1);
+      expect(
+        mockChatRunRetries.processFailedChatRunRetry,
+      ).toHaveBeenCalledExactlyOnceWith(chatRetryActionId);
+      expect(mockLogActivity).toHaveBeenCalledTimes(2);
+    });
+
+    it("returns retryable 409 when 55P03 contention exhausts all recovery-resolution retries", async () => {
+      const { db, order } = setupChatRecovery();
+      const lockError = Object.assign(
+        new Error('could not obtain lock on row in relation "agents"'),
+        { code: "55P03" },
+      );
+      mockChatRunRetries.prepareFailedChatRunRetry.mockRejectedValue(lockError);
+
+      const res = await request(
+        await createApp(boardActor(), db, {
+          chatRunRetries: mockChatRunRetries,
+        }),
+      )
+        .post(`/api/issues/${issueId}/recovery-actions/resolve`)
+        .send(retryRequest);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.details).toMatchObject({
+        code: "recovery_resolution_busy",
+        retryable: true,
+      });
+      expect(mockChatRunRetries.prepareFailedChatRunRetry).toHaveBeenCalledTimes(
+        6,
+      );
+      expect(order).toEqual([
+        "begin",
+        "rollback",
+        "begin",
+        "rollback",
+        "begin",
+        "rollback",
+        "begin",
+        "rollback",
+        "begin",
+        "rollback",
+        "begin",
+        "rollback",
+      ]);
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(
+        mockIssueRecoveryActionService.resolveActiveForIssue,
+      ).not.toHaveBeenCalled();
+      expect(
+        mockChatRunRetries.processFailedChatRunRetry,
+      ).not.toHaveBeenCalled();
+      expect(mockLogActivity).not.toHaveBeenCalled();
+    });
+
     it("does not dispatch staged retry if the recovery-resolution transaction aborts", async () => {
       const { db, order } = setupChatRecovery();
       mockIssueRecoveryActionService.resolveActiveForIssue.mockResolvedValue(
@@ -3555,6 +3674,29 @@ describe("agent issue mutation checkout ownership", () => {
       mockHeartbeatService.getRun.mockResolvedValue(nativeRun);
     });
 
+    const ordinaryGuidance =
+      "This run owns the task's execution, so it cannot change the task status directly; doing so would end its access to the task before it reports. " +
+      "Report the outcome with paperclip_finish instead: reportedWorkDisposition \"needs_review\" for review, \"done\" when complete, or \"yielded\" with continuation.kind \"monitor\" to wait on a scheduled monitor. " +
+      "Use paperclip_block for a blocker. Paperclip sets the task status from that report.";
+
+    it.each(["in_review", "done"])("explains how to start configured review on a refused %s patch", async (status) => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ executionRunId: ownerRunId,
+        executionPolicy: { mode: "normal", commentRequired: true, stages: [{
+          id: randomUUID(), type: "review", approvalsNeeded: 1,
+          participants: [{ id: randomUUID(), type: "agent", agentId: peerAgentId }],
+        }] },
+      }));
+      const res = await request(createApp(runActor())).patch(`/api/issues/${issueId}`).send({ status });
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.details).toMatchObject({ code: "native_run_status_reported_by_finish", requestedStatus: status });
+      expect(res.body.error).toContain('Do not use "needs_review"');
+      expect(res.body.error).toContain('reportedWorkDisposition: "done"');
+      expect(res.body.error).toContain("attentionRequests: []");
+      expect(res.body.error).toContain("monitor");
+      expect(res.body.error).toContain("paperclip_block");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
     it.each([
       ["in_review", {}],
       ["in_review", { assigneeAgentId: ownerAgentId }],
@@ -3567,7 +3709,7 @@ describe("agent issue mutation checkout ownership", () => {
 
       expect(res.status, JSON.stringify(res.body)).toBe(409);
       expect(res.body.details).toMatchObject({ code: "native_run_status_reported_by_finish", requestedStatus: status });
-      expect(res.body.error).toContain("paperclip_finish");
+      expect(res.body.error).toBe(ordinaryGuidance);
       expect(mockIssueService.update).not.toHaveBeenCalled();
       expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
     });
@@ -3583,9 +3725,58 @@ describe("agent issue mutation checkout ownership", () => {
           currentParticipant: { type: "agent", agentId: ownerAgentId },
           returnAssignee: { type: "agent", agentId: peerAgentId },
           completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null,
+          // Fork APP-306: a final approval closes the task only when the executor asked
+          // for completion; otherwise it hands delivery back to the executor.
+          completionRequested: true,
         },
       });
       const finalStage = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", laterStage = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+      it("records a final approval that hands delivery back and leaves the hand-back to its finish report (fork APP-306)", async () => {
+        const issue = reviewIssue([finalStage]);
+        const handBack = { ...issue, executionState: { ...(issue.executionState as unknown as Record<string, unknown>), completionRequested: false } };
+        mockIssueService.getById.mockResolvedValue(handBack);
+        mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({ ...handBack, ...patch }));
+        const db = createRunContextDb();
+        const inserted: Array<{ table: string; values: Record<string, unknown> }> = [];
+        db.insert = vi.fn((table: Parameters<typeof getTableName>[0]) => ({ values: vi.fn((values: Record<string, unknown>) => {
+          inserted.push({ table: getTableName(table), values });
+          const rows = [{ id: randomUUID(), createdAt: new Date(), ...values }];
+          return Object.assign(Promise.resolve(), { returning: async () => rows });
+        }) })) as unknown as typeof db.insert;
+
+        const res = await request(createApp(runActor(), db)).patch(`/api/issues/${issueId}`)
+          .send({ status: "done", comment: "Approved: verified." });
+
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        const patch = mockIssueService.update.mock.calls[0]?.[1] as Record<string, any>;
+        // Neither the hand-back status nor its assignee is written: either would
+        // release this run's execution lock, and the task stays in review until
+        // paperclip_finish applies the hand-back.
+        expect(patch).not.toHaveProperty("status");
+        expect(patch).not.toHaveProperty("assigneeAgentId");
+        expect(patch).not.toHaveProperty("assigneeUserId");
+        expect(patch.executionState).toMatchObject({ status: "completed", lastDecisionOutcome: "approved", lastDecisionId: expect.any(String),
+          completionRequested: false, returnAssignee: { type: "agent", agentId: peerAgentId } });
+        const decision = inserted.find(row => row.table === "issue_execution_decisions")?.values;
+        expect(decision).toMatchObject({ id: patch.executionState.lastDecisionId, stageId: finalStage, outcome: "approved",
+          actorAgentId: ownerAgentId, createdByRunId: ownerRunId });
+        // The executor is woken when the finish report hands the task back, not now.
+        expect(mockHeartbeatService.wakeup).not.toHaveBeenCalledWith(peerAgentId, expect.anything());
+        expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+      });
+
+      it("keeps refusing a changes request sent as a status change", async () => {
+        mockIssueService.getById.mockResolvedValue(reviewIssue([finalStage]));
+
+        const res = await request(createApp(runActor())).patch(`/api/issues/${issueId}`)
+          .send({ status: "in_progress", comment: "Changes requested: fix the heading." });
+
+        expect(res.status, JSON.stringify(res.body)).toBe(409);
+        expect(res.body.details).toMatchObject({ code: "native_run_status_reported_by_finish" });
+        expect(res.body.error).toBe(ordinaryGuidance);
+        expect(mockIssueService.update).not.toHaveBeenCalled();
+      });
 
       it("records its final-stage approval and leaves the final status to its finish report", async () => {
         const issue = reviewIssue([finalStage]);
@@ -3593,9 +3784,12 @@ describe("agent issue mutation checkout ownership", () => {
         mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({ ...issue, ...patch }));
         const db = createRunContextDb();
         const inserted: Array<{ table: string; values: Record<string, unknown> }> = [];
-        db.insert = vi.fn((table: Parameters<typeof getTableName>[0]) => ({ values: vi.fn(async (values: Record<string, unknown>) => {
+        // Fork recordIssueExecutionDecision reads the inserted row back (`.returning()`).
+        db.insert = vi.fn((table: Parameters<typeof getTableName>[0]) => ({ values: vi.fn((values: Record<string, unknown>) => {
           inserted.push({ table: getTableName(table), values });
-        }) })) as typeof db.insert;
+          const rows = [{ id: randomUUID(), createdAt: new Date(), ...values }];
+          return Object.assign(Promise.resolve(), { returning: async () => rows });
+        }) })) as unknown as typeof db.insert;
 
         const res = await request(createApp(runActor(), db)).patch(`/api/issues/${issueId}`)
           .send({ status: "done", comment: "Approved: verified the heading and signup action." });
@@ -3636,6 +3830,59 @@ describe("agent issue mutation checkout ownership", () => {
 
       it("keeps refusing an intermediate approval that would hand the task to the next participant", async () => {
         mockIssueService.getById.mockResolvedValue(reviewIssue([finalStage, laterStage]));
+
+        const res = await request(createApp(runActor())).patch(`/api/issues/${issueId}`)
+          .send({ status: "done", comment: "Approved." });
+
+        expect(res.status, JSON.stringify(res.body)).toBe(409);
+        expect(res.body.details).toMatchObject({ code: "native_run_status_reported_by_finish", requestedStatus: "done" });
+        expect(mockIssueService.update).not.toHaveBeenCalled();
+      });
+
+      it("directs an intermediate approval to the status-free decision that hands off to the next stage", async () => {
+        const approverAgentId = "55555555-5555-4555-8555-555555555555";
+        const base = reviewIssue([finalStage]);
+        const issue = { ...base, executionPolicy: { mode: "normal", commentRequired: true, stages: [reviewStage(finalStage),
+          { id: laterStage, type: "approval", approvalsNeeded: 1,
+            participants: [{ id: `${laterStage.slice(0, -1)}f`, type: "agent", agentId: approverAgentId, userId: null }] }] } };
+        mockIssueService.getById.mockResolvedValue(issue);
+        mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({ ...issue, ...patch }));
+        // No queued user response waits on this reviewer.
+        const db = createRunContextDb({}, ownerAgentId, ownerRunId, [], true);
+        const inserted: Array<{ table: string; values: Record<string, unknown> }> = [];
+        db.insert = vi.fn((table: Parameters<typeof getTableName>[0]) => ({ values: vi.fn((values: Record<string, unknown>) => {
+          inserted.push({ table: getTableName(table), values });
+          const rows = [{ id: randomUUID(), createdAt: new Date(), ...values }];
+          return Object.assign(Promise.resolve(), { returning: async () => rows });
+        }) })) as unknown as typeof db.insert;
+        const app = createApp(runActor(), db);
+
+        const refused = await request(app).patch(`/api/issues/${issueId}`).send({ status: "done", comment: "Approved." });
+
+        expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+        expect(refused.body.details).toMatchObject({ code: "native_run_status_reported_by_finish", requestedStatus: "done" });
+        expect(refused.body.error).toContain('{"decision":"approve","comment":"<your decision and the evidence you checked>"}');
+        expect(refused.body.error).toContain('omit "status"');
+        expect(refused.body.error).not.toMatch(/reportedWorkDisposition "needs_review"/);
+        expect(mockIssueService.update).not.toHaveBeenCalled();
+
+        // Following only that guidance records the decision and starts the next stage.
+        const retried = await request(app).patch(`/api/issues/${issueId}`).send({ decision: "approve", comment: "Approved." });
+
+        expect(retried.status, JSON.stringify(retried.body)).toBe(200);
+        const patch = mockIssueService.update.mock.calls[0]?.[1] as Record<string, any>;
+        expect(patch).toMatchObject({ status: "in_review", assigneeAgentId: approverAgentId });
+        expect(patch.executionState).toMatchObject({ status: "pending", currentStageId: laterStage, currentStageType: "approval",
+          currentParticipant: { type: "agent", agentId: approverAgentId }, completedStageIds: [finalStage] });
+        expect(inserted.find(row => row.table === "issue_execution_decisions")?.values).toMatchObject({
+          stageId: finalStage, outcome: "approved", actorAgentId: ownerAgentId, createdByRunId: ownerRunId });
+        expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+      });
+
+      it("keeps refusing the approval while recovery still holds the pending stage blocked", async () => {
+        // Recovery restores `in_review` when it admits the reviewer again; the
+        // route itself never accepts a stage decision from a blocked task.
+        mockIssueService.getById.mockResolvedValue({ ...reviewIssue([finalStage]), status: "blocked" });
 
         const res = await request(createApp(runActor())).patch(`/api/issues/${issueId}`)
           .send({ status: "done", comment: "Approved." });
@@ -3766,6 +4013,123 @@ describe("agent issue mutation checkout ownership", () => {
       expect(res.body).toMatchObject({ status: "in_review" });
       expect(mockIssueService.update).toHaveBeenCalledTimes(1);
       expect(mockIssueService.update.mock.calls[0]?.[1]).toMatchObject({ status: "in_review" });
+    });
+  });
+
+  // APP-1133: a blocked issue whose only blockers are cancelled could not be
+  // closed by its agent owner, because cancelled blockers count as unresolved.
+  describe("closing an issue whose blockers are cancelled", () => {
+    const cancelledBlockerId = "77777777-7777-4777-8777-777777777771";
+    const openBlockerId = "77777777-7777-4777-8777-777777777772";
+    function readiness(blockers: Array<{ id: string; status: "cancelled" | "todo" }>) {
+      return {
+        issueId,
+        blockerIssueIds: blockers.map((blocker) => blocker.id),
+        unresolvedBlockerIssueIds: blockers.map((blocker) => blocker.id),
+        unresolvedBlockerCount: blockers.length,
+        cancelledBlockerIssueIds: blockers.filter((blocker) => blocker.status === "cancelled").map((blocker) => blocker.id),
+        pendingFinalizeBlockerIssueIds: [],
+        allBlockersDone: false,
+        isDependencyReady: false,
+      };
+    }
+
+    it.each(["cancelled", "done"])("lets the agent owner move it to %s when every unresolved blocker is cancelled", async (status) => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId }));
+      mockIssueService.getDependencyReadiness.mockResolvedValue(readiness([{ id: cancelledBlockerId, status: "cancelled" }]));
+      const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`).send({ status });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledWith(issueId, expect.objectContaining({ status }),
+        expect.anything(), undefined, expect.any(Array));
+    });
+
+    it.each(["cancelled", "done"])("keeps the 409 for %s while a blocker is still open", async (status) => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId }));
+      mockIssueService.getDependencyReadiness.mockResolvedValue(readiness([
+        { id: cancelledBlockerId, status: "cancelled" },
+        { id: openBlockerId, status: "todo" },
+      ]));
+      const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`).send({ status });
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.error).toBe("Issue follow-up blocked by unresolved blockers");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it.each(["todo", "in_progress"])("still refuses to resume to %s past a cancelled blocker", async (status) => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId }));
+      mockIssueService.getDependencyReadiness.mockResolvedValue(readiness([{ id: cancelledBlockerId, status: "cancelled" }]));
+      const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`).send({ status });
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.error).toBe("Issue follow-up blocked by unresolved blockers");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("rejects replacementIssueId without a move to cancelled", async () => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "in_progress", assigneeAgentId: ownerAgentId }));
+      const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`)
+        .send({ status: "done", replacementIssueId: openBlockerId });
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("rejects a replacement from another company before cancelling", async () => {
+      mockIssueService.getById.mockImplementation(async (id: string) => id === issueId
+        ? makeIssue({ status: "in_progress", assigneeAgentId: ownerAgentId })
+        : makeIssue({ id, companyId: "99999999-9999-4999-8999-999999999999" }));
+      const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`)
+        .send({ status: "cancelled", replacementIssueId: openBlockerId });
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.error).toBe("Replacement issue must belong to the same company");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("passes a same-company replacement to the cancel", async () => {
+      mockIssueService.getById.mockImplementation(async (id: string) => id === issueId
+        ? makeIssue({ status: "in_progress", assigneeAgentId: ownerAgentId })
+        : makeIssue({ id, identifier: "PAP-1650", status: "todo" }));
+      const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`)
+        .send({ status: "cancelled", replacementIssueId: openBlockerId });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledWith(issueId,
+        expect.objectContaining({ status: "cancelled", replacementIssueId: openBlockerId }),
+        expect.anything(), undefined, expect.any(Array));
+    });
+
+    // APP-7449: `dependentDisposition` rides only on a cancel and is checked before it.
+    it.each([
+      [{ status: "done", dependentDisposition: "clear" }, "dependent_disposition_requires_cancel"],
+      [{ status: "cancelled", dependentDisposition: "repoint" }, "repoint_blocker_required"],
+      [{ status: "cancelled", dependentDisposition: "clear", repointBlockerIssueId: openBlockerId }, "repoint_blocker_requires_repoint"],
+    ])("rejects %j with 422", async (body, code) => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "in_progress", assigneeAgentId: ownerAgentId }));
+      const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`).send(body);
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.details).toMatchObject({ code });
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("rejects a repoint to a cancelled or foreign issue before cancelling", async () => {
+      for (const target of [{ status: "cancelled" }, { companyId: "99999999-9999-4999-8999-999999999999" }]) {
+        mockIssueService.getById.mockImplementation(async (id: string) => id === issueId
+          ? makeIssue({ status: "in_progress", assigneeAgentId: ownerAgentId })
+          : makeIssue({ id, ...target }));
+        const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`)
+          .send({ status: "cancelled", dependentDisposition: "repoint", repointBlockerIssueId: openBlockerId });
+        expect(res.status, JSON.stringify(res.body)).toBe(422);
+      }
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("passes the planned disposition to the cancel and returns its summary", async () => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "in_progress", assigneeAgentId: ownerAgentId }));
+      const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`)
+        .send({ status: "cancelled", dependentDisposition: "clear" });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const data = mockIssueService.update.mock.calls[0]?.[1];
+      expect(data).toMatchObject({ status: "cancelled",
+        cancelDependentDisposition: { disposition: "clear", authorizedDependentIssueIds: [] } });
+      expect(data).not.toHaveProperty("dependentDisposition");
+      expect(res.body.dependentDisposition).toEqual({ disposition: "clear", repointBlockerIssueId: null, affected: [], skipped: [] });
     });
   });
 

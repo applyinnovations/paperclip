@@ -583,7 +583,7 @@ export function skillPackageStore(
           const saved = await withPackageIo(() => withDedicatedDbConnection(cacheOwner, async database => {
             const [legacy] = await database.select({ files: snapshots.fileInventory }).from(snapshots).where(scope(row.companyId, row.id));
             return legacy?.files.length ? skillPackageManifestBytes(skillPackageManifest(legacy.files)) : null;
-          }), signal);
+          }, { applicationName: "paperclip-skill-package" }), signal);
           if (saved && packageSha256(saved) === row.storage!.manifestSha256) bytes = saved;
           else if (row.restorable) bytes = skillPackageManifestBytes((await restoreRecipe(row)).manifest);
           else throw error;
@@ -594,7 +594,7 @@ export function skillPackageStore(
         bytes = await withPackageIo(() => withDedicatedDbConnection(cacheOwner, async database => {
           const files = await legacyFiles(row, database);
           return row.storage ? null : skillPackageManifestBytes(skillPackageManifest(files));
-        }), signal);
+        }, { applicationName: "paperclip-skill-package" }), signal);
         if (!bytes) return manifestFor(row, signal);
       }
       return publishManifest(row, paths, key, bytes, signal);

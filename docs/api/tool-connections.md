@@ -211,3 +211,13 @@ The caller needs company access and `connections:profiles`. Returns the effectiv
 - `full` (default, or when `view` is omitted): hydrates full `ToolCatalogEntry` records for `allowedTools`, including `description`, `inputSchema`, `outputSchema`, `annotations`, and `icons`.
 - `summary` (`?view=summary`): returns compact `ToolCatalogSummaryEntry` rows (`id`, `connectionId`, `toolName`, `title`, `riskLevel`, `isReadOnly`, `isWrite`, `isDestructive`) and stripped profile `entries`/`bindings` so Permissions UI callers avoid transferring large tool schemas.
 - `connections` (`?view=connections`): skips per-tool catalog hydration and returns only four fields — `agentId`, `profileIds` (effective active profile IDs), `allowedConnectionIds` (sorted distinct connection IDs with at least one allowed active tool under the effective profile rules and install boundaries), and `installedConnections` — for surfaces such as Agent Identity widgets that do not render individual tools.
+
+## Report an interactive Claude Code window
+
+```
+POST /api/companies/{companyId}/ai-connections/{connectionId}/claude-status-line
+```
+
+An authenticated Board CLI owner with connection management access can report a personal reading for an active Claude subscription. The caller must be the original creator of both the connection and grant and the only authorized human on that grant. The server checks the binding again on each metrics scrape. This endpoint cannot update provider quota or affect admission.
+
+Send a JSON object with `grantId` (UUID), `observedAt` (Unix seconds within the last minute) and at least one of `five_hour` or `seven_day`. Each window requires `used_percentage` (0–100) and accepts `resets_at` (upcoming Unix seconds within that period). Extra fields are rejected. A valid submission returns `204`. Identical readings do not extend freshness. The window expires at reset or 30 minutes after the last distinct reading, whichever comes first.

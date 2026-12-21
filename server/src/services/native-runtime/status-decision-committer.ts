@@ -82,7 +82,16 @@ import {
   resolveExternalChatResponseWaitAuthorizationInTransaction,
 } from "./chat-attachment-reuse.js";
 import { issueService } from "../issues.js";
-import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, completionReviewStageEntry } from "../issue-execution-policy.js";
+import {
+  COMPLETION_REVIEW_STAGE_REASON,
+  COMPLETION_REVIEW_STAGE_REJECTED_REASON,
+  EXECUTION_STAGE_HAND_BACK_REASON,
+  FINAL_APPROVAL_HAND_BACK_ALLOWED_ACTIONS,
+  completionReviewStageEntry,
+  finalStageApprovalOutcome,
+  parseIssueExecutionState,
+} from "../issue-execution-policy.js";
+import { executionStageApprovalByRun, executionStageApprovedByRun } from "./execution-stage-approval.js";
 import { companySkillService } from "../company-skills.js";
 import { syncRoutineRunStatusForIssue } from "../routine-run-status.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
@@ -1727,6 +1736,18 @@ async function materializeDecisionEffect(input: {
   return assertNeverEffect(effect);
 }
 
+/** Whether the run recorded the final-stage approval on the task's current state (unlocked read). */
+async function runRecordedFinalStageApproval(db: Db, input: { companyId: string; issueId: string; runId: string }) {
+  const [row] = await db.select({ agentId: heartbeatRuns.agentId, executionState: issues.executionState })
+    .from(heartbeatRuns)
+    .innerJoin(issues, and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)))
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
+    .limit(1);
+  if (!row?.agentId) return false;
+  return executionStageApprovedByRun(db, { id: input.runId, companyId: input.companyId, agentId: row.agentId },
+    { id: input.issueId, executionState: row.executionState });
+}
+
 export async function commitNativeStatusDecision(input: {
   db: Db;
   companyId: string;
@@ -1762,6 +1783,11 @@ export async function commitNativeStatusDecision(input: {
     resultId: string;
     gateId: string;
   };
+  /**
+   * The caller found that this run recorded the final-stage approval that
+   * closes the task. A hint only: it is re-verified under the issue lock.
+   */
+  executionStageApprovedByRun?: boolean;
 }) {
   if (input.decision.reasonCode === null) {
     throw new Error("native_status_reason_code_required");
@@ -1777,7 +1803,11 @@ export async function commitNativeStatusDecision(input: {
     throw new Error("native_provider_failure_owner_required");
   }
   let verifiedMergedPullRequests: ReadonlySet<string> | undefined;
-  if (input.decision.statusAction === "done") {
+  // A stage reviewer closing the task with its own recorded final-stage
+  // approval delivered the review, not the implementer's pull request or files.
+  const closesByOwnStageApproval = input.decision.statusAction === "done" &&
+    (input.executionStageApprovedByRun ?? await runRecordedFinalStageApproval(input.db, input));
+  if (input.decision.statusAction === "done" && !closesByOwnStageApproval) {
     try { verifiedMergedPullRequests = await verifyNativePullRequestCompletion(input.db, input); }
     catch (error) {
       if (error instanceof NativePullRequestCompletionError) throw new NativeStatusRaceError();
@@ -1982,7 +2012,8 @@ export async function commitNativeStatusDecision(input: {
       companyId: input.companyId, issueId: input.issueId, runId: input.runId,
     })) throw new NativeStatusRaceError();
     if ((input.decision.statusAction === "done" || input.decision.reasonCode === COMPLETION_REVIEW_STAGE_REASON ||
-        input.decision.reasonCode === COMPLETION_REVIEW_STAGE_REJECTED_REASON) &&
+        input.decision.reasonCode === COMPLETION_REVIEW_STAGE_REJECTED_REASON ||
+        input.decision.reasonCode === EXECUTION_STAGE_HAND_BACK_REASON) &&
         !isConversation(issue) && heldByAnotherRun(issue, input.runId)) {
       throw new NativeStatusRaceError();
     }
@@ -1998,7 +2029,12 @@ export async function commitNativeStatusDecision(input: {
       input.decision.reasonCode === COMPLETION_REVIEW_STAGE_REASON &&
       Boolean(issue.resultSchemaRef) &&
       !isConversation(issue);
-    if (input.decision.statusAction === "done" || enteringConfiguredReviewWithSchema) {
+    // Re-verify the stage approval under the issue lock; a concurrent change
+    // falls through to the deliverable checks and fails closed.
+    const lockedStageApproved = closesByOwnStageApproval && Boolean(originRun?.agentId &&
+      await executionStageApprovedByRun(tx as unknown as Db,
+        { id: input.runId, companyId: input.companyId, agentId: originRun.agentId }, issue));
+    if ((input.decision.statusAction === "done" && !lockedStageApproved) || enteringConfiguredReviewWithSchema) {
       try {
         const [saved] = await tx.select({ context: heartbeatRuns.contextSnapshot, receipts: heartbeatRuns.resultJson,
           envelope: nativeRunResults.resultJson }).from(heartbeatRuns)
@@ -2524,6 +2560,24 @@ export async function commitNativeStatusDecision(input: {
               blocksToMaterialize: [validatedResultSchemaBlock],
             })
           : null;
+      // Fork APP-306: this run's final-stage approval hands delivery back to
+      // the executor. Re-derive the outcome from the locked task and its saved
+      // decision, as the issue route decides it; a changed task makes the
+      // saved decision stale.
+      let handBack: { outcome: Extract<ReturnType<typeof finalStageApprovalOutcome>, { kind: "hand_back" }>;
+        approval: { stageId: string; stageType: string } } | null = null;
+      if (reasonCode === EXECUTION_STAGE_HAND_BACK_REASON) {
+        const approval = originRun?.agentId && issue.status === "in_review" &&
+          issue.assigneeAgentId === originRun.agentId && !issue.assigneeUserId
+          ? await executionStageApprovalByRun(tx as unknown as Db,
+            { id: input.runId, companyId: input.companyId, agentId: originRun.agentId }, issue)
+          : null;
+        const outcome = approval ? finalStageApprovalOutcome(parseIssueExecutionState(issue.executionState)) : null;
+        if (!approval || outcome?.kind !== "hand_back" || outcome.status !== input.decision.toStatus) {
+          throw new NativeStatusRaceError();
+        }
+        handBack = { outcome, approval };
+      }
       const projected = await issueService(tx as unknown as Db).update(
         input.issueId,
         {
@@ -2535,6 +2589,7 @@ export async function commitNativeStatusDecision(input: {
           statusVersion: input.priorStatusVersion + 1,
           lastStatusDecisionId: decisionRow.id,
           unblockDescriptor: input.decision.unblockDescriptor,
+          ...(handBack ? handBack.outcome.assigneePatch : {}),
           actorAgentId: originRun?.agentId ?? null,
           actorUserId: null,
         },
@@ -2555,6 +2610,22 @@ export async function commitNativeStatusDecision(input: {
           lastDecisionOutcome: state.lastDecisionOutcome, allowedActions: ["approve", "request_changes"] };
         await enqueueWake({ tx: tx as unknown as Db, companyId: input.companyId, issueId: input.issueId,
           agentId: participant.agentId, reason, idempotencyKey: `native-status:${decisionRow.id}:execution-stage`,
+          payload: { mutation: "update", executionStage },
+          contextSnapshot: { executionStage, executionStageSource: "issue.execution_stage" } });
+      }
+      // The executor gets the task back with the same wake the issue route
+      // sends for a hand-back approval.
+      const returnAssignee = handBack?.outcome.returnAssignee;
+      if (handBack && returnAssignee?.type === "agent" && returnAssignee.agentId) {
+        const state = parseIssueExecutionState(updated.executionState);
+        const executionStage = { wakeRole: "executor", stageId: handBack.approval.stageId,
+          stageType: handBack.approval.stageType, currentParticipant: state?.currentParticipant ?? null,
+          returnAssignee, reviewRequest: state?.reviewRequest ?? null,
+          lastDecisionOutcome: state?.lastDecisionOutcome ?? null,
+          allowedActions: [...FINAL_APPROVAL_HAND_BACK_ALLOWED_ACTIONS] };
+        await enqueueWake({ tx: tx as unknown as Db, companyId: input.companyId, issueId: input.issueId,
+          agentId: returnAssignee.agentId, reason: "issue_assigned",
+          idempotencyKey: `native-status:${decisionRow.id}:execution-stage-hand-back`,
           payload: { mutation: "update", executionStage },
           contextSnapshot: { executionStage, executionStageSource: "issue.execution_stage" } });
       }

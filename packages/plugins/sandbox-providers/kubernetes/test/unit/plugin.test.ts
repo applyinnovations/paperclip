@@ -15,6 +15,28 @@ describe("plugin", () => {
     expect(result.ok).toBe(true);
   });
 
+  it.each([330_000, 15_000])("preserves an explicit %i ms host timeout when saving proxy settings", async (timeoutMs) => {
+    const result = await plugin.definition.onEnvironmentValidateConfig!({
+      driverKey: "kubernetes",
+      config: {
+        inCluster: true,
+        timeoutMs,
+        egressMode: "proxy",
+        egressProxy: { url: "http://proxy.svc:3128", enforcement: "observe" },
+      },
+    });
+    expect(result.ok).toBe(true);
+    expect(result.normalizedConfig).toMatchObject({ timeoutMs, podStartTimeoutSec: 300, egressMode: "proxy" });
+  });
+
+  it.each([0, -1, 1.5, 86_400_001])("rejects an invalid host timeout of %i ms", async (timeoutMs) => {
+    const result = await plugin.definition.onEnvironmentValidateConfig!({
+      driverKey: "kubernetes",
+      config: { inCluster: true, timeoutMs },
+    });
+    expect(result.ok).toBe(false);
+  });
+
   it("validateConfig rejects missing auth", async () => {
     const result = await plugin.definition.onEnvironmentValidateConfig!({
       driverKey: "kubernetes",
@@ -73,7 +95,7 @@ describe("plugin", () => {
     expect(result.status).toBe("ok");
   });
 
-  it("validateConfig warns about FQDN limitation in standard mode", async () => {
+  it("validateConfig warns that standard mode can't enforce the hostname list and refuses new sandboxes", async () => {
     const result = await plugin.definition.onEnvironmentValidateConfig!({
       driverKey: "kubernetes",
       config: { inCluster: true, adapterType: "claude_local" },
@@ -81,6 +103,7 @@ describe("plugin", () => {
     expect(result.ok).toBe(true);
     expect(result.warnings).toBeDefined();
     expect(result.warnings?.some((w) => w.includes("api.anthropic.com"))).toBe(true);
+    expect(result.warnings?.some((w) => w.includes("public IPv4"))).toBe(false);
   });
 
   it("validateConfig does NOT warn when egressMode is cilium", async () => {

@@ -293,6 +293,10 @@ describe("createLeaderGatedPluginJobScheduler", () => {
         activeJobIds: [],
         tickCount: 1,
         lastTickAt: null,
+        lastTickCompletedAt: null,
+        tickFailureCount: 0,
+        tickTimeoutCount: 0,
+        jobs: [],
       })),
     };
 
@@ -347,6 +351,10 @@ describe("createLeaderGatedPluginJobScheduler", () => {
         activeJobIds: [],
         tickCount: 0,
         lastTickAt: null,
+        lastTickCompletedAt: null,
+        tickFailureCount: 0,
+        tickTimeoutCount: 0,
+        jobs: [],
       })),
     };
 

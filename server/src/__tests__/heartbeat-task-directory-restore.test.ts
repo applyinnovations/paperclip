@@ -17,7 +17,7 @@ import {
   heartbeatRuns,
   issues,
 } from "@paperclipai/db";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import { heartbeatService } from "../services/heartbeat.ts";
 import { materializeIsolatedTaskDirectory } from "../services/isolated-task-directory.js";
@@ -55,8 +55,7 @@ describe.skipIf(!support.supported)("heartbeat resume of a removed task director
     vi.unstubAllEnvs();
   });
   afterAll(async () => {
-    await db.$client.end();
-    await database.cleanup();
+    await closeTestDatabase(db, database);
     await fs.rm(root, { recursive: true, force: true });
   }, 60_000);
 

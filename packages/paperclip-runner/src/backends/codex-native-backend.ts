@@ -182,6 +182,9 @@ function createTransportBackedNativeSessionBackend(
       ...(input.provider.kind === "codex" && "reasoningEffort" in input.provider && input.provider.reasoningEffort
         ? { reasoningEffort: input.provider.reasoningEffort }
         : {}),
+      ...(input.provider.kind === "codex" && "cyberAccessProgram" in input.provider && input.provider.cyberAccessProgram
+        ? { cyberAccessProgram: input.provider.cyberAccessProgram }
+        : {}),
       // Runnerd owns provider permissions for non-Codex facades. Their
       // Codex-compatible surface must never open a second approval channel.
       approvalPolicy:

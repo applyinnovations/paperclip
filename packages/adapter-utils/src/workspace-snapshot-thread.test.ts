@@ -25,6 +25,17 @@ afterEach(async () => {
 });
 
 describe("workspace snapshot threads", () => {
+  it("cancels queued and active captures without losing a worker slot", async () => {
+    const root = await fixture();
+    const controller = new AbortController();
+    const captures = Array.from({ length: 3 }, () =>
+      captureDirectorySnapshotOffThread(root, { diskBacked: true, signal: controller.signal }));
+    const results = Promise.allSettled(captures);
+    controller.abort(new Error("fenced"));
+    expect(await results).toEqual(captures.map(() => ({ status: "rejected", reason: controller.signal.reason })));
+    snapshots.push(await captureDirectorySnapshotOffThread(root, { diskBacked: true }));
+  });
+
   it("preserves snapshot entries, digest, exclusions, modes and links across the thread boundary", async () => {
     const root = await fixture(), outside = await fixture();
     await fs.mkdir(path.join(root, "nested"));

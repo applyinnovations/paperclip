@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  createRoutineSchema,
   routineRevisionSnapshotV1Schema,
   routineVariableSchema,
   updateRoutineSchema,
@@ -130,5 +131,36 @@ describe("routine validators", () => {
       type: "date",
       defaultValue: 20240229,
     })).toThrow(/YYYY-MM-DD/);
+  });
+
+  it("accepts coalesce_if_pending in create, update, and revision snapshot schemas", () => {
+    expect(createRoutineSchema.parse({
+      title: "Alert intake",
+      concurrencyPolicy: "coalesce_if_pending",
+    }).concurrencyPolicy).toBe("coalesce_if_pending");
+
+    expect(updateRoutineSchema.parse({
+      concurrencyPolicy: "coalesce_if_pending",
+    }).concurrencyPolicy).toBe("coalesce_if_pending");
+
+    expect(routineRevisionSnapshotV1Schema.parse({
+      version: 1,
+      routine: {
+        id: routineId,
+        companyId,
+        projectId: null,
+        goalId: null,
+        parentIssueId: null,
+        title: "Alert intake",
+        description: null,
+        assigneeAgentId: null,
+        priority: "medium",
+        status: "active",
+        concurrencyPolicy: "coalesce_if_pending",
+        catchUpPolicy: "skip_missed",
+        variables: [],
+      },
+      triggers: [],
+    }).routine.concurrencyPolicy).toBe("coalesce_if_pending");
   });
 });

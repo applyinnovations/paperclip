@@ -88,7 +88,10 @@ export function interruptionEligibility(input: { now: Date; companyId: SQL; issu
       and (saved.evidence->>'runId' = source.id::text or (saved.evidence->>'runId' is null and saved.evidence->>'sourceRunId' = source.id::text))
       and saved.evidence ?| array['workspaceRestoreRecovery', 'workspaceRestoreFailure', 'systemRecovery']
       and coalesce(saved.evidence#>>'{systemRecovery,state}', '') <> 'exhausted'))`;
-  const recent = source(sql`(${continuesAutomaticallySql("source")} or ${systemRetriedSource}
+  // A recovery attempt has previousRunId even when bootstrap cannot possibly
+  // succeed on the installed pack. Only an explicit Retry may restart it.
+  const recent = source(sql`source.error_code IS DISTINCT FROM 'runner_remote_provider_artifact_incompatible'
+    and (${continuesAutomaticallySql("source")} or ${systemRetriedSource}
       or (${continuationCauseIsSystemOwnedSql("source")} and (${savedFilesLost} or ${setupFailedAfterWork})))
     and greatest(source.finished_at, (select max(held.finished_at) from ${heartbeatRuns} held where ${refusedLater})) > ${since}`);
   return { recent, personAsked };

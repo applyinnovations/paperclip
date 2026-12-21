@@ -36,7 +36,7 @@ export const maintenanceTest = it.extend<{ databaseUrl: string }>({
             );
           }
         } finally {
-          await fixture.$client.end();
+          await fixture.$client.end({ timeout: 1 });
         }
       }
       await use(databaseUrl);

@@ -15,6 +15,7 @@ import {
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import {
+  closeTestDatabase,
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
@@ -39,8 +40,7 @@ describeEmbeddedPostgres("reassigning a task whose previous assignee's run has n
   }, 30_000);
 
   afterAll(async () => {
-    await db?.$client.end();
-    await tempDb?.cleanup();
+    await closeTestDatabase(db, tempDb);
   });
 
   function app(companyId: string) {

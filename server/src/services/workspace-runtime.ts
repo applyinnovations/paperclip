@@ -15,7 +15,7 @@ import { ownerFolderOf, withServerGit, ifGitFails, ifGitGivesNoResult, throwIfRe
 import { withServerGitNetwork } from "@paperclipai/adapter-utils/server-git-network";
 import { serverGit } from "./server-git.js";
 import { ownTaskRepository, prepareTaskRepository } from "./task-repository-preparation.js";
-import { assertCurrentWorkspaceSourceHeld, workspaceSourceIdentities, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
+import { assertCurrentWorkspaceSourceHeld, currentWorkspaceSourceSignal, workspaceSourceIdentities, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 export { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -130,6 +130,7 @@ import {
 } from "./runtime-exposure/port-reservation.js";
 import { resolveTailscaleDnsName } from "./runtime-exposure/tailscale-hostname.js";
 import { collectNestedRepositoryWorktrees, releaseNestedRepositoryWorktrees } from "./nested-repository-worktrees.js";
+import { selfHealGitWorktreeTarget } from "./git-worktree-self-heal.js";
 
 export function resolveShell(): string {
   const fallback = process.platform === "win32" ? "sh" : "/bin/sh";
@@ -911,11 +912,12 @@ async function startProcess(input: {
   }>((resolve, reject) => {
     // A deadline-bound command runs in its own process group, so its hooks and
     // helpers stop with it instead of holding the output pipes open.
+    const detached = input.timeoutMs !== undefined && process.platform !== "win32";
     const child = spawn(input.command, input.args, {
       cwd: input.cwd,
       stdio: ["ignore", "pipe", "pipe"],
       env: input.env ?? process.env,
-      detached: input.timeoutMs !== undefined && process.platform !== "win32",
+      detached,
     });
     const stdout = createProcessOutputCapture(input.maxStdoutBytes ?? DEFAULT_EXECUTE_PROCESS_OUTPUT_BYTES);
     const stderr = createProcessOutputCapture(input.maxStderrBytes ?? DEFAULT_EXECUTE_PROCESS_OUTPUT_BYTES);
@@ -927,9 +929,12 @@ async function startProcess(input: {
     });
     let timedOut = false;
     let killTimer: ReturnType<typeof setTimeout> | null = null;
+    // A source lock that loses its lease stops the subprocesses it started.
+    const lease = currentWorkspaceSourceSignal();
+    let leaseLost = false;
     const signal = (name: NodeJS.Signals) => {
       try {
-        if (child.pid && process.platform !== "win32") process.kill(-child.pid, name);
+        if (child.pid && detached) process.kill(-child.pid, name);
         else child.kill(name);
       } catch { /* already exited */ }
     };
@@ -939,9 +944,20 @@ async function startProcess(input: {
       settled = true;
       if (deadline) clearTimeout(deadline);
       if (killTimer) clearTimeout(killTimer);
-      if (timedOut) stderr.append(`\n${input.command} timed out after ${input.timeoutMs} ms`);
+      lease?.removeEventListener("abort", stopForLease);
+      if (leaseLost) stderr.append(`\n${input.command} stopped: its workspace source lock was lost`);
+      else if (timedOut) stderr.append(`\n${input.command} timed out after ${input.timeoutMs} ms`);
       resolve({ stdout, stderr, code: timedOut ? null : code });
     };
+    function stopForLease() {
+      if (settled || timedOut) return;
+      leaseLost = timedOut = true;
+      signal("SIGTERM");
+      killTimer = setTimeout(() => signal("SIGKILL"), 5_000);
+      killTimer.unref?.();
+    }
+    if (lease?.aborted) stopForLease();
+    else lease?.addEventListener("abort", stopForLease, { once: true });
     const deadline = input.timeoutMs === undefined ? null : setTimeout(() => {
       timedOut = true;
       signal("SIGTERM");
@@ -998,6 +1014,15 @@ async function runGit(args: string[], cwd: string, opts?: {
     throw Object.assign(new Error(proc.stderr.trim() || proc.stdout.trim() || `git ${args.join(" ")} failed`), { killed: proc.code === null });
   }
   return proc.stdout.trim();
+}
+
+/** Runs git and resolves to stdout and stderr together; some commands (`worktree prune --verbose`) report on stderr. */
+async function runGitCombinedOutput(args: string[], cwd: string): Promise<string> {
+  const proc = await executeProcess({ command: "git", args, cwd });
+  if (proc.code !== 0) {
+    throw new Error(proc.stderr.trim() || proc.stdout.trim() || `git ${args.join(" ")} failed`);
+  }
+  return [proc.stdout, proc.stderr].filter(Boolean).join("\n").trim();
 }
 
 async function runExpensiveGitStatus(input: {
@@ -3741,6 +3766,33 @@ export async function realizeExecutionWorkspace(input: {
     return { validation, branchName, warnings: [] };
   }
 
+  const registeredBeforeHeal = await findRegisteredGitWorktreeByBranch(repoRoot, branchName);
+  const selfHeal = await selfHealGitWorktreeTarget({
+    repoRoot,
+    // Only managed paths: a registration outside the worktree parent is never cleared here.
+    targetPaths: [
+      worktreePath,
+      ...(registeredBeforeHeal && !path.relative(worktreeParentDir, registeredBeforeHeal).startsWith("..")
+        ? [registeredBeforeHeal]
+        : []),
+    ],
+    runGit: runGitCombinedOutput,
+  });
+  if (selfHeal.actions.length > 0 || selfHeal.prunedRegistrations.length > 0) {
+    logger.info(
+      {
+        issueId: input.issue?.id ?? null,
+        heartbeatRunId: input.heartbeatRunId ?? null,
+        repoRoot,
+        worktreePath,
+        actions: selfHeal.actions,
+        prunedRegistrations: selfHeal.prunedRegistrations,
+      },
+      "git worktree self-heal cleared stale worktree state before setup",
+    );
+  }
+  baseRefreshWarnings.push(...selfHeal.warnings);
+
   const existingWorktree = await directoryExists(worktreePath);
   if (existingWorktree) {
     const reusable = await validateReusableWorktree(worktreePath);
@@ -4278,7 +4330,7 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
     ) {
       throw error;
     }
-    if (!realized.branchCreatedByRuntime) {
+    if (!realized.branchCreatedByRuntime && !savedCommit) {
       throw new Error(
         `Execution workspace "${worktreePath}" cannot be restored because its operator-owned branch "${branchName}" no longer exists.`,
       );
@@ -4338,7 +4390,7 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
     worktreePath,
     warnings: [...restoreRefreshWarnings, ...baseDrift.warnings],
     created,
-    branchCreatedByRuntime: realized.branchCreatedByRuntime || created,
+    branchCreatedByRuntime: realized.branchCreatedByRuntime || (created && !savedCommit),
     baseRefSha:
       recordedBaseRefSha
       ?? (created ? restoreCurrentBaseRefSha : baseDrift.branchBaseRefSha)
@@ -4620,6 +4672,11 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
             successMessage: `Removed git worktree ${workspacePath}\n`,
             failureLabel: `git worktree remove ${workspacePath}`,
           });
+          logger.info(
+            { issueId: input.workspace.sourceIssueId, workspaceId: input.workspace.id, worktreePath: workspacePath,
+              reason: "execution_workspace_cleanup" },
+            "removed git worktree",
+          );
         } catch (err) {
           warnings.push(err instanceof Error ? err.message : String(err));
         }

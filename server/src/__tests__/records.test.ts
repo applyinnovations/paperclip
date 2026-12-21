@@ -253,10 +253,18 @@ describeEmbeddedPostgres("Record Databases service, REST API, and Runner catalog
       .expect(201);
     expect(createdDb.body.path).toBe("aeo/competitors");
 
-    const upserted = await request(app)
+    await request(app)
       .post(`/api/companies/${companyId}/record-databases/aeo%2Fcompetitors/records/upsert`)
       .set("Authorization", `Bearer ${seoAgentToken}`)
       .set("X-Paperclip-Run-Id", "synthetic-local-cli-run")
+      .send({ title: "Invalid run" })
+      .expect(400)
+      .expect(({ body }) => expect(body.details?.code).toBe("invalid_run_id_header"));
+
+    const upserted = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/aeo%2Fcompetitors/records/upsert`)
+      .set("Authorization", `Bearer ${seoAgentToken}`)
+      .set("X-Paperclip-Run-Id", randomUUID())
       .send({
         title: "LangGraph",
         properties: { domain: "https://langchain-ai.github.io/langgraph/" },

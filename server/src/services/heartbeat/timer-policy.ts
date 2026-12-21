@@ -4,6 +4,8 @@ import { and, eq, gte, lt, notInArray, sql, isNull, inArray, type SQL } from "dr
 import { asBoolean, asNumber, parseObject } from "../../adapters/utils.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../heartbeat-policy.js";
 import { nonIdleSlackIssueCondition } from "../slack-conversation-state.js";
+import { effectiveMaxConcurrentRuns, nextCapIncreaseAt } from "./concurrency-schedule.js";
+import { parseConcurrencySchedule } from "@paperclipai/shared";
 
 const HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT = AGENT_DEFAULT_MAX_CONCURRENT_RUNS;
 const HEARTBEAT_MAX_CONCURRENT_RUNS_MIN = 1;
@@ -22,7 +24,8 @@ function normalizeMaxConcurrentRuns(value: unknown) {
   );
 }
 
-/** The same limit as `parseHeartbeatPolicy(agent).maxConcurrentRuns`, read in SQL. */
+/** The base limit `parseHeartbeatPolicy(agent).maxConcurrentRuns` falls back to, read in SQL. It ignores
+ * `heartbeat.concurrencySchedule`; run-slot admission and dispatch liveness use `parseHeartbeatPolicy`. */
 export function maxConcurrentRunsSql(): SQL<number> {
   const configured = sql`${agents.runtimeConfig}->'heartbeat'->'maxConcurrentRuns'`;
   return sql<number>`(case
@@ -48,7 +51,12 @@ export function heartbeatTimerPolicyIsWellFormed(agent: typeof agents.$inferSele
     const v = heartbeat[key];
     if (v !== undefined && v !== null && v !== "" && (typeof v !== "number" || !Number.isFinite(v) || v < 0)) return false;
   }
-  return true;
+  return parseConcurrencySchedule(heartbeat.concurrencySchedule).ok;
+}
+
+/** When this agent's scheduled concurrency cap next rises, or null. */
+export function nextConcurrencyCapIncreaseAt(agent: Pick<typeof agents.$inferSelect, "runtimeConfig">, now = new Date()): Date | null {
+  return nextCapIncreaseAt(parseObject(agent.runtimeConfig).heartbeat, now, normalizeMaxConcurrentRuns);
 }
 
 export function isHeartbeatConcurrencyConfigurable(agent: Pick<typeof agents.$inferSelect, "adapterType" | "adapterConfig">) {
@@ -56,7 +64,8 @@ export function isHeartbeatConcurrencyConfigurable(agent: Pick<typeof agents.$in
     !SINGLE_RUN_RUNNER_PROVIDERS.includes(String(parseObject(agent.adapterConfig).provider));
 }
 
-export function parseHeartbeatPolicy(agent: typeof agents.$inferSelect) {
+export function parseHeartbeatPolicy(agent: Pick<typeof agents.$inferSelect, "adapterType" | "adapterConfig" | "runtimeConfig">,
+  now = new Date()) {
   const runtimeConfig = parseObject(agent.runtimeConfig);
   const heartbeat = parseObject(runtimeConfig.heartbeat);
 
@@ -64,7 +73,9 @@ export function parseHeartbeatPolicy(agent: typeof agents.$inferSelect) {
     enabled: asBoolean(heartbeat.enabled, false),
     intervalSec: Math.max(0, asNumber(heartbeat.intervalSec, 0)),
     wakeOnDemand: isHeartbeatWakeOnDemandEnabled(agent),
-    maxConcurrentRuns: isHeartbeatConcurrencyConfigurable(agent) ? normalizeMaxConcurrentRuns(heartbeat.maxConcurrentRuns) : 1,
+    maxConcurrentRuns: isHeartbeatConcurrencyConfigurable(agent)
+      ? effectiveMaxConcurrentRuns(heartbeat, now, normalizeMaxConcurrentRuns)
+      : 1,
     skipTimerWhenNoActionableWork: asBoolean(
       heartbeat.skipTimerWhenNoActionableWork ??
         heartbeat.requireActionableTimerWork ??

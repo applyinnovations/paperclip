@@ -25,6 +25,7 @@ import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
+import { runOccupiesConcurrencySlotSql } from "./heartbeat/run-slot-admission.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
 import {
   executionRunColumns,
@@ -105,6 +106,9 @@ const executionProjectionRunningAgentCountsStatement = preparedStatement((db: Db
         eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
         sql`${heartbeatRuns.agentId} = any(${sql.placeholder("agentIds")}::uuid[])`,
         sql`${heartbeatRuns.status} = 'running'`,
+        // A run held for an operator-required workspace owner recovery does not
+        // occupy its agent's concurrency slot (APP-5567).
+        runOccupiesConcurrencySlotSql(),
       ),
     )
     .groupBy(heartbeatRuns.agentId)
@@ -339,6 +343,7 @@ export async function executionProjectionsForRuns(
                 eq(heartbeatRuns.companyId, companyId),
                 inUuidArray(heartbeatRuns.agentId, unstartedAgentIds),
                 sql`${heartbeatRuns.status} = 'running'`,
+                runOccupiesConcurrencySlotSql(),
               ))
               .groupBy(heartbeatRuns.agentId))
       : Promise.resolve([]),

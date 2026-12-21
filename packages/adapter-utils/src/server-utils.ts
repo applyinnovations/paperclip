@@ -77,11 +77,13 @@ export interface RunProcessResult {
   // duplex control channel died before a clean completion.
   errorCode?: string | null;
   terminalResultCleanup?: TerminalResultCleanupEvidence | null;
+  idleAfterResult?: import("./sandbox-idle-after-result.js").IdleAfterResultStopEvidence | null; // sandbox-idle-after-result.ts
 }
 
 export interface TerminalResultCleanupOptions {
   hasTerminalResult: (output: { stdout: string; stderr: string }) => boolean;
   graceMs?: number;
+  idleAfterResultMs?: number; // sandbox only; 0 or absent disables it (sandbox-idle-after-result.ts)
 }
 
 export const UNMANAGED_BACKGROUND_TASK_STOP_REASON =
@@ -528,7 +530,7 @@ type PaperclipWakeExecutionPrincipal = {
 };
 
 type PaperclipWakeExecutionStage = {
-  wakeRole: "reviewer" | "approver" | "executor" | null;
+  wakeRole: "reviewer" | "approver" | "executor" | "manager" | null;
   stageId: string | null;
   stageType: string | null;
   currentParticipant: PaperclipWakeExecutionPrincipal | null;
@@ -712,6 +714,27 @@ type PaperclipWakeBlockerStall = {
   };
 };
 
+/** `issue_blocker_cancelled`: a blocker of this issue was cancelled and still blocks it. */
+type PaperclipWakeBlockerCancelled = {
+  cancelledBlockerIssueId: string | null;
+  cancelledBlockerIssueIdentifier: string | null;
+  cancelledBlockerIssueTitle: string | null;
+  blockerIssueIds: string[];
+  /** Set when the woken agent is the owner's manager or the CTO, a day after the owner was told. */
+  escalation: { ownerAgentName: string | null; ownerIsUser: boolean; target: "manager" | "cto" } | null;
+};
+
+/** `issue_terminal_blocker_stranded`: this issue blocks other work and nothing is moving it. */
+type PaperclipWakeTerminalBlockerStranded = {
+  terminalIssueStatus: string | null;
+  blockedIssues: Array<{ identifier: string | null; id: string | null; title: string | null }>;
+  blockedIssueCount: number;
+  attempt: number | null;
+  maxAttempts: number | null;
+  /** The woken agent is the blocker owner's manager (APP-2066). */
+  escalation: { ownerAgentName: string | null; ownerWakeAttempts: number } | null;
+};
+
 type PaperclipWakeBlockerSummary = {
   id: string | null;
   identifier: string | null;
@@ -866,6 +889,8 @@ type PaperclipWakePayload = {
   childIssueSummaries: PaperclipWakeChildIssueSummary[];
   childIssueSummaryTruncated: boolean;
   blockerStall: PaperclipWakeBlockerStall | null;
+  blockerCancelled: PaperclipWakeBlockerCancelled | null;
+  terminalBlockerStranded: PaperclipWakeTerminalBlockerStranded | null;
   commentIds: string[];
   latestCommentId: string | null;
   comments: PaperclipWakeComment[];
@@ -1381,6 +1406,12 @@ function normalizePaperclipWakeChildIssueSummary(
   return { id, identifier, title, status, priority, summary };
 }
 
+export function isBoardRecoveryStallWake(reason: unknown, blockerStall: unknown): boolean {
+  if (reason !== "issue_blocker_stalled") return false;
+  const action = parseObject(parseObject(blockerStall).recoveryAction);
+  return action.ownerType === "board" || action.status === "escalated";
+}
+
 function normalizePaperclipWakeBlockerStall(value: unknown): PaperclipWakeBlockerStall | null {
   const stall = parseObject(value);
   const text = (field: unknown) => asString(field, "").trim() || null;
@@ -1401,6 +1432,56 @@ function normalizePaperclipWakeBlockerStall(value: unknown): PaperclipWakeBlocke
       ownerType: text(action.ownerType),
       nextAction: text(action.nextAction),
     },
+  };
+}
+
+function normalizePaperclipWakeBlockerCancelled(value: unknown): PaperclipWakeBlockerCancelled | null {
+  const notice = parseObject(value);
+  const text = (field: unknown) => asString(field, "").trim() || null;
+  const cancelledBlockerIssueId = text(notice.cancelledBlockerIssueId);
+  const cancelledBlockerIssueIdentifier = text(notice.cancelledBlockerIssueIdentifier);
+  if (!cancelledBlockerIssueId && !cancelledBlockerIssueIdentifier) return null;
+  return {
+    cancelledBlockerIssueId,
+    cancelledBlockerIssueIdentifier,
+    cancelledBlockerIssueTitle: text(notice.cancelledBlockerIssueTitle),
+    blockerIssueIds: (Array.isArray(notice.blockerIssueIds) ? notice.blockerIssueIds : [])
+      .map((id) => asString(id, "").trim()).filter(Boolean).slice(0, 50),
+    escalation: normalizeBlockerCancelledEscalation(notice.escalation),
+  };
+}
+
+function normalizeBlockerCancelledEscalation(value: unknown): PaperclipWakeBlockerCancelled["escalation"] {
+  const escalation = parseObject(value);
+  const target = escalation.target === "manager" || escalation.target === "cto" ? escalation.target : null;
+  if (!target) return null;
+  return {
+    ownerAgentName: asString(escalation.ownerAgentName, "").trim() || null,
+    ownerIsUser: Boolean(asString(escalation.ownerUserId, "").trim()),
+    target,
+  };
+}
+
+function normalizePaperclipWakeTerminalBlockerStranded(value: unknown): PaperclipWakeTerminalBlockerStranded | null {
+  const stranded = parseObject(value);
+  const text = (field: unknown) => asString(field, "").trim() || null;
+  if (!text(stranded.terminalIssueId)) return null;
+  const blockedIssues = (Array.isArray(stranded.blockedIssues) ? stranded.blockedIssues : []).slice(0, 10).map((entry) => {
+    const issue = parseObject(entry);
+    return { id: text(issue.id), identifier: text(issue.identifier), title: text(issue.title) };
+  }).filter((issue) => issue.id || issue.identifier);
+  const attempt = asNumber(stranded.attempt, 0);
+  const maxAttempts = asNumber(stranded.maxAttempts, 0);
+  const escalation = parseObject(stranded.escalation);
+  return {
+    escalation: text(escalation.ownerAgentId)
+      ? { ownerAgentName: text(escalation.ownerAgentName), ownerWakeAttempts: Math.max(0, asNumber(escalation.ownerWakeAttempts, 0)) }
+      : null,
+    terminalIssueStatus: text(stranded.terminalIssueStatus),
+    blockedIssues,
+    blockedIssueCount: Math.max(blockedIssues.length, asNumber(stranded.blockedIssueCount, 0)),
+    attempt: attempt > 0 ? attempt : null,
+    maxAttempts: maxAttempts > 0 ? maxAttempts : null,
   };
 }
 
@@ -1636,7 +1717,8 @@ function normalizePaperclipWakeExecutionStage(
   const wakeRole =
     wakeRoleRaw === "reviewer" ||
     wakeRoleRaw === "approver" ||
-    wakeRoleRaw === "executor"
+    wakeRoleRaw === "executor" ||
+    wakeRoleRaw === "manager"
       ? wakeRoleRaw
       : null;
   const allowedActions = Array.isArray(stage.allowedActions)
@@ -1979,6 +2061,8 @@ export function normalizePaperclipWakePayload(
       false,
     ),
     blockerStall: normalizePaperclipWakeBlockerStall(payload.blockerStall),
+    blockerCancelled: normalizePaperclipWakeBlockerCancelled(payload.blockerCancelled),
+    terminalBlockerStranded: normalizePaperclipWakeTerminalBlockerStranded(payload.terminalBlockerStranded),
     commentIds,
     latestCommentId: asString(payload.latestCommentId, "").trim() || null,
     comments,
@@ -3154,6 +3238,12 @@ function renderPaperclipWakePromptBody(
         "Address the requested changes on this issue and resubmit when the work is ready.",
         "",
       );
+    } else if (executionStage.wakeRole === "manager") {
+      lines.push(
+        "You are waking because the agent review loop on this issue ran out of rounds and was escalated to you as the return assignee's manager.",
+        "Read the latest changes-requested decision, then re-scope the issue, reassign it to the return assignee to resubmit (the round counter has been reset), or cancel it.",
+        "",
+      );
     }
   }
 
@@ -3283,11 +3373,92 @@ function renderPaperclipWakePromptBody(
       `- recovery: ${action.kind ?? "unknown"}${action.cause ? ` — ${action.cause}` : ""}${action.status ? ` (${action.status})` : ""}`,
       ...(action.nextAction ? [`- next action for a user: ${action.nextAction}`] : []),
       "",
-      "Choose one, then stop:",
-      `- Reassign: if the work can be done another way, reassign its existing task and stop depending on ${label}.`,
-      `- Escalate: comment on this issue with what is stuck and what a user must do on ${label} (its Retry or reassignment), so users see it here.`,
-      `- Block this issue with a reason that names ${label} and its recovery action, if nothing else can move until a user acts.`,
+    );
+    if (isBoardRecoveryStallWake(normalized.reason, stall)) {
+      lines.push(
+        `The Board already has the recovery action on ${label}. Do not call request_human_input or open a request_confirmation or another Board card on this waiting issue for that action.`,
+        stall.relation === "child"
+          ? `Reassign or supersede ${label} if possible. Otherwise comment here and stay blocked on ${label}.`
+          : `Do not ask the Board to retry ${label}. If you cannot re-point the blocker, notify the parent manager in a comment and stay blocked on ${label}.`,
+        `For this dependency, use paperclip_block with blocker.owner.kind: "agent" naming the upstream owner or parent manager. If needed, link ${label} first with set_dependencies and preserve existing blockers.`,
+      );
+    } else {
+      lines.push(
+        "Choose one, then stop:",
+        `- Reassign: if the work can be done another way, reassign its existing task and stop depending on ${label}.`,
+        `- Escalate: comment on this issue with what is stuck and what a user must do on ${label} (its Retry or reassignment), so users see it here.`,
+        `- Block this issue with a reason that names ${label} and its recovery action, if nothing else can move until a user acts.`,
+      );
+    }
+    lines.push(
       `Do not redo ${label}'s work yourself while it is assigned, and do not wait silently.`,
+    );
+  }
+
+  if (normalized.blockerCancelled) {
+    const notice = normalized.blockerCancelled;
+    const label = notice.cancelledBlockerIssueIdentifier ?? notice.cancelledBlockerIssueId ?? "unknown";
+    const others = notice.blockerIssueIds.filter((id) => id !== notice.cancelledBlockerIssueId).length;
+    if (notice.escalation) {
+      const owner = notice.escalation.ownerAgentName ?? (notice.escalation.ownerIsUser ? "its user owner" : "its owner");
+      lines.push(
+        "",
+        "## A cancelled blocker was left unresolved",
+        "",
+        `This issue's blocker ${label}${notice.cancelledBlockerIssueTitle ? ` ${notice.cancelledBlockerIssueTitle}` : ""} was cancelled more than a day ago, and ${owner} has not acted on it. You are woken as ${notice.escalation.target === "manager" ? "the owner's manager" : "the CTO"} to decide.`,
+        ...(others > 0 ? [`- ${others} other ${others === 1 ? "blocker remains" : "blockers remain"} on this issue.`] : []),
+        "",
+        "Choose one, then stop:",
+        `- Re-point: if other work replaces ${label}, set \`blockedByIssueIds\` to it instead.`,
+        `- Clear: remove ${label} from \`blockedByIssueIds\` if this issue can go ahead without it.`,
+        "- Close: set this issue to `cancelled` if it is no longer needed.",
+        "- Or ask its owner to act, in a comment on this issue.",
+        "Do not do the issue's own work.",
+      );
+    } else lines.push(
+      "",
+      "## A blocker was cancelled",
+      "",
+      `Your blocker ${label}${notice.cancelledBlockerIssueTitle ? ` ${notice.cancelledBlockerIssueTitle}` : ""} was cancelled. A cancelled blocker never resolves this issue, so it stays blocked until you act.`,
+      ...(others > 0 ? [`- ${others} other ${others === 1 ? "blocker remains" : "blockers remain"} on this issue.`] : []),
+      "",
+      "Choose one, then stop:",
+      `- Re-point: if other work replaces ${label}, set \`blockedByIssueIds\` to it instead.`,
+      `- Clear: remove ${label} from \`blockedByIssueIds\` if this issue can go ahead without it.`,
+      "- Close: set this issue to `cancelled` or `done` if it is no longer needed. That is allowed while its only open blockers are cancelled ones.",
+      "Do not leave the issue waiting on a cancelled blocker.",
+    );
+  }
+
+  if (normalized.terminalBlockerStranded) {
+    const stranded = normalized.terminalBlockerStranded;
+    const labels = stranded.blockedIssues.map((issue) => `${issue.identifier ?? issue.id}${issue.title ? ` ${issue.title}` : ""}`);
+    const more = stranded.blockedIssueCount - labels.length;
+    if (stranded.escalation) {
+      const owner = stranded.escalation.ownerAgentName ?? "its agent owner";
+      lines.push(
+        "",
+        "## A report of yours is blocking other work",
+        "",
+        `This issue${stranded.terminalIssueStatus ? ` (${stranded.terminalIssueStatus})` : ""} is owned by ${owner}, who reports to you. It blocks ${stranded.blockedIssueCount} open ${stranded.blockedIssueCount === 1 ? "issue" : "issues"}, and nothing has moved it for a while.`,
+        ...labels.map((label) => `- blocked: ${label}`),
+        ...(more > 0 ? [`- and ${more} more`] : []),
+        stranded.escalation.ownerWakeAttempts > 0
+          ? `Paperclip woke ${owner} ${stranded.escalation.ownerWakeAttempts}× without progress. You are asked instead of the board.`
+          : `Paperclip cannot move it by waking ${owner}. You are asked instead of the board.`,
+        "",
+        "Get it moving: reassign it to a live owner, unblock or re-scope it, or, if a human decision is needed, set it to blocked and hand it to the board with the reason. Do not end this run with the issue unchanged.",
+      );
+    } else lines.push(
+      "",
+      "## You are blocking other work",
+      "",
+      `This issue${stranded.terminalIssueStatus ? ` (${stranded.terminalIssueStatus})` : ""} blocks ${stranded.blockedIssueCount} open ${stranded.blockedIssueCount === 1 ? "issue" : "issues"}, and no run, wake or waiting path has moved it for a while.`,
+      ...labels.map((label) => `- blocked: ${label}`),
+      ...(more > 0 ? [`- and ${more} more`] : []),
+      ...(stranded.attempt ? [`Paperclip woke you automatically (attempt ${stranded.attempt}${stranded.maxAttempts ? ` of ${stranded.maxAttempts}` : ""}); after the last attempt your manager, or the board if you have none, is asked to step in.`] : []),
+      "",
+      "Move it forward now: finish or review the work, hand it to the next owner, or, if you cannot continue, set it to blocked with the reason and who must act. Do not end this run with the issue unchanged.",
     );
   }
 
@@ -4949,7 +5120,9 @@ export async function ensureCommandResolvable(
   } = {},
 ) {
   if (options.remoteExecution) {
-    const resolvedSsh = await resolveCommandPath("ssh", process.cwd(), env);
+    // The ssh client runs on the server, so resolve it with the server env
+    // joined with the caller's: a remote-target env carries no server PATH.
+    const resolvedSsh = await resolveCommandPath("ssh", process.cwd(), ensurePathInEnv({ ...process.env, ...env }));
     if (resolvedSsh) return;
     throw new Error('Command not found in PATH: "ssh"');
   }

@@ -11,13 +11,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agents, budgetPolicies, companies, completionContracts, nativeRunResults, costEvents, agentWakeupRequests, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, issueRecoveryActions, issues, executionWorkspaces, nativeRunFinalizations, plugins, runUsageReceipts, statusDecisions, workspaceOperations, type Db } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { trace } from "@opentelemetry/api";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { createRunPreparationTiming, measureRunPhase, measureWorkspaceSyncPhase, withRunExecutionTiming } from "../execution-preparation-timing.js";
 import { recoveryPostgresSupport as support, startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { createPluginWorkspaceFixture } from "../../__tests__/helpers/plugin-workspaces.js";
 import type { PluginWorkspaceParams } from "@paperclipai/plugin-sdk";
+import { closeTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import * as pluginWorkspaces from "../plugin-workspaces.js";
 import * as legacyRecovery from "../legacy-execution-recovery.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
@@ -29,6 +30,7 @@ import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "..
 import { executePaperclipNativeSession, NativeCancellationPendingRecoveryError, NativeControllerDetachedForRestartError, nativeSessionFailureSourceCode, nativeSessionFailureDisposition } from "../native-runtime/native-session-executor.js";
 import { NativeRunnerOwnershipUnverifiedError } from "../native-runtime/native-runner-ownership.js";
 import { NativeWorkspaceFinalizationBusyError, NativeWorkspaceFinalizationOwnershipLostError } from "../native-runtime/native-workspace-finalization-ownership.js";
+import { WorkspaceLockLeaseLost } from "../native-runtime/native-workspace-lock-keepalive.js";
 import { resumeNativeWorkspaceFinalization } from "../native-runtime/native-workspace-finalizer.js";
 import { resolveHeartbeatNativeRuntimeMode } from "../native-runtime/runtime-mode.js";
 import { buildNativeExecutionInput } from "../native-runtime/native-execution-input.js";
@@ -40,6 +42,12 @@ import { executeHeartbeatRuntime, type HeartbeatRuntimeExecutionInput } from "./
 import { liveNativeFinalizationReserved } from "../native-runtime/live-native-finalization.js";
 import { onNativeWorkspaceFinalizationRelease } from "../native-workspace-finalization-notifications.js";
 import { withNativeWorkspaceFinalizationOwnership } from "../native-runtime/native-workspace-finalization-ownership.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./run-admission.js";
+import { SHUTDOWN_DISPATCH_HOLD_MESSAGE } from "./shutdown-dispatch-hold.js";
+import { RunMcpUnavailableError, setRunMcpProbeDeadlineForTests } from "../run-mcp-availability.js";
+import { logger } from "../../middleware/logger.js";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { prepareNativeHeartbeatRun } from "../native-runtime/prepare-native-run.js";
 import { buildNativeCompletionContract } from "../native-runtime/completion-contracts.js";
 import { currentNativeControllerIdentity } from "../native-runtime/native-restart-recovery.js";
@@ -64,6 +72,14 @@ vi.mock("./run-preparation.js", async original => ({
   revokeHeartbeatRunGatewayTokens: vi.fn(async () => {}),
 }));
 
+// Run-MCP servers (APP-2382): the configured list is an operator file, so the
+// test supplies it directly. Applicability, URL, token and probe are real.
+const runMcp = vi.hoisted(() => ({ servers: [] as unknown[] }));
+vi.mock("../run-mcp-servers.js", async original => ({
+  ...await original<typeof import("../run-mcp-servers.js")>(),
+  configuredRunMcpServers: vi.fn(() => runMcp.servers),
+}));
+
 describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () => {
   let database: Awaited<ReturnType<typeof startRecoveryPostgres>>;
   let db: Db;
@@ -75,7 +91,7 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     db = createDb(database.connectionString);
     await db.execute(sql`set client_min_messages = warning`);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); vi.unstubAllEnvs(); if (home) await rm(home, { recursive: true, force: true }); });
+  afterAll(async () => { await closeTestDatabase(db, database); vi.unstubAllEnvs(); if (home) await rm(home, { recursive: true, force: true }); });
   beforeEach(async () => {
     await db.execute(sql`truncate table companies restart identity cascade`);
     vi.clearAllMocks();
@@ -515,6 +531,48 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
       expect.objectContaining({ pid: 4242, targetKind: expected }));
   });
 
+  it("does not start a legacy provider after shutdown has closed run admission", async () => {
+    const { input, adapter, run } = await fixture();
+    closeProcessRunAdmission();
+    onTestFinished(() => resetProcessRunAdmissionForTests());
+    const execution = executeHeartbeatRuntime(db, input);
+    await vi.waitFor(() => expect(input.output.onLog).toHaveBeenCalledWith("stderr", SHUTDOWN_DISPATCH_HOLD_MESSAGE));
+    // The graceful shutdown drain interrupts the held run and owns its retry.
+    await db.update(heartbeatRuns).set({ status: "interrupted", errorCode: "server_shutdown_interrupted" })
+      .where(eq(heartbeatRuns.id, run.id));
+    await expect(execution).rejects.toThrow("settled by server shutdown");
+    expect(adapter.execute).not.toHaveBeenCalled();
+    expect(input.effects.onLegacyAdapterEntered).not.toHaveBeenCalled();
+  });
+
+  it("does not start a legacy provider when shutdown begins during dispatch admission", async () => {
+    const { input, adapter, run } = await fixture();
+    onTestFinished(() => resetProcessRunAdmissionForTests());
+    let releaseGate!: () => void;
+    const gateReached = vi.fn();
+    const gateReleased = new Promise<void>(resolve => { releaseGate = resolve; });
+    input.control.dispatchResolvedInteractionContinuationWithAtomicGate = async dispatch => {
+      gateReached();
+      // Admission (budget reservation, dispatch claim) is still in flight here.
+      await gateReleased;
+      return { dispatched: true, resultPromise: dispatch(vi.fn()) };
+    };
+    const execution = executeHeartbeatRuntime(db, input);
+    await vi.waitFor(() => expect(gateReached).toHaveBeenCalled());
+    expect(input.output.onLog).not.toHaveBeenCalledWith("stderr", SHUTDOWN_DISPATCH_HOLD_MESSAGE);
+    closeProcessRunAdmission();
+    releaseGate();
+    await vi.waitFor(() => expect(input.output.onLog).toHaveBeenCalledWith("stderr", SHUTDOWN_DISPATCH_HOLD_MESSAGE));
+    // The graceful shutdown drain interrupts the held run and owns its retry.
+    await db.update(heartbeatRuns).set({ status: "interrupted", errorCode: "server_shutdown_interrupted" })
+      .where(eq(heartbeatRuns.id, run.id));
+    await expect(execution).rejects.toThrow("settled by server shutdown");
+    expect(adapter.execute).not.toHaveBeenCalled();
+    expect(input.effects.onLegacyAdapterEntered).not.toHaveBeenCalled();
+    const [settled] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(settled).toMatchObject({ costAccountingPending: true, usageJson: expect.objectContaining({ accountingProviderWorkStarted: false }) });
+  });
+
   it("preserves Stop metadata and marks no-work accounting without manufacturing a receipt", async () => {
     const { input, adapter, run } = await fixture();
     await db.update(heartbeatRuns).set({ status: "cancelled", resultJson: { stoppedByUser: true } }).where(eq(heartbeatRuns.id, run.id));
@@ -566,6 +624,104 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
       expect(revokeHeartbeatRunGatewayTokens).not.toHaveBeenCalled();
       expect(input.instructions.releaseInstructionCopy).toHaveBeenCalledOnce();
     } else expectCleanup(input);
+  });
+
+  it("counts live-heartbeat hold_deadline ownership loss toward bounded workspace finalization retries", async () => {
+    const { input, run } = await fixture(true);
+    const issue = input.task.issueRef!;
+    const workspaceId = randomUUID();
+    const storage = await createPluginWorkspaceFixture(db, input.agent.companyId);
+    const binding = {
+      pluginId: storage.pluginId,
+      projectId: storage.input.projectId,
+      executionWorkspaceId: workspaceId,
+      projectWorkspaceId: storage.input.projectWorkspaceId,
+      sourceRevision: "revision",
+      workspaceRef: "provider:hold-deadline-live",
+    };
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      id: workspaceId,
+      companyId: input.agent.companyId,
+      projectId: binding.projectId,
+      projectWorkspaceId: binding.projectWorkspaceId,
+      sourceIssueId: issue.id,
+      name: "Live hold-deadline workspace",
+      providerType: "plugin",
+      providerRef: binding.workspaceRef,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      branchName: "task-branch",
+      metadata: { workspaceProvider: binding },
+    }).returning();
+    input.workspace.persistedExecutionWorkspace = workspace;
+    await input.workspace.workspaceOperationRecorder.attachExecutionWorkspaceId(workspace.id);
+    const contractId = randomUUID();
+    const resultId = randomUUID();
+    await db.insert(completionContracts).values({
+      id: contractId,
+      companyId: run.companyId,
+      issueId: issue.id,
+      revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "runtime-execution-test-v1",
+      risk: "standard",
+      completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { objective: "Live hold deadline" },
+      canonicalSha256: `contract-${contractId}`,
+      createdByActorType: "system",
+      createdByActorId: "test",
+    });
+    const [updatedRun] = await db.update(heartbeatRuns).set({
+      nativeIssueId: issue.id,
+      completionContractId: contractId,
+      completionContractSha256: `contract-${contractId}`,
+      contextSnapshot: { issueId: issue.id },
+      resultJson: { prpRunTerminalState: "succeeded" },
+    }).where(eq(heartbeatRuns.id, run.id)).returning();
+    input.run = updatedRun;
+    await db.insert(nativeRunResults).values({
+      id: resultId,
+      companyId: run.companyId,
+      issueId: issue.id,
+      runId: run.id,
+      turnId: "turn-1",
+      completionContractId: contractId,
+      schemaStatus: "accepted",
+      resultJson: {
+        result: { kind: "finish", summary: "Done", evidence: [] },
+        terminal: { state: "succeeded" },
+      },
+      canonicalSha256: `sha256:canonical-${resultId}`,
+      serverFingerprint: `sha256:fp-${resultId}`,
+    });
+    await db.insert(nativeRunFinalizations).values({
+      runId: run.id,
+      companyId: run.companyId,
+      issueId: issue.id,
+      resultId,
+      phase: "workspace_finalizing",
+      attempt: 1,
+    });
+    const holdDeadlineError = new NativeWorkspaceFinalizationOwnershipLostError({
+      cause: new WorkspaceLockLeaseLost("hold_deadline"),
+    });
+    vi.mocked(executePaperclipNativeSession).mockRejectedValueOnce(holdDeadlineError);
+    await expect(executeHeartbeatRuntime(db, input)).rejects.toMatchObject({
+      name: "NativeWorkspaceFinalizeScheduledError",
+      terminalFailure: false,
+      reasonCode: "workspace_sync_out_failed",
+    });
+    expect(input.effects.onNativeWorkspaceFinalizeScheduled).toHaveBeenCalledOnce();
+    const [coord] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
+    expect(coord).toMatchObject({
+      phase: "retryable_failure",
+      failureCode: "native_workspace_sync_out_failed",
+      failureDetail: expect.objectContaining({
+        workspaceFinalizeAttempt: 1,
+        failureCause: "workspace_lock_lease_lost:hold_deadline",
+      }),
+    });
   });
 
   it("dispatches native execution with the selected session and persists its usage", async () => {
@@ -1023,6 +1179,152 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
       expect(await finalizations()).toMatchObject([{ status: "failed" }]);
       expectCleanup(input);
     } finally { record.mockRestore(); }
+  });
+
+  describe("run-MCP servers at run start (APP-2382)", () => {
+    // Stands in for this server's /api/run-mcp proxy behind its Service: while
+    // the pod is not Ready the Service has no endpoint and connections fail.
+    let proxy: Server;
+    let ready = false;
+    const probes: Array<{ url: string | undefined; authorization: string | undefined }> = [];
+    beforeAll(async () => {
+      proxy = createServer((req, res) => {
+        if (!ready) { req.socket.destroy(); return; }
+        probes.push({ url: req.url, authorization: req.headers.authorization });
+        res.statusCode = 204;
+        res.end();
+      });
+      await new Promise<void>(resolve => proxy.listen(0, "127.0.0.1", resolve));
+    });
+    afterAll(async () => { await new Promise(resolve => proxy?.close(resolve)); });
+    const envNames = ["PAPERCLIP_API_URL", "PAPERCLIP_AGENT_JWT_SECRET", "BETTER_AUTH_SECRET"] as const;
+    const savedEnv = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
+    beforeEach(() => {
+      ready = false;
+      probes.length = 0;
+      vi.stubEnv("PAPERCLIP_API_URL", `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`);
+      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "run-mcp-test-secret");
+    });
+    afterEach(() => {
+      runMcp.servers = [];
+      setRunMcpProbeDeadlineForTests(null);
+      for (const name of envNames) vi.stubEnv(name, savedEnv[name]);
+    });
+    // The fixture's agent "Executing agent" is allowlisted for "grafana", on
+    // an adapter that carries the run JWT.
+    async function allowlistedFixture() {
+      const f = await fixture();
+      Object.assign(f.input.runtime.adapter, { supportsLocalAgentJwt: true });
+      runMcp.servers = [{ name: "grafana", url: "https://grafana.example/api/mcp", companyIds: new Set([f.input.agent.companyId]),
+        agentUrlKeys: new Set(["executing-agent"]), tokenUrl: "https://sso.example/token", clientId: "paperclip",
+        clientSecretFile: "/run/secrets/grafana", scopes: ["mcp"] }];
+      return f;
+    }
+    async function expectVisibleFailure(input: HeartbeatRuntimeExecutionInput, adapter: { execute: ReturnType<typeof vi.fn> }, reason: string) {
+      const warn = vi.spyOn(logger, "warn");
+      onTestFinished(() => warn.mockRestore());
+      const failure = await executeHeartbeatRuntime(db, input).catch(error => error);
+      expect(failure).toBeInstanceOf(RunMcpUnavailableError);
+      expect(failure).toMatchObject({ code: "run_mcp_unavailable", failures: [{ server: "grafana", reason }] });
+      expect(adapter.execute).not.toHaveBeenCalled();
+      expect(input.effects.onLegacyAdapterEntered).not.toHaveBeenCalled();
+      expect(input.output.onLog).toHaveBeenCalledWith("stderr", expect.stringContaining(`MCP server "grafana" unavailable at run start (${reason})`));
+      expect(warn).toHaveBeenCalledWith(expect.objectContaining({ runId: input.run.id, agentId: input.agent.id, server: "grafana", reason }),
+        "run MCP unavailable at run start");
+      expectCleanup(input);
+    }
+
+    it("starts the CLI with its run-MCP server once the server turns Ready", async () => {
+      const { input, adapter } = await allowlistedFixture();
+      setTimeout(() => { ready = true; }, 1_500);
+      expect(await executeHeartbeatRuntime(db, input)).toMatchObject({ dispatched: true });
+      expect(probes).toEqual([{ url: "/api/run-mcp/grafana/probe", authorization: expect.stringMatching(/^Bearer \S+$/) }]);
+      const [context] = adapter.execute.mock.calls[0];
+      expect(context.runtimeMcp?.getServers()).toContainEqual(expect.objectContaining({ name: "grafana", connectionId: "run-mcp:grafana" }));
+      expect(input.output.onLog).toHaveBeenCalledWith("stdout", expect.stringContaining('MCP server "grafana" added'));
+    }, 20_000);
+
+    it("fails visibly before agent work when the server never turns Ready", async () => {
+      setRunMcpProbeDeadlineForTests(2_000);
+      const { input, adapter } = await allowlistedFixture();
+      await expectVisibleFailure(input, adapter, "unreachable");
+    }, 20_000);
+
+    it("fails visibly, without probing, when PAPERCLIP_API_URL is not set", async () => {
+      vi.stubEnv("PAPERCLIP_API_URL", "");
+      const { input, adapter } = await allowlistedFixture();
+      await expectVisibleFailure(input, adapter, "api_url_unconfigured");
+      expect(probes).toEqual([]);
+    });
+
+    it("fails visibly, without probing, when the run has no agent JWT", async () => {
+      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "");
+      vi.stubEnv("BETTER_AUTH_SECRET", "");
+      ready = true;
+      const { input, adapter } = await allowlistedFixture();
+      await expectVisibleFailure(input, adapter, "run_token_unavailable");
+      expect(probes).toEqual([]);
+    });
+
+    // APP-4823: native paperclip_runner runs had only the paperclip server.
+    async function allowlistedNativeFixture() {
+      const f = await fixture(true);
+      runMcp.servers = [{ name: "grafana", url: "https://grafana.example/api/mcp", companyIds: new Set([f.input.agent.companyId]),
+        agentUrlKeys: new Set(["executing-agent"]), tokenUrl: "https://sso.example/token", clientId: "paperclip",
+        clientSecretFile: "/run/secrets/grafana", scopes: ["mcp"] }];
+      return f;
+    }
+
+    it("dispatches a native run with its run-MCP servers, proven through the proxy with a run JWT", async () => {
+      ready = true;
+      const { input } = await allowlistedNativeFixture();
+      expect(await executeHeartbeatRuntime(db, input)).toMatchObject({ dispatched: true });
+      expect(probes).toEqual([{ url: "/api/run-mcp/grafana/probe", authorization: expect.stringMatching(/^Bearer \S+$/) }]);
+      const token = probes[0]!.authorization!.slice("Bearer ".length);
+      const port = (proxy.address() as AddressInfo).port;
+      expect(executePaperclipNativeSession).toHaveBeenCalledWith(expect.objectContaining({
+        runMcpServers: [expect.objectContaining({ name: "grafana", url: `http://127.0.0.1:${port}/api/run-mcp/grafana`, token })],
+      }));
+      // The run JWT stays on the server: it is not in the provider environment.
+      const [native] = vi.mocked(executePaperclipNativeSession).mock.calls[0]!;
+      expect(JSON.stringify(native.runnerEnvironment ?? {})).not.toContain(token);
+    });
+
+    it("fails a native run visibly before agent work when its run-MCP server never turns Ready", async () => {
+      setRunMcpProbeDeadlineForTests(2_000);
+      const { input } = await allowlistedNativeFixture();
+      const failure = await executeHeartbeatRuntime(db, input).catch(error => error);
+      expect(failure).toBeInstanceOf(RunMcpUnavailableError);
+      expect(failure).toMatchObject({ code: "run_mcp_unavailable", failures: [{ server: "grafana", reason: "unreachable" }] });
+      expect(executePaperclipNativeSession).not.toHaveBeenCalled();
+      expect(input.effects.onNativeDispatchStarted).not.toHaveBeenCalled();
+    }, 20_000);
+
+    it("does not fail a reattached native run that already did work when its run-MCP server is unavailable", async () => {
+      setRunMcpProbeDeadlineForTests(2_000);
+      const { input } = await allowlistedNativeFixture();
+      input.runtime.runOptions.nativeRestartRecovery = { kind: "reattach_existing_runner", runId: input.run.id } as never;
+      expect(await executeHeartbeatRuntime(db, input)).toMatchObject({ dispatched: true });
+      expect(executePaperclipNativeSession).toHaveBeenCalledWith(expect.objectContaining({ runMcpServers: [] }));
+      expect(input.output.onLog).toHaveBeenCalledWith("stderr", expect.stringContaining('MCP server "grafana" unavailable at run start (unreachable)'));
+    }, 20_000);
+
+    it("dispatches a native run without run-MCP servers when the agent is not allowlisted", async () => {
+      const { input } = await allowlistedNativeFixture();
+      runMcp.servers = [{ ...(runMcp.servers[0] as object), agentUrlKeys: new Set(["someone-else"]) }];
+      expect(await executeHeartbeatRuntime(db, input)).toMatchObject({ dispatched: true });
+      expect(probes).toEqual([]);
+      expect(executePaperclipNativeSession).toHaveBeenCalledWith(expect.objectContaining({ runMcpServers: [] }));
+    });
+
+    it("starts without probing when the agent is not allowlisted", async () => {
+      const { input, adapter } = await allowlistedFixture();
+      runMcp.servers = [{ ...(runMcp.servers[0] as object), agentUrlKeys: new Set(["someone-else"]) }];
+      expect(await executeHeartbeatRuntime(db, input)).toMatchObject({ dispatched: true });
+      expect(probes).toEqual([]);
+      const [context] = adapter.execute.mock.calls[0];
+      expect(context.runtimeMcp?.getServers() ?? []).not.toContainEqual(expect.objectContaining({ name: "grafana" }));
+    });
   });
 
   it("runs instruction cleanup even when gateway revocation fails", async () => {

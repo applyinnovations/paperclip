@@ -3501,6 +3501,23 @@ impl CommandExecutor for AcpxCommandExecutor {
             "turn.stop" => self.stop_turn_for_suspension(&command.command_type),
             "request.resolve" => self.resolve_request(&command.payload),
             "semantic_tool.result" => self.deliver_tool_result(&command.payload),
+            "session.snapshot" if command.payload["readSubscriptionQuota"] == true => {
+                let mut snapshot = self.snapshot()?;
+                let quota = self.session.as_mut().and_then(|session| {
+                    let state = self.state.as_ref()?;
+                    if state.provider_exit_unconfirmed
+                        || state.lifecycle == "closed"
+                        || state.descriptor.agent != "antigravity"
+                        || state.identity.as_ref() != Some(session.identity())
+                        || state.active_turn_id.as_deref() != session.state().active_turn_id()
+                    {
+                        return None;
+                    }
+                    session.read_subscription_quota()
+                });
+                snapshot.result["subscriptionQuota"] = json!(quota);
+                Ok(snapshot)
+            }
             "session.snapshot"
                 if command
                     .payload

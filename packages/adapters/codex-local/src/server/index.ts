@@ -55,12 +55,9 @@ export { parseCodexJsonl, isCodexHarnessCrash, isCodexProviderQuotaError, isCode
 export {
   getQuotaWindows,
   readCodexAuthInfo,
-  readCodexToken,
-  fetchCodexQuota,
   fetchCodexRpcQuota,
   mapCodexRpcQuota,
   secondsToWindowLabel,
-  fetchWithTimeout,
   codexHomeDir,
 } from "./quota.js";
 import type { AdapterSessionCodec } from "@paperclipai/adapter-utils";

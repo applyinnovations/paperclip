@@ -59,6 +59,7 @@ import {
   type ProjectTaskCountRow,
   type ProjectWorkspaceBundle,
 } from "./project-list-reads.js";
+import { normalizeProjectPolicyIssueDefaults } from "./project-default-execution-policy.js";
 
 type ProjectTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -665,6 +666,7 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
     const { goalIds: inputGoalIds, ...projectData } = data;
     const ids = resolveGoalIds({ goalIds: inputGoalIds, goalId: projectData.goalId });
     if (ids && ids.length > 0) await assertGoalsBelongToCompany(db, companyId, ids);
+    projectData.executionWorkspacePolicy = await normalizeProjectPolicyIssueDefaults(db, companyId, projectData.executionWorkspacePolicy);
 
     // Note: color is intentionally NOT auto-assigned. New projects default to
     // `color = null` (neutral gray) unless an explicit color is supplied. See PAP-68.
@@ -704,6 +706,8 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
     id: string,
     options: { workspaceProvider?: boolean } = {},
   ): Promise<ProjectWithGoals | null> => {
+    // A non-UUID id can never match and would make Postgres throw
+    // `invalid input syntax for type uuid` (a 500 for a client mistake).
     if (!isUuidLike(id)) return null;
     const row = await db
       .select()
@@ -1064,6 +1068,7 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       if (ids && ids.length > 0) {
         await assertGoalsBelongToCompany(db, existingProject.companyId, ids);
       }
+      projectData.executionWorkspacePolicy = await normalizeProjectPolicyIssueDefaults(db, existingProject.companyId, projectData.executionWorkspacePolicy);
 
       if (projectData.name !== undefined) {
         const existingShortname = normalizeProjectUrlKey(existingProject.name);

@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { gunzipSync } from "node:zlib";
 
 const MANIFEST_PATH = fileURLToPath(new URL("../antigravity-distributions.json", import.meta.url));
-// The Linux x64 CLI archive is about 104 MB; its unpacked Go binary is about 281 MB.
+// The Linux x64 CLI archive is about 121 MB; its unpacked binary is about 345 MB.
 const MAX_ARCHIVE_BYTES = 192 * 1024 * 1024;
 const MAX_TREE_BYTES = 512 * 1024 * 1024;
 export const ANTIGRAVITY_TREE_MANIFEST = ".paperclip-antigravity-closure.json";

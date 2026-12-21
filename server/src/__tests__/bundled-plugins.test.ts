@@ -12,6 +12,7 @@ import {
   resolveBundledCatalogRoot,
   resolveBundledPluginInstalls,
   resolveManagedBundledPluginKeys,
+  resolveSelfHostedAutoInstallKeys,
   type BundledPluginProvisionerDeps,
   type ResolvedBundledPlugin,
 } from "../services/bundled-plugins.js";
@@ -219,6 +220,28 @@ describe("resolveBundledPluginInstalls", () => {
       enforceCatalogRoot: true,
     });
     expect(resolved).toHaveLength(BUNDLED_PLUGIN_CATALOG.length);
+  });
+});
+
+describe("resolveSelfHostedAutoInstallKeys", () => {
+  it("keeps the built-in default when PAPERCLIP_PLUGIN_AUTO_INSTALL is unset or blank", () => {
+    expect(resolveSelfHostedAutoInstallKeys({})).toBeNull();
+    expect(resolveSelfHostedAutoInstallKeys({ PAPERCLIP_PLUGIN_AUTO_INSTALL: "  " })).toBeNull();
+  });
+
+  it("replaces the default with the operator's trimmed, deduplicated keys", () => {
+    expect(resolveSelfHostedAutoInstallKeys({ PAPERCLIP_PLUGIN_AUTO_INSTALL: "kubernetes, mac-lanes,,kubernetes" }))
+      .toEqual(["kubernetes", "mac-lanes"]);
+  });
+
+  it("refuses to start on a selected key that no catalog provides", () => {
+    const keys = resolveSelfHostedAutoInstallKeys({ PAPERCLIP_PLUGIN_AUTO_INSTALL: "kubernetes,not-shipped" })!;
+    expect(() => resolveBundledPluginInstalls(keys, {
+      catalogRoot: CATALOG_ROOT,
+      env: {},
+      enforceCatalogRoot: false,
+      distributionPlugins: [],
+    })).toThrow(/not-shipped/);
   });
 });
 
@@ -431,6 +454,27 @@ describe("ensureBundledPlugins", () => {
     loadManifest.mockResolvedValue(manifest);
     await ensureBundledPlugins([DAYTONA], deps, { reinstallUninstalled: false });
     expect(update).toHaveBeenCalledExactlyOnceWith("row-daytona", { version: "0.1.0", manifest });
+    expect(installPlugin).not.toHaveBeenCalled();
+  });
+
+  it.each(["0.1.0-alpha.2", "0.1.0-alpha.3"])("upgrades Kubernetes %s with acquisition and recovery support on boot", async version => {
+    const manifest = pluginManifestValidator().parseOrThrow(kubernetes);
+    const previous = JSON.parse(JSON.stringify(manifest));
+    expect(manifest.version).toBe("0.1.0-alpha.4");
+    expect(manifest.environmentDrivers?.[0]?.creationOperationVersion).toBe(1);
+    previous.version = version;
+    delete previous.environmentDrivers[0].creationOperationVersion;
+    if (version === "0.1.0-alpha.2") {
+      delete previous.environmentDrivers[0].defaultAcquireTimeoutMs;
+      delete previous.environmentDrivers[0].configSchema.properties.timeoutMs;
+    }
+    const { deps, loadManifest, update, installPlugin } = makeDeps({ rows: { [K8S.pluginKey]: {
+      id: "row-kubernetes", pluginKey: K8S.pluginKey, status: "ready", version: previous.version, manifestJson: previous,
+    } } });
+    loadManifest.mockResolvedValue(manifest);
+    await ensureBundledPlugins([K8S], deps, { reinstallUninstalled: false });
+    expect(manifest.environmentDrivers?.[0]?.defaultAcquireTimeoutMs).toBe(300_000);
+    expect(update).toHaveBeenCalledExactlyOnceWith("row-kubernetes", { version: manifest.version, manifest });
     expect(installPlugin).not.toHaveBeenCalled();
   });
 

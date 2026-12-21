@@ -523,6 +523,14 @@ async function scopeAllows(
         : null;
   const requestedProjectId = typeof requestedScope.projectId === "string" ? requestedScope.projectId : null;
   const requestedUserId = typeof requestedScope.userId === "string" ? requestedScope.userId : null;
+  // APP-816: agent/subtree keys confine which agent a task may be assigned
+  // to. An assignment to a user names no agent target, so those keys neither
+  // match nor deny it; the user-assignee rules and the responsible-user
+  // ceiling decide that case.
+  const targetsUserAssignee =
+    !targetAssigneeAgentId &&
+    typeof requestedScope.assigneeUserId === "string" &&
+    requestedScope.assigneeUserId.length > 0;
   let constrained = false;
 
   for (const key of ["connection", "profile", "gateway", "provider", "purpose", "operation"] as const) {
@@ -558,7 +566,7 @@ async function scopeAllows(
     ]),
     ...prefixedScopeValues(grantScope, "agent:"),
   ];
-  if (targetAgentIds.length > 0) {
+  if (targetAgentIds.length > 0 && !targetsUserAssignee) {
     constrained = true;
     if (!scopeIncludesId(targetAgentIds, targetAssigneeAgentId)) return false;
   }
@@ -582,7 +590,7 @@ async function scopeAllows(
     ]),
     ...prefixedScopeValues(grantScope, "subtree:"),
   ];
-  if (subtreeRootAgentIds.length > 0) {
+  if (subtreeRootAgentIds.length > 0 && !targetsUserAssignee) {
     constrained = true;
     if (!targetAssigneeAgentId) return false;
     const agentsById = await loadCompanyAgentHierarchy(db, companyId);
@@ -758,6 +766,20 @@ function implicitIssueOwnerCondition(
   return sql<boolean>`coalesce(${match}, false)`;
 }
 
+/**
+ * True when no privacy rule restricts the issue: it and its privacy ancestors
+ * are open and outside private projects. Text that anyone who reads another
+ * issue may see (a system comment, say) may name only such an issue. A shared
+ * privacy root is not enough: a grant or assignment on one private descendant
+ * does not open its siblings or the root.
+ */
+export function issueOpenToCompanySqlCondition(): SQL<boolean> {
+  return issuePrivacyPrincipalConditionForPrincipal(null);
+}
+
+/** One predicate for direct reads and SQL pushdown. Grants flow only from a task
+ * to its privacy descendants, never from a child to its ancestors or siblings.
+ * UNION bounds traversal even if historical data contains a cycle. */
 function issuePrivacyPrincipalConditionForPrincipal(principal: PrivacyPrincipalSpec | null): SQL<boolean> {
   const implicit = implicitIssueOwnerCondition({
     responsibleUserId: sql`n.responsible_user_id`,
@@ -2764,6 +2786,68 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       return broadDecision;
     }
 
+    /**
+     * Assignment authority for a standard agent comes from its grants, for
+     * every target, protected or not:
+     * - tasks:assign: no extra confinement (the caller's normal rules apply);
+     * - tasks:assign_scope only: confined to that scope (APP-738);
+     * - neither: a standard-trust agent is denied (APP-786). Removing its last
+     *   assignment grant revokes assignment; it never falls back to the
+     *   default-open rule. Non-standard trust (a low-trust boundary) keeps its
+     *   own confinement and the existing bounded rule.
+     * There is no self-assignment exception: an agent that claims or creates
+     * work for itself needs a grant covering itself (new agents get
+     * tasks:assign_scope rooted at themselves). Checking out an issue already
+     * assigned to the agent does not reach this decision.
+     * Creating a new task that names no assignee is not an assignment
+     * (APP-816): the grants are not consulted, and the caller's project/parent
+     * policy, visibility and responsible-user rules still apply. Changing an
+     * existing issue's assignee (including unassigning it) stays gated.
+     * project:write_workspace uses the same rule (APP-794): the request scope
+     * is { projectId, assigneeAgentId: actor }, so a scope-only agent writes
+     * workspaces only for projects its scope covers.
+     * Returns a denial, or null when the grants allow the target.
+     */
+    async function denyAssignmentOutsideAgentGrants(
+      agentId: string,
+      options: { requireGrant: boolean },
+    ): Promise<AuthorizationDecision | null> {
+      if (
+        input.resource.type === "issue" &&
+        !input.resource.issueId &&
+        !input.resource.assigneeAgentId &&
+        !input.resource.assigneeUserId
+      ) return null;
+      if (await findGrant(companyId, "agent", agentId, "tasks:assign")) return null;
+      if (!(await findGrant(companyId, "agent", agentId, "tasks:assign_scope"))) {
+        if (!options.requireGrant) return null;
+        return deny({
+          action: input.action,
+          reason: "deny_missing_grant",
+          explanation: input.action === "project:write_workspace"
+            ? "Workspace write denied: this agent holds neither tasks:assign nor tasks:assign_scope, so it cannot change project workspaces."
+            : "Assignment denied: this agent holds neither tasks:assign nor tasks:assign_scope, so it cannot assign tasks.",
+        });
+      }
+      const scoped = await decidePrincipalGrant({
+        companyId,
+        principalType: "agent",
+        principalId: agentId,
+        action: input.action,
+        permissionKey: "tasks:assign_scope",
+        scope: input.scope,
+      });
+      if (scoped.allowed) return null;
+      return deny({
+        action: input.action,
+        reason: scoped.reason === "deny_missing_membership" ? scoped.reason : "deny_scope",
+        explanation: input.action === "project:write_workspace"
+          ? "Workspace write denied: this agent holds only tasks:assign_scope, and this project is outside that scope."
+          : "Assignment denied: this agent holds only tasks:assign_scope, and the target assignee is outside that scope.",
+        grant: scoped.grant,
+      });
+    }
+
     async function decideWithAgentConfigReadGrant(
       principalType: PrincipalType,
       principalId: string,
@@ -3486,6 +3570,14 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         if (grantDecision.allowed) return grantDecision;
         return denyRestrictedAssignmentPolicy(policyEffect);
       }
+      // project:write_workspace is authorised by tasks:assign (see
+      // permissionForAction), so it shares the same grant confinement:
+      // revoking both assignment grants revokes workspace writes, and a
+      // scope-only agent may write only inside its scope (APP-794).
+      const grantDeny = await denyAssignmentOutsideAgentGrants(actorAgentId, {
+        requireGrant: trustResolution.kind === "standard",
+      });
+      if (grantDeny) return grantDeny;
       if (trustResolution.kind === "standard") return decideVisibleIssueWrite();
       return allow({
         action: input.action,

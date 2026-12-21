@@ -59,6 +59,7 @@ import { toolTimingRoutes } from "./routes/tool-timings.js";
 import { aiConnectionRoutes } from "./routes/ai-connections.js";
 import { taskWorkspaceRoutes } from "./routes/task-workspaces.js";
 import { projectToolRoutes } from "./routes/project-tools.js";
+import { runMcpRoutes } from "./routes/run-mcp.js";
 import { emailChannelService } from "./services/email-channels.js";
 import { emailRoutes, emailWebhookRoutes } from "./routes/email.js";
 import { toolActionDeliveryService } from "./services/tool-action-delivery.js";
@@ -137,6 +138,7 @@ import {
 import { createComputerFileUploadService } from "./services/computer-file-upload.js";
 import { agentInteractionPermissionRoutes } from "./routes/agent-interaction-permissions.js";
 import { agentPermissionGrantRoutes } from "./routes/agent-permission-grants.js";
+import { auditedAgentPermissionGrantRoutes } from "./services/audited-agent-permission-grant-routes.js";
 import { resolveAgentRunnerTargetForCompany } from "./services/agent-runner-selection.js";
 import type { SetupTokenSessionService } from "./services/setup-token-session.js";
 import {
@@ -251,6 +253,7 @@ import {
 } from "./services/plugin-loader.js";
 import {
   SELF_HOSTED_AUTO_INSTALL_KEYS,
+  resolveSelfHostedAutoInstallKeys,
   BUNDLED_PLUGIN_CATALOG,
   ensureBundledPlugins,
   resolveBundledCatalogRoot,
@@ -261,6 +264,7 @@ import { resolveManagedPluginUninstallKeys, uninstallManagedPlugins } from "./se
 import { createBundledPluginPackageResolver } from "./services/bundled-plugin-package.js";
 import { readDistributionPluginCatalog, distributionPluginActivationGuard } from "./services/distribution-plugin-catalog.js";
 import { getHiddenSettings } from "./services/settings-visibility.js";
+import { createDistributionCatalogWatcherFromEnv, type DistributionCatalogWatcher } from "./services/distribution-catalog-watch.js";
 import {
   createPluginWorkerManager,
   type PluginWorkerManager,
@@ -294,6 +298,7 @@ import { setPluginEventBus } from "./services/activity-log.js";
 import { createPluginDevWatcher } from "./services/plugin-dev-watcher.js";
 import { createPluginHostServiceCleanup } from "./services/plugin-host-service-cleanup.js";
 import { pluginRegistryService } from "./services/plugin-registry.js";
+import { createPluginConfigFileManagerFromEnv } from "./services/plugin-config-file.js";
 import { createHostClientHandlers } from "@paperclipai/plugin-sdk";
 import type { BetterAuthSessionResult } from "./auth/better-auth.js";
 import { createCachedViteHtmlRenderer } from "./vite-html-renderer.js";
@@ -303,6 +308,7 @@ import {
 } from "./http/body-limits.js";
 import { COMPANY_IMPORT_API_PATH } from "./routes/company-import-paths.js";
 import { apiCompression } from "./middleware/api-compression.js";
+import { downloadAuditRoutes } from "./middleware/download-audit.js";
 import { apiServerTiming } from "./middleware/api-server-timing.js";
 import { instanceServerMetricsRoutes } from "./routes/instance-server-metrics.js";
 import {
@@ -530,6 +536,8 @@ export async function createApp(
     authPublicBaseUrl?: string;
     chatWebhookPublicBaseUrl?: string;
     authReady: boolean;
+    /** OIDC-only sign-in; reported by `/api/health` so the UI hides password forms. */
+    passwordLoginDisabled?: boolean;
     companyDeletionEnabled: boolean;
     companyDeletionDisabled?: boolean;
     announcements?: { enabled: boolean; feedUrl: string };
@@ -562,6 +570,7 @@ export async function createApp(
   applyBaselineSecurityHeaders(app);
   app.use("/api", apiDefaultSecurityHeadersMiddleware());
   const serverMetrics = (opts.serverMetricsEnabled ?? serverMetricsEnabledFromEnv(process.env)) ? startServerMetrics(() => dedicatedDbConnectionStats(db)) : null;
+  app.use(downloadAuditRoutes());
   if (serverMetrics) app.use("/api", serverMetricsArrival());
   // First, so the reported server time includes admission and database waits.
   app.use("/api", apiServerTiming());
@@ -580,6 +589,7 @@ export async function createApp(
     deploymentMode: opts.deploymentMode,
     deploymentExposure: opts.deploymentExposure,
     authReady: opts.authReady,
+    passwordLoginDisabled: opts.passwordLoginDisabled,
     companyDeletionEnabled: opts.companyDeletionEnabled,
     databaseBackupHealth: opts.databaseBackupHealth,
     isWarmStandby,
@@ -799,11 +809,16 @@ export async function createApp(
     res.redirect(303, await chatChannels.githubWizard.identityCallback(String(req.query.state ?? ""), String(req.query.code ?? ""), req.actor));
   });
   const managedAutoInstallKeys = resolveManagedBundledPluginKeys(opts.managedPluginAutoInstall);
+  // A self-hosted operator may select bundled and distribution plugins with
+  // PAPERCLIP_PLUGIN_AUTO_INSTALL; the selection then also gates which
+  // distribution plugins may activate, as a managed list does.
+  const selfHostedAutoInstallKeys =
+    managedAutoInstallKeys === null ? resolveSelfHostedAutoInstallKeys(process.env) : null;
   const bundledCatalogRoot =
     opts.bundledPluginCatalogRoot ?? resolveBundledCatalogRoot(process.env);
   const distributionPlugins = readDistributionPluginCatalog(bundledCatalogRoot, BUNDLED_PLUGIN_CATALOG);
   const bundledPluginInstalls = resolveBundledPluginInstalls(
-    managedAutoInstallKeys ?? SELF_HOSTED_AUTO_INSTALL_KEYS,
+    managedAutoInstallKeys ?? selfHostedAutoInstallKeys ?? SELF_HOSTED_AUTO_INSTALL_KEYS,
     {
       catalogRoot: bundledCatalogRoot,
       env: process.env,
@@ -811,6 +826,8 @@ export async function createApp(
       distributionPlugins,
     },
   );
+  // PAPERCLIP_DISTRIBUTION_CATALOG_WATCH: the catalog may change at runtime.
+  let distributionCatalog: DistributionCatalogWatcher | null = null;
   const bundledPackageResolver = managedAutoInstallKeys === null ? undefined : createBundledPluginPackageResolver(bundledPluginInstalls);
   const managedBundledPluginKeys =
     managedAutoInstallKeys !== null
@@ -951,11 +968,14 @@ export async function createApp(
       publicBaseUrl: liveAuthPublicBaseUrl,
     }),
   );
+  api.use(auditedAgentPermissionGrantRoutes(db));
   api.use(agentPermissionGrantRoutes(db));
   api.use(agentInteractionPermissionRoutes(db));
   api.use(assetRoutes(db, opts.storageService));
   api.use(agentProfileAvatarRoutes(db, opts.storageService));
   api.use(projectToolRoutes(db));
+  const runMcp = runMcpRoutes(db);
+  api.use(runMcp);
   api.use(taskWorkspaceRoutes(db));
   api.use(projectRoutes(db));
   api.use(issueTreeControlRoutes(db, { pluginWorkerManager: workerManager }));
@@ -1125,6 +1145,20 @@ export async function createApp(
     lifecycle,
     hostServicesDisposers,
   );
+  // PAPERCLIP_PLUGIN_CONFIG_FILE (off when unset): plugin config from a file,
+  // applied through the same path as the config API. Watched first and then
+  // read, so a change during startup is never missed and the managed pairs
+  // are known before any request; applied before each worker starts
+  // (beforeWorkerStart), re-read and applied after startup, and on change.
+  const pluginConfigFile = createPluginConfigFileManagerFromEnv(process.env, {
+    db,
+    deps: {
+      workerManager,
+      restartWorker: (pluginId) => pluginConfigFileLifecycle.restartWorker(pluginId),
+    },
+  });
+  pluginConfigFile?.watch();
+  pluginConfigFile?.load();
   let viteHtmlRenderer: ReturnType<typeof createCachedViteHtmlRenderer> | null =
     null;
   let viteDevServer: { close(): Promise<void> } | null = null;
@@ -1134,11 +1168,12 @@ export async function createApp(
     {
       localPluginDir: opts.localPluginDir ?? DEFAULT_LOCAL_PLUGIN_DIR,
       migrationDb: opts.pluginMigrationDb,
-      assertPackageActivation: bundledPackageResolver?.assertActivation ?? distributionPluginActivationGuard(bundledCatalogRoot, distributionPlugins, managedAutoInstallKeys),
+      assertPackageActivation: bundledPackageResolver?.assertActivation ?? distributionPluginActivationGuard(bundledCatalogRoot, () => distributionCatalog?.entries() ?? distributionPlugins, managedAutoInstallKeys ?? selfHostedAutoInstallKeys),
       resolvePackageRoot: bundledPackageResolver?.resolve,
       prebuiltOnly: managedAutoInstallKeys !== null,
       enableLocalFilesystem: managedAutoInstallKeys === null,
       enableNpmDiscovery: managedAutoInstallKeys === null,
+      beforeWorkerStart: pluginConfigFile ? (plugin) => pluginConfigFile.applyPlugin(plugin) : undefined,
     },
     {
       workerManager,
@@ -1180,6 +1215,11 @@ export async function createApp(
   );
   runtimePluginLoader = loader;
   workerManager.setActivationTimeoutRecovery?.(plugin => loader.requestActivationTimeoutRecovery(plugin));
+  const pluginConfigFileLifecycle = pluginLifecycleManager(db, { loader, workerManager });
+  distributionCatalog = createDistributionCatalogWatcherFromEnv(process.env, {
+    db, catalogRoot: bundledCatalogRoot, initial: distributionPlugins, selectedKeys: bundledPluginInstalls.map((install) => install.key),
+    managed: managedAutoInstallKeys !== null, registry: pluginRegistry, loader, lifecycle: pluginConfigFileLifecycle, workerManager,
+  });
   const browserUse = browserUseService(db, undefined,
     { cancelWorkForScope: heartbeatService(db, { pluginWorkerManager: workerManager }).cancelBudgetScopeWork },
     (session, run) => toolGateway.browserUseSessionAuthorized({ ...session, runId: run.heartbeatRunId, invocationId: run.invocationId }));
@@ -1196,6 +1236,7 @@ export async function createApp(
       { toolDispatcher },
       { workerManager },
       { toolGateway },
+      pluginConfigFile ?? undefined,
     ),
   );
   api.use(
@@ -1612,11 +1653,26 @@ export async function createApp(
     })
     .catch((err) => {
       logger.error({ err }, "Failed to load ready plugins on startup");
+    })
+    // PAPERCLIP_PLUGIN_CONFIG_FILE: activated plugins got their entries before
+    // their workers started; this re-reads the file (so nothing that changed
+    // during startup is lost) and applies every installed plugin's entries.
+    .then(async () => {
+      await pluginConfigFile?.reload();
+    })
+    // Watch only after boot reconciled the boot catalog; the re-read picks up
+    // a catalog that changed during startup.
+    .then(async () => {
+      distributionCatalog?.watch();
+      await distributionCatalog?.reload();
     });
   app.locals.bundledPluginsStartup = trackIdleWork(bundledPluginsStartup);
   // Manifest ids the managed auto-install list resolves to; the managed
   // environments bootstrap checks plugin entries against them.
   app.locals.managedBundledPluginKeys = managedBundledPluginKeys;
+  // Every bundled plugin this instance ensures (managed or self-hosted); the
+  // `paperclip_plugin_status` metric labels them bundled="true".
+  app.locals.bundledPluginKeys = bundledPluginInstalls.map((install) => install.pluginKey);
   app.locals.managedUninstalledPluginKeys = managedUninstall.pluginKeys;
   void bundledPluginsStartup.then(() => { lifecyclePluginsReady = true; resourceLifecycleDelivery.wake(); agentLifecycleDelivery.wake(); }).catch(() => logger.warn("Agent lifecycle recovery failed; retrying."));
   // Carry over legacy plugin tool access once plugin workers have started,
@@ -1638,6 +1694,7 @@ export async function createApp(
     appServicesShutdown = finishServiceShutdown(() => scheduler.stop(), async () => {
       await loader.stopActivationTimeoutRecovery();
       await agentLifecycle.stop();
+      runMcp.stop();
       unregisterMcpOwners();
       await publicMcpEvents?.stop();
       await dotMcpEvents?.stop();
@@ -1648,6 +1705,8 @@ export async function createApp(
         await deliveryWork.stop();
         await computerFileUploadService.shutdown();
         devWatcher?.close();
+        pluginConfigFile?.close();
+        distributionCatalog?.close();
         viteHtmlRenderer?.dispose();
         void viteDevServer?.close().catch(() => undefined);
         viteHmrServer?.close();

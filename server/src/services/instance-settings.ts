@@ -233,6 +233,13 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
       backupRetention: parsed.data.backupRetention ?? DEFAULT_BACKUP_RETENTION,
       // Absent => unrestricted; only carry through an explicit policy.
       ...(parsed.data.executionMode ? { executionMode: parsed.data.executionMode } : {}),
+      ...(parsed.data.allowedSandboxProviders?.length
+        ? { allowedSandboxProviders: parsed.data.allowedSandboxProviders }
+        : {}),
+      // Absent => the default patterns; an explicit empty list turns the guard off.
+      ...(parsed.data.agentHandoffDenyPatterns
+        ? { agentHandoffDenyPatterns: parsed.data.agentHandoffDenyPatterns }
+        : {}),
     };
   }
   return {

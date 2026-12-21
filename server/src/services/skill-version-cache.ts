@@ -72,7 +72,7 @@ export async function withSkillVersionCacheLock<T>(
     );
     return withWorkspaceLockKeepalive(tx, Number(settings[0]?.idle_timeout_ms),
       () => locks.run([...held, frame], action));
-  })).catch(error => {
+  }), { applicationName: "paperclip-skill-version-cache-lock" }).catch(error => {
     acquired(true);
     throw error;
   });

@@ -241,7 +241,7 @@ describeEmbeddedPostgres("heartbeat terminalizeRunOnLeaseRelease", () => {
       expect(await teardown).toMatchObject({ status: "cancelled", errorCode: null });
     } finally {
       release();
-      await other.$client.end();
+      await other.$client.end({ timeout: 1 });
     }
   });
 

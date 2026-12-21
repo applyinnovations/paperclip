@@ -253,7 +253,8 @@ export type InteractionLaneRow = Awaited<ReturnType<typeof loadInteractionLane>>
 
 type RecoveryLaneRow = {
   id: string; sourceIssueId: string; recoveryIssueId: string | null; kind: string; status: string;
-  ownerType: string; ownerAgentId: string | null; ownerUserId: string | null; cause: string;
+  ownerType: string; ownerAgentId: string | null; ownerUserId: string | null;
+  previousOwnerAgentId: string | null; returnOwnerAgentId: string | null; cause: string;
   fingerprint: string; evidence: Record<string, unknown>; nextAction: string; createdAt: Date; updatedAt: Date;
 };
 type ActiveRecoveryActionFact = {
@@ -286,6 +287,8 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
       ownerType: issueRecoveryActions.ownerType,
       ownerAgentId: issueRecoveryActions.ownerAgentId,
       ownerUserId: issueRecoveryActions.ownerUserId,
+      previousOwnerAgentId: issueRecoveryActions.previousOwnerAgentId,
+      returnOwnerAgentId: issueRecoveryActions.returnOwnerAgentId,
       cause: issueRecoveryActions.cause,
       fingerprint: issueRecoveryActions.fingerprint,
       evidence: summaryOnly
@@ -375,7 +378,7 @@ async function loadFastBlockedRootsLane(options: AttentionSourceLaneOptions) {
 async function loadBlockedGraphLane(
   options: AttentionSourceLaneOptions,
   fastRoots: Awaited<ReturnType<typeof loadBlockedAttentionRootsFast>>,
-  preloaded: PreloadedBlockerAttentionFacts,
+  preloaded?: PreloadedBlockerAttentionFacts,
   preloadedGraph?: PreloadedBlockerAttentionGraph,
 ) {
   const { readDb, companyId, readCondition, includeAllSources, timing } = options;
@@ -391,7 +394,7 @@ async function loadBlockedGraphLane(
   if (fastRoots.length <= BLOCKER_ATTENTION_MAX_NODES) {
     const batch = await timing.time("lane_blocker_graph", () =>
       issuesSvc.listBlockerAttentionBatch(companyId, fastRoots, readDb, {
-        preloaded, ...(preloadedGraph !== undefined ? { preloadedGraph } : {}),
+        ...(preloaded !== undefined ? { preloaded } : {}), ...(preloadedGraph !== undefined ? { preloadedGraph } : {}),
       }),
     );
     if (batch.deferredRootIds.size === 0 && batch.nodeCount < BLOCKER_ATTENTION_MAX_NODES && batch.edgeCount < BLOCKER_ATTENTION_MAX_NODES * 2) {
@@ -406,6 +409,14 @@ async function loadBlockedGraphLane(
     issuesSvc.listBlockerAttention(companyId, orderedRoots, readDb, { preloaded, disableRecursiveFastPath: true }),
   );
   return { blockedIssues: orderedRoots as BlockedAttentionIssue[], countedBlockerAttention, usedFastBlockedOrder: false };
+}
+
+/**
+ * The blocked lane on its own, without the attention read's preloaded facts:
+ * blocker-attention metrics classify cards outside a full `/attention` read.
+ */
+export async function loadBlockedLane(options: AttentionSourceLaneOptions) {
+  return loadBlockedGraphLane(options, await loadFastBlockedRootsLane(options));
 }
 
 function loadJoinLane(options: AttentionSourceLaneOptions) {
@@ -539,6 +550,8 @@ export async function loadCompanyAgents(readDb: Db, companyId: string) {
   return readDb.select({
     id: agents.id, companyId: agents.companyId, name: agents.name,
     role: agents.role, reportsTo: agents.reportsTo, status: agents.status,
+    pauseReason: agents.pauseReason,
+    runtimeConfig: sql<Record<string, unknown>>`case when ${agents.runtimeConfig} ? 'heartbeat' then jsonb_build_object('heartbeat', ${agents.runtimeConfig}->'heartbeat') else '{}'::jsonb end`,
   }).from(agents).where(eq(agents.companyId, companyId));
 }
 
@@ -586,6 +599,8 @@ async function loadReviewAndInteractionPreLane(
   if (includeAllSources) {
     void fastBlockedRootsPromise.then((rows) => { if (rows.length > 0) ensureCompanyAgents(); }, () => undefined);
     void reviewsPromise.then((rows) => { if (rows.length > 0) ensureCompanyAgents(); }, () => undefined);
+    // Paused-owner recovery cards name a delegate from the company agents (app-6874).
+    if (!summaryOnly) void recoveryPromise.then(({ recoveryRows }) => { if (recoveryRows.length > 0) ensureCompanyAgents(); }, () => undefined);
   }
   const newestSettledConfirmationAtPromise = interactionsPromise.then(({ feedInteractionRows }) => {
     const ids = feedInteractionRows.filter((row) => row.kind === "request_confirmation").map((row) => row.issueId);
@@ -614,7 +629,8 @@ async function loadReviewAndInteractionPreLane(
       const participant = review.executionState?.status === "pending" ? readRecord(review.executionState.currentParticipant) : null;
       return participant?.type === "agent" && typeof participant.agentId === "string" && participant.agentId.length > 0;
     });
-    const needsCompanyAgents = hasReviewsOrBlockedRoots || interactionNeedsAgents(interactionRows) || hasAgentParticipantReview;
+    const needsCompanyAgents = hasReviewsOrBlockedRoots || interactionNeedsAgents(interactionRows) || hasAgentParticipantReview
+      || (!summaryOnly && recoveryRows.length > 0);
     const [companyAgentRows, newestSettledConfirmationAt, companyPendingOrRevisionApprovals, holdRuns] = await Promise.all([
       needsCompanyAgents ? ensureCompanyAgents() : Promise.resolve([]),
       newestSettledConfirmationAtPromise,

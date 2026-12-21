@@ -594,6 +594,38 @@ impl AcpxProviderSession {
         Ok(self.validate_dormant_snapshot(&snapshot).is_ok() && self.park_tail_is_quiet())
     }
 
+    /// Read a quota only while the same Google sidecar owns this run and turn.
+    pub(crate) fn read_subscription_quota(&mut self) -> Option<Value> {
+        self.ensure_open().ok()?;
+        if self.config.agent != "antigravity" || self.runtime_retired || self.transport_terminated {
+            return None;
+        }
+        let response = self
+            .transport
+            .request_by(
+                GeneratedAcpxSidecarCommand::SessionSnapshot,
+                json!({"readSubscriptionQuota":true}),
+                Instant::now() + Duration::from_secs(9),
+            )
+            .ok()?
+            .ok()?;
+        let identity: AcpxProviderSessionIdentity =
+            serde_json::from_value(response["identity"].clone()).ok()?;
+        if identity != self.identity
+            || response["runId"].as_str() != Some(self.config.run_id.as_str())
+            || response["turnId"].as_str() != self.state.active_turn_id()
+        {
+            return None;
+        }
+        let quota = &response["subscriptionQuota"];
+        (quota["provider"] == "google"
+            && quota["schema"] == crate::provider_rate_limits::PROVIDER_RATE_LIMITS_SCHEMA
+            && quota["windows"]
+                .as_array()
+                .is_some_and(|windows| !windows.is_empty() && windows.len() <= 8))
+        .then(|| quota.clone())
+    }
+
     /// Read the same live sidecar before exposing its in-memory pending ledger.
     /// A durable file alone cannot authorize a request after process loss.
     pub fn verify_live_request_snapshot(

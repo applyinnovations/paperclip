@@ -1,3 +1,4 @@
+import { PROVIDER_ARTIFACT_WAIT_RETRY_REASON } from "./provider-artifact-wait.js";
 import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitMessage } from "./environment-provider-wait.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "./antigravity-swarm-refusal.js";
 import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavailable.js";
@@ -14,7 +15,7 @@ import { isAiAuthenticationActionRequired, isAiAuthenticationBlocked, isAiAuthen
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
 import { describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
-import { readSystemRecovery } from "./system-recovery-state.js";
+import { isCapturePolicyRearmable, isExhaustedStopProofWait, readSystemRecovery, stopProofRearmsSpent } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
 import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "./trust-preset-resolver.js";
@@ -106,6 +107,7 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   finishedAt?: Date | null;
   processPid?: number | null;
   processGroupId?: number | null;
+  artifactEnvironmentName?: string | null;
   environmentProviderWaitName?: string | null;
   /** Due time of the native coordinator's own same-run resume, if one is pending. */
   nativeResumeAt?: Date | null;
@@ -420,6 +422,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       return { ...base, state: "retry_scheduled", nextRetryAt: new Date(deadline).toISOString() };
     if (!pending) return { ...base, state: "failed", canRetry: retryWait.preparationStatus !== "cancelled" };
   }
+  if (run.status === "scheduled_retry" && run.scheduledRetryReason === PROVIDER_ARTIFACT_WAIT_RETRY_REASON && !system)
+    return { ...base, state: "working", canRetry: false, retryWait: { reason: PROVIDER_ARTIFACT_WAIT_RETRY_REASON,
+      message: `Waiting for a provider update on ${run.artifactEnvironmentName || "the agent computer"}. Paperclip will retry automatically.` } };
   if (run.status === "scheduled_retry" && run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON && !system)
     return { ...base, state: "working", canRetry: false, retryWait: { reason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
       message: environmentProviderWaitMessage(run.environmentProviderWaitName ?? null) } };
@@ -1084,8 +1089,16 @@ export async function taskInterruptionPresentations(
     projectionInputs.set(issue.id, projectionInput);
     result.set(issue.id, projectTaskInterruption(issue, projectionInput, now));
   }
+  const spentHolds = new Set(recoveryRows.flatMap(row => {
+    if (row.systemRecoveryState !== "exhausted" || row.hasExecutionReconciliation || row.pendingFallback
+      || (row.workspaceOwnerRecoveryState === "operator_required" && !row.hasWorkspaceOwnerStop)) return [];
+    const state = readSystemRecovery({ systemRecovery: row.systemRecovery });
+    if (!state || isCapturePolicyRearmable(state) || (isExhaustedStopProofWait(state) && !stopProofRearmsSpent(row))) return [];
+    return [row.actionId];
+  }));
   const offered = [...result].flatMap(([issueId, presentation]) =>
-    presentation?.canRetry && (restoreHoldCandidateIssueIds.has(issueId) || hasRequiredWorkspaceRecovery(runMap.get(issueId)?.resultJson)) ? [issueId] : []);
+    (presentation?.canRetry || presentation?.retryWait?.reason === "workspace_repair_required")
+      && (restoreHoldCandidateIssueIds.has(issueId) || hasRequiredWorkspaceRecovery(runMap.get(issueId)?.resultJson)) ? [issueId] : []);
   const disclosures = [...result.entries()].flatMap(([issueId, presentation]) =>
     (presentation?.providerFailure || presentation?.workspaceFailure || presentation?.setupFailure) && presentation.observedRunId
       ? [{ issueId, id: presentation.observedRunId, providerFailureRunId: runMap.get(issueId)?.providerFailureRunId ?? presentation.observedRunId,
@@ -1118,7 +1131,11 @@ export async function taskInterruptionPresentations(
             if (blocker.canRetry) continue;
             presentation.canRetry = false;
             delete presentation.retryAction;
-            if (!presentation.retryWait && blocker.workspaceRecovery && blocker.workspaceRecovery.status !== "recovered")
+            if (blocker.recoveryActionId && spentHolds.has(blocker.recoveryActionId) && blocker.workspaceRecovery?.status === "blocked"
+              && (!presentation.retryWait || presentation.retryWait.reason === "workspace_repair_required")) {
+              presentation.retryWait = { reason: "workspace_recovery_exhausted",
+                message: "Automatic recovery has ended. Contact support to reconcile the previous run before continuing." };
+            } else if (!presentation.retryWait && blocker.workspaceRecovery && blocker.workspaceRecovery.status !== "recovered")
               presentation.retryWait = { reason: "workspace_repair_required", message: retryWaitMessages.workspace_repair_required! };
           }
         },

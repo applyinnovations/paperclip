@@ -274,8 +274,14 @@ export function AgentBasicsDialog({
   const forced = resolveForcedKubernetesEnvironment(
     general.data?.executionMode,
     envs.data ?? [],
+    general.data?.allowedSandboxProviders,
   );
-  const forcedEnvironmentId = forced.kubernetesEnvironment?.id ?? null;
+  // Under forced Kubernetes, an agent that already selected one of the listed
+  // sandbox providers keeps it; otherwise the Kubernetes sandbox is the default.
+  const forcedEnvironmentId =
+    forced.allowedEnvironments.find((environment) => environment.id === activeAgent?.defaultEnvironmentId)?.id
+    ?? forced.kubernetesEnvironment?.id
+    ?? null;
   const { environmentId, environmentError } = useMemo(() => {
     if (!connectStepActive) return { environmentId: null, environmentError: null };
     if (forced.forced) {

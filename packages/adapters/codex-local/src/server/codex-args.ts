@@ -1,6 +1,7 @@
 import { asBoolean, asString } from "@paperclipai/adapter-utils/server-utils";
 import {
   CODEX_LOCAL_FAST_MODE_SUPPORTED_MODELS,
+  isCodexCyberAccessProgram,
   resolveCodexLocalCliPolicy,
   isCodexLocalFastModeSupported,
   normalizeCodexModel,
@@ -40,6 +41,10 @@ export function buildCodexExecArgs(
     record.modelReasoningEffort,
     asString(record.reasoningEffort, ""),
   ).trim();
+  const rawCyberAccessProgram = asString(record.cyberAccessProgram, "").trim();
+  const cyberAccessProgram = isCodexCyberAccessProgram(rawCyberAccessProgram)
+    ? rawCyberAccessProgram
+    : null;
   const search = asBoolean(record.search, false);
   const fastModeRequested = asBoolean(record.fastMode, false);
   const fastModeApplied = fastModeRequested && isCodexLocalFastModeSupported(model);
@@ -63,10 +68,17 @@ export function buildCodexExecArgs(
   if (modelReasoningEffort) {
     args.push("-c", `model_reasoning_effort=${JSON.stringify(modelReasoningEffort)}`);
   }
+  if (cyberAccessProgram === "daybreakBlue" || cyberAccessProgram === "daybreakRed") {
+    args.push("-c", "daybreak=true");
+  } else if (cyberAccessProgram === "standard") {
+    args.push("-c", "daybreak=false");
+  }
   if (fastModeApplied) {
     args.push("-c", 'service_tier="fast"', "-c", "features.fast_mode=true");
   }
   if (extraArgs.length > 0) args.push(...extraArgs);
+  // Always disable ChatGPT cloud connectors/apps (`codex_apps`) in Paperclip-managed runs.
+  args.push("-c", "features.apps=false");
   if (!bypass && options.networkAccess === false) {
     args.push("-c", "sandbox_workspace_write.network_access=false");
   }

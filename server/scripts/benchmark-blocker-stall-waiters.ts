@@ -42,7 +42,11 @@ try {
   const moduleUrl = new URL(`../../${modulePath}`, import.meta.url);
   baselineDir = await fs.mkdtemp(path.join(root, "server/scripts/.blocker-stall-baseline-"));
   const baselineFile = path.join(baselineDir, "blocker-stall-wakeups.ts");
-  await fs.writeFile(baselineFile, git("show", `${baselineRevision}:${modulePath}`).replace(/from "(\.{1,2}\/[^"]+)"/g,
+  // Compare statement preparation with the same waiter projection on pre-APP-7597 revisions.
+  const source = git("show", `${baselineRevision}:${modulePath}`);
+  const baselineSource = source.replace("id: issues.id, identifier: issues.identifier, assigneeAgentId: issues.assigneeAgentId,",
+    "id: issues.id, identifier: issues.identifier, parentId: issues.parentId, assigneeAgentId: issues.assigneeAgentId,");
+  await fs.writeFile(baselineFile, baselineSource.replace(/from "(\.{1,2}\/[^"]+)"/g,
     (_match, specifier: string) => `from ${JSON.stringify(fileURLToPath(new URL(specifier, moduleUrl)))}`));
   const baseline = await import(pathToFileURL(baselineFile).href) as Wakeups;
   const versions: Array<{ label: "baseline" | "treatment"; wakeups: Wakeups }> = [
@@ -156,7 +160,7 @@ try {
       gcPausesPer1000Calls: field("gcPausesPer1000Calls"), gcMsPer1000Calls: field("gcMsPer1000Calls") };
   }));
   const [{ version }] = await database.$client.unsafe("select version() as version") as unknown as [{ version: string }];
-  console.log(JSON.stringify({ baselineRevision, treatmentRevision: git("rev-parse", "HEAD").trim(),
+  console.log(JSON.stringify({ baselineRevision, alignedParentProjection: source !== baselineSource, treatmentRevision: git("rev-parse", "HEAD").trim(),
     treatmentDiff: git("diff", "--stat", "HEAD", "--", modulePath).trim() || "none",
     node: process.version, postgres: version.split(" ").slice(0, 2).join(" "), stalls: STALLS, iterations: ITERATIONS, passes: PASSES,
     correctness: { sameResult: true, sameStatementsAndParameters: true, waiterReadShapesCompared: waiterReadTexts.size },

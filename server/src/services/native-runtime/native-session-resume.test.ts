@@ -1328,7 +1328,9 @@ const recoveryFakeCodex = resolve(
       expect(() => parseNativeExecutionInput(firstExecution)).not.toThrow();
       const runnerInstanceId = randomUUID();
       const environment = {
-        PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+        // The fixture uses an absolute Node path. A host PATH from a package
+        // manager can exceed the runner's 4 KiB limit on a single argument.
+        PATH: bin,
         HOME: sourceHome,
         CODEX_HOME: sourceHome,
       };

@@ -30,6 +30,7 @@ import type { Http2BridgeForwardRequest, Http2BridgeForwardResult } from "./http
 import type { CommandManagedDuplexChannel } from "./command-managed-runtime.js";
 import type { RuntimeSpanRunner } from "./acpx-engine/startup-timing.js";
 import type { RunProcessResult } from "./server-utils.js";
+import { SANDBOX_LOST_MARKER } from "./sandbox-lost.js";
 
 const execFile = promisify(execFileCallback);
 
@@ -806,6 +807,59 @@ describe("sandbox callback bridge", () => {
     expect(JSON.parse(raw)).toMatchObject({ id: requestId, status: 200 });
     expect(seenPaths).toEqual(["/api/agents/me"]);
     expect(listCalls).toBeGreaterThan(3);
+  });
+
+  // APP-1691: after a Sandbox expired, workers kept polling its deleted pod for
+  // over an hour as "transient poll failure N; retrying". A lost sandbox is
+  // terminal: the worker reports it once and stops polling.
+  it("stops polling once the provider reports the sandbox lost", async () => {
+    const lostStderr =
+      `${SANDBOX_LOST_MARKER} The sandbox pod was lost mid-run: Sandbox pod pc-1 no longer exists ` +
+      "(Sandbox expired at 2026-12-01T12:42:10.000Z). Its workspace cannot be recovered from this lease; " +
+      "a new lease is required.\n";
+    const runner = {
+      execute: vi.fn(async (): Promise<RunProcessResult> => ({
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        stdout: "",
+        stderr: lostStderr,
+        pid: null,
+        startedAt: new Date().toISOString(),
+      })),
+    };
+    const warnings: string[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation((message: unknown) => {
+      warnings.push(String(message));
+    });
+    try {
+      const worker = await startSandboxCallbackBridgeWorker({
+        client: {
+          ...createCommandManagedSandboxCallbackBridgeQueueClient({ runner, remoteCwd: "/workspace", timeoutMs: 5_000 }),
+          makeDir: async () => {},
+          makeDirs: async () => {},
+        },
+        queueDir: "/workspace/.paperclip-runtime/claude/paperclip-bridge/queue",
+        pollIntervalMs: 5,
+        authorizeRequest: async () => null,
+        handleRequest: async () => ({ status: 200, body: "ok" }),
+      });
+      cleanupFns.push(async () => { await worker.stop({ drainTimeoutMs: 10 }); });
+
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const callsAfterLoss = runner.execute.mock.calls.length;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+
+      // One list, plus the one listing that fails the queued requests; then nothing.
+      expect(callsAfterLoss).toBeLessThanOrEqual(2);
+      expect(runner.execute.mock.calls.length).toBe(callsAfterLoss);
+      expect(warnings.some((line) => line.includes("sandbox lost; bridge worker stopped"))).toBe(true);
+      expect(warnings.some((line) => line.includes("the sandbox is gone"))).toBe(true);
+      expect(warnings.some((line) => line.includes("transient poll failure"))).toBe(false);
+      expect(warnings.some((line) => line.includes("timed out"))).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("keeps the queue-directory setup on the startup step but resets the poll loop store", async () => {
@@ -1599,6 +1653,37 @@ describe("sandbox callback bridge", () => {
   });
 
   it.each([
+    "/api/issues/issue-1/diagnostics/blockers",
+    "/api/issues/issue-1/diagnostics/subtree",
+    "/api/issues/issue-1/dependencies",
+  ])("admits only GET for blocker read path %s on both transports", (requestPath) => {
+    for (const routes of [undefined, HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST]) {
+      expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method: "GET", path: requestPath }, routes)).toBeNull();
+      for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+        expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method, path: requestPath }, routes))
+          .toBe(`Route not allowed: ${method} ${requestPath}`);
+      }
+      expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method: "GET", path: `${requestPath}/extra` }, routes))
+        .toBe(`Route not allowed: GET ${requestPath}/extra`);
+    }
+  });
+
+  it.each([
+    { method: "POST", path: "/api/issues/issue-1/dependencies" },
+    { method: "GET", path: "/api/companies/co-1/approvals/pending" },
+    { method: "GET", path: "/api/companies/co-1/attention" },
+    { method: "POST", path: "/api/approvals/approval-1/approve" },
+    { method: "POST", path: "/api/approvals/approval-1/reject" },
+    { method: "POST", path: "/api/approvals/approval-1/request-revision" },
+    { method: "POST", path: "/api/approvals/approval-1/cancel" },
+  ])("keeps blocker writes, approval decisions and attention denied on both transports: $method $path", (request) => {
+    for (const routes of [undefined, HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST]) {
+      expect(authorizeSandboxCallbackBridgeRequestWithRoutes(request, routes))
+        .toBe(`Route not allowed: ${request.method} ${request.path}`);
+    }
+  });
+
+  it.each([
     { method: "POST", path: "/api/heartbeat-runs/run-1/cancel" },
     { method: "POST", path: "/api/heartbeat-runs/run-1/retry" },
     { method: "POST", path: "/api/heartbeat-runs/run-1/watchdog-decisions" },
@@ -1612,10 +1697,32 @@ describe("sandbox callback bridge", () => {
       .toBe(`Route not allowed: ${request.method} ${request.path}`);
   });
 
+  it("allows instruction bundle reads but keeps bundle writes and other bundle routes denied", () => {
+    for (const path of [
+      "/api/agents/agent-1/instructions-bundle",
+      "/api/agents/agent-1/instructions-bundle/file",
+    ]) {
+      expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method: "GET", path })).toBeNull();
+      for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+        expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method, path }))
+          .toBe(`Route not allowed: ${method} ${path}`);
+      }
+    }
+    for (const path of [
+      "/api/agents/agent-1/instructions-bundle/candidates",
+      "/api/agents/agent-1/instructions-bundle/history",
+      "/api/agents/agent-1/instructions-bundle/file/extra",
+    ]) {
+      expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method: "GET", path }))
+        .toBe(`Route not allowed: GET ${path}`);
+    }
+  });
+
   it("permits the documented heartbeat surface and denies unrelated routes", () => {
     const allowed: Array<{ method: string; path: string }> = [
       { method: "POST", path: "/api/companies/co-1/agent-commentary" },
       { method: "POST", path: "/runtime-tools/github/credentials" },
+      { method: "POST", path: "/runtime-tools/github/push-attempts" },
       { method: "GET", path: "/api/agents/me" },
       { method: "GET", path: "/api/agents/me/inbox-lite" },
       { method: "GET", path: "/api/agents/me/inbox/mine" },
@@ -1623,6 +1730,8 @@ describe("sandbox callback bridge", () => {
       { method: "GET", path: "/api/agents/agent-1/skills" },
       { method: "POST", path: "/api/agents/agent-1/skills/sync" },
       { method: "PATCH", path: "/api/agents/agent-1/instructions-path" },
+      { method: "GET", path: "/api/agents/agent-1/instructions-bundle" },
+      { method: "GET", path: "/api/agents/agent-1/instructions-bundle/file" },
       { method: "GET", path: "/api/companies/co-1" },
       { method: "GET", path: "/api/companies/co-1/dashboard" },
       { method: "GET", path: "/api/companies/co-1/agents" },
@@ -1662,6 +1771,7 @@ describe("sandbox callback bridge", () => {
       { method: "PUT", path: "/api/issues/issue-1/documents/plan" },
       { method: "POST", path: "/api/issues/issue-1/checkout" },
       { method: "POST", path: "/api/issues/issue-1/release" },
+      { method: "POST", path: "/api/issues/issue-1/retry" },
       { method: "PATCH", path: "/api/issues/issue-1" },
       { method: "GET", path: "/api/issues/issue-1/approvals" },
       { method: "GET", path: "/api/issues/issue-1/work-products" },
@@ -1740,6 +1850,11 @@ describe("sandbox callback bridge", () => {
       { method: "GET", path: "/api/companies/co-1/summary-slots-extra/project/header" },
       { method: "POST", path: "/api/issues/issue-1/activity" },
       { method: "GET", path: "/api/issues/issue-1/activity/extra" },
+      { method: "GET", path: "/api/issues/issue-1/retry" },
+      { method: "POST", path: "/api/issues/issue-1/retry/extra" },
+      { method: "POST", path: "/api/admin/retry" },
+      { method: "POST", path: "/api/companies/co-1/accounting/retry" },
+      { method: "POST", path: "/api/agents/agent-1/lifecycle/retry" },
       { method: "GET", path: "/api/companies/co-1/activity" },
       { method: "GET", path: "/api/companies/co-1/audit/agent-actions" },
       { method: "GET", path: "/api/companies/co-1/agent-commentary" },
@@ -3022,6 +3137,324 @@ describe("sandbox callback bridge", () => {
     expect(workerErrors).toEqual([]);
 
     await worker.stop({ drainTimeoutMs: 50 });
+  });
+
+  it("isolates a single timed-out host forward from concurrent queued requests without cascading 503s", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-isolate-timeout-"));
+    cleanupDirs.push(rootDir);
+
+    const queueDir = path.posix.join(rootDir, "queue");
+    const directories = sandboxCallbackBridgeDirectories(queueDir);
+    await mkdir(directories.requestsDir, { recursive: true });
+    await publishBridgeRequest(path.posix.join(directories.requestsDir, "req-a.json"), bridgeRequestJson("req-a"));
+    await publishBridgeRequest(path.posix.join(directories.requestsDir, "req-b.json"), bridgeRequestJson("req-b"));
+
+    const { runtimeSpan, workerErrors } = createWorkerErrorCapture();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const worker = await startSandboxCallbackBridgeWorker({
+        client: createFileSystemSandboxCallbackBridgeQueueClient(),
+        queueDir,
+        pollIntervalMs: 10,
+        iterationTimeoutMs: 120,
+        watchdogTimeoutMs: 5_000,
+        abortedHandlerGraceMs: 40,
+        runtimeSpan,
+        authorizeRequest: async () => null,
+        handleRequest: (request, options) => {
+          if (request.id === "req-a") {
+            return new Promise((_resolve, reject) => {
+              options?.signal.addEventListener("abort", () => {
+                reject(new Error("req-a aborted after timeout"));
+              }, { once: true });
+            });
+          }
+          return Promise.resolve({ status: 200, body: `ok:${request.id}` });
+        },
+      });
+      cleanupFns.push(() => worker.stop({ drainTimeoutMs: 50 }));
+
+      // Request B must succeed independently without waiting for Request A's
+      // timeout and without receiving a cascaded 503 carrying req-a's ID.
+      await vi.waitFor(async () => {
+        const rawB = await readFile(path.posix.join(directories.responsesDir, "req-b.json"), "utf8");
+        const parsedB = JSON.parse(rawB) as { status: number; body: string };
+        expect(parsedB.status).toBe(200);
+        expect(parsedB.body).toBe("ok:req-b");
+        expect(rawB).not.toContain("req-a");
+      }, { timeout: 3_000 });
+
+      // Request A gets its own timeout/504 response.
+      await vi.waitFor(async () => {
+        const rawA = await readFile(path.posix.join(directories.responsesDir, "req-a.json"), "utf8");
+        const parsedA = JSON.parse(rawA) as { status: number; body: string };
+        expect(parsedA.status).toBe(504);
+      }, { timeout: 3_000 });
+
+      expect(workerErrors.some((message) => message.includes("req-a.json timed out"))).toBe(true);
+      await worker.stop({ drainTimeoutMs: 50 });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("does not trip the watchdog when host-side forward exceeds watchdogTimeoutMs while the sandbox channel stays healthy", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-watchdog-decoupled-"));
+    cleanupDirs.push(rootDir);
+
+    const queueDir = path.posix.join(rootDir, "queue");
+    const directories = sandboxCallbackBridgeDirectories(queueDir);
+    await mkdir(directories.requestsDir, { recursive: true });
+    await publishBridgeRequest(path.posix.join(directories.requestsDir, "req-slow.json"), bridgeRequestJson("req-slow"));
+
+    const { runtimeSpan, workerErrors } = createWorkerErrorCapture();
+    const slowStarted = createGate();
+    const releaseSlow = createGate();
+
+    const worker = await startSandboxCallbackBridgeWorker({
+      client: createFileSystemSandboxCallbackBridgeQueueClient(),
+      queueDir,
+      pollIntervalMs: 15,
+      iterationTimeoutMs: 2_000,
+      watchdogTimeoutMs: 80,
+      runtimeSpan,
+      authorizeRequest: async () => null,
+      handleRequest: async (request) => {
+        if (request.id === "req-slow") {
+          slowStarted.reach();
+          await releaseSlow.reached;
+          return { status: 200, body: "slow-ok" };
+        }
+        return { status: 200, body: `fast:${request.id}` };
+      },
+    });
+    cleanupFns.push(() => worker.stop({ drainTimeoutMs: 50 }));
+
+    await slowStarted.reached;
+    // Exceed watchdogTimeoutMs while req-slow stays in host-side forward.
+    await new Promise((resolve) => setTimeout(resolve, 160));
+
+    // Enqueue an unrelated request while req-slow is still in flight; it must
+    // complete promptly with 200 and no watchdog error must have fired.
+    await publishBridgeRequest(path.posix.join(directories.requestsDir, "req-fast.json"), bridgeRequestJson("req-fast"));
+    await vi.waitFor(async () => {
+      const rawFast = await readFile(path.posix.join(directories.responsesDir, "req-fast.json"), "utf8");
+      const parsedFast = JSON.parse(rawFast) as { status: number; body: string };
+      expect(parsedFast.status).toBe(200);
+      expect(parsedFast.body).toBe("fast:req-fast");
+    }, { timeout: 3_000 });
+
+    expect(workerErrors).toEqual([]);
+
+    releaseSlow.reach();
+    await vi.waitFor(async () => {
+      const rawSlow = await readFile(path.posix.join(directories.responsesDir, "req-slow.json"), "utf8");
+      const parsedSlow = JSON.parse(rawSlow) as { status: number; body: string };
+      expect(parsedSlow.status).toBe(200);
+      expect(parsedSlow.body).toBe("slow-ok");
+    }, { timeout: 3_000 });
+
+    expect(workerErrors).toEqual([]);
+    await worker.stop({ drainTimeoutMs: 50 });
+  });
+
+  it("still trips the watchdog and fails queued requests with 503 when listJsonFiles hangs after healthy traffic", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-watchdog-hang-after-ok-"));
+    cleanupDirs.push(rootDir);
+
+    const queueDir = path.posix.join(rootDir, "queue");
+    const directories = sandboxCallbackBridgeDirectories(queueDir);
+    await mkdir(directories.requestsDir, { recursive: true });
+    await publishBridgeRequest(path.posix.join(directories.requestsDir, "req-ok.json"), bridgeRequestJson("req-ok"));
+
+    const base = createFileSystemSandboxCallbackBridgeQueueClient();
+    let hangNextPoll = false;
+    let hungPollEntered = false;
+    const hungPollStarted = createGate();
+    const client: SandboxCallbackBridgeQueueClient = {
+      ...base,
+      listJsonFiles: async (dir) => {
+        if (hangNextPoll && !hungPollEntered) {
+          hungPollEntered = true;
+          hungPollStarted.reach();
+          return await new Promise<string[]>(() => {});
+        }
+        return await base.listJsonFiles(dir);
+      },
+    };
+
+    const { runtimeSpan, workerErrors } = createWorkerErrorCapture();
+    const worker = await startSandboxCallbackBridgeWorker({
+      client,
+      queueDir,
+      pollIntervalMs: 10,
+      iterationTimeoutMs: 1_000,
+      watchdogTimeoutMs: 60,
+      runtimeSpan,
+      authorizeRequest: async () => null,
+      handleRequest: async (request) => ({ status: 200, body: request.id }),
+    });
+    cleanupFns.push(() => worker.stop({ drainTimeoutMs: 50 }));
+
+    await vi.waitFor(async () => {
+      const raw = await readFile(path.posix.join(directories.responsesDir, "req-ok.json"), "utf8");
+      expect(JSON.parse(raw).status).toBe(200);
+    }, { timeout: 3_000 });
+
+    hangNextPoll = true;
+    await hungPollStarted.reached;
+    await publishBridgeRequest(path.posix.join(directories.requestsDir, "req-hang-1.json"), bridgeRequestJson("req-hang-1"));
+    await publishBridgeRequest(path.posix.join(directories.requestsDir, "req-hang-2.json"), bridgeRequestJson("req-hang-2"));
+
+    await vi.waitFor(async () => {
+      const r1 = JSON.parse(await readFile(path.posix.join(directories.responsesDir, "req-hang-1.json"), "utf8"));
+      const r2 = JSON.parse(await readFile(path.posix.join(directories.responsesDir, "req-hang-2.json"), "utf8"));
+      expect(r1.status).toBe(503);
+      expect(r2.status).toBe(503);
+    }, { timeout: 3_000 });
+
+    expect(workerErrors.some((message) => message.includes("the sandbox connection is unresponsive"))).toBe(true);
+    await worker.stop({ drainTimeoutMs: 50 });
+  });
+
+  it("does not cascade 503 to an unread queued request when an active abort-ignoring forward times out", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-unread-isolation-"));
+    cleanupDirs.push(rootDir);
+
+    const queueDir = path.posix.join(rootDir, "queue");
+    const directories = sandboxCallbackBridgeDirectories(queueDir);
+    await mkdir(directories.requestsDir, { recursive: true });
+    await publishBridgeRequest(path.posix.join(directories.requestsDir, "req-stuck.json"), bridgeRequestJson("req-stuck"));
+    await publishBridgeRequest(path.posix.join(directories.requestsDir, "req-queued.json"), bridgeRequestJson("req-queued"));
+
+    const { runtimeSpan, workerErrors } = createWorkerErrorCapture();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const worker = await startSandboxCallbackBridgeWorker({
+        client: createFileSystemSandboxCallbackBridgeQueueClient(),
+        queueDir,
+        pollIntervalMs: 10,
+        iterationTimeoutMs: 80,
+        watchdogTimeoutMs: 5_000,
+        abortedHandlerGraceMs: 30,
+        // Force req-queued to remain unread in requestsDir at the exact moment
+        // req-stuck times out.
+        maxConcurrentRequests: 1,
+        runtimeSpan,
+        authorizeRequest: async () => null,
+        handleRequest: (request) => {
+          if (request.id === "req-stuck") {
+            // Ignores abort and never settles: only the 504 backstop resolves it.
+            return new Promise(() => {});
+          }
+          return Promise.resolve({ status: 200, body: "ok:req-queued" });
+        },
+      });
+      cleanupFns.push(() => worker.stop({ drainTimeoutMs: 50 }));
+
+      await vi.waitFor(async () => {
+        const rawQueued = await readFile(path.posix.join(directories.responsesDir, "req-queued.json"), "utf8");
+        const parsedQueued = JSON.parse(rawQueued) as { status: number; body: string };
+        expect(parsedQueued.status).toBe(200);
+        expect(parsedQueued.body).toBe("ok:req-queued");
+        expect(rawQueued).not.toContain("req-stuck");
+      }, { timeout: 3_000 });
+
+      await vi.waitFor(async () => {
+        const rawStuck = await readFile(path.posix.join(directories.responsesDir, "req-stuck.json"), "utf8");
+        expect(JSON.parse(rawStuck).status).toBe(504);
+      }, { timeout: 3_000 });
+
+      expect(workerErrors.some((message) => message.includes("req-stuck.json timed out"))).toBe(true);
+      await worker.stop({ drainTimeoutMs: 50 });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("bounds concurrent host forwards, keeps queued requests isolated on timeout, and keeps watchdog healthy when saturated", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-bounded-concurrency-"));
+    cleanupDirs.push(rootDir);
+
+    const queueDir = path.posix.join(rootDir, "queue");
+    const directories = sandboxCallbackBridgeDirectories(queueDir);
+    await mkdir(directories.requestsDir, { recursive: true });
+    await publishBridgeRequest(path.posix.join(directories.requestsDir, "req-1.json"), bridgeRequestJson("req-1"));
+    await publishBridgeRequest(path.posix.join(directories.requestsDir, "req-2.json"), bridgeRequestJson("req-2"));
+    await publishBridgeRequest(path.posix.join(directories.requestsDir, "req-3.json"), bridgeRequestJson("req-3"));
+
+    let activeCount = 0;
+    let peakActive = 0;
+    const req1Started = createGate();
+    const req2Started = createGate();
+    const releaseReq2 = createGate();
+    const { runtimeSpan, workerErrors } = createWorkerErrorCapture();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const worker = await startSandboxCallbackBridgeWorker({
+        client: createFileSystemSandboxCallbackBridgeQueueClient(),
+        queueDir,
+        pollIntervalMs: 10,
+        iterationTimeoutMs: 220,
+        watchdogTimeoutMs: 60,
+        abortedHandlerGraceMs: 40,
+        maxConcurrentRequests: 2,
+        runtimeSpan,
+        authorizeRequest: async () => null,
+        handleRequest: async (request, options) => {
+          activeCount += 1;
+          peakActive = Math.max(peakActive, activeCount);
+          try {
+            if (request.id === "req-1") {
+              req1Started.reach();
+              return await new Promise((_resolve, reject) => {
+                options?.signal.addEventListener("abort", () => reject(new Error("req-1 aborted")), { once: true });
+              });
+            }
+            if (request.id === "req-2") {
+              req2Started.reach();
+              await releaseReq2.reached;
+              return { status: 200, body: "ok:req-2" };
+            }
+            return { status: 200, body: `ok:${request.id}` };
+          } finally {
+            activeCount -= 1;
+          }
+        },
+      });
+      cleanupFns.push(() => worker.stop({ drainTimeoutMs: 50 }));
+
+      await Promise.all([req1Started.reached, req2Started.reached]);
+      // Hold both slots past watchdogTimeoutMs (60ms) while req-3 waits queued.
+      await new Promise((resolve) => setTimeout(resolve, 110));
+      expect(peakActive).toBe(2);
+      expect(workerErrors).toEqual([]);
+
+      // Release req-2 before iterationTimeoutMs; req-2 succeeds and frees a slot
+      // for req-3 while req-1 goes on to time out at 220ms.
+      releaseReq2.reach();
+
+      await vi.waitFor(async () => {
+        const raw2 = await readFile(path.posix.join(directories.responsesDir, "req-2.json"), "utf8");
+        const raw3 = await readFile(path.posix.join(directories.responsesDir, "req-3.json"), "utf8");
+        expect(JSON.parse(raw2)).toMatchObject({ status: 200, body: "ok:req-2" });
+        expect(JSON.parse(raw3)).toMatchObject({ status: 200, body: "ok:req-3" });
+        expect(raw2).not.toContain("req-1");
+        expect(raw3).not.toContain("req-1");
+      }, { timeout: 3_000 });
+
+      await vi.waitFor(async () => {
+        const raw1 = await readFile(path.posix.join(directories.responsesDir, "req-1.json"), "utf8");
+        expect(JSON.parse(raw1).status).toBe(504);
+      }, { timeout: 3_000 });
+
+      expect(peakActive).toBe(2);
+      expect(workerErrors.some((message) => message.includes("req-1.json timed out"))).toBe(true);
+      expect(workerErrors.some((message) => message.includes("unresponsive"))).toBe(false);
+      await worker.stop({ drainTimeoutMs: 50 });
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   async function prepareGatewayFixture(prefix: string) {

@@ -877,6 +877,14 @@ class HarnessNativeSession implements NativeSession {
     return this.#session.handoffRuntimeRequest(input);
   }
 
+  readSubscriptionQuota(signal: AbortSignal) {
+    return this.#session.readSubscriptionQuota?.(signal) ?? Promise.resolve(null);
+  }
+
+  readSubscriptionIdentity(signal: AbortSignal) {
+    return this.#session.readSubscriptionIdentity?.(signal) ?? Promise.resolve(null);
+  }
+
   goal(input: Parameters<NonNullable<HarnessSession["goal"]>>[0]) {
     this.#assertProtocolIntegrity();
     if (this.#session.goal === undefined) {

@@ -1,4 +1,3 @@
-import { readNativeCheckpointRetirement, nativeCheckpointRetirement, MAX_NATIVE_CHECKPOINT_RETIREMENT_RUNS } from "./native-runner-checkpoint-retirement.js";
 import { notifyExternalConversationSettlement } from "../external-conversation-settlement-notifications.js";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -10,9 +9,7 @@ import {
   heartbeatRuns,
   issues,
   nativeRunFinalizations,
-  nativeRunnerCheckpoints,
   nativeHarnessBackups,
-  nativeProviderArtifactReferences,
   type Db,
 } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
@@ -21,11 +18,19 @@ import { nativeHarnessStateBase } from "./native-harness-backup-stamp.js";
 import { nativeSessionScopeDigestIsBusy } from "./native-session-executor.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
+import { registerDeadlineWork } from "../deadline-work.js";
 import type { NativeHarnessBackupExpirationScope } from "../native-harness-backup-expiration-notifications.js";
 import { deleteRetiredNativeHarnessBackup, durableNativeHarnessStorage } from "./native-harness-backup-storage.js";
 import { retireObsoleteNativeHarnessBackup } from "./native-harness-backup-retention.js";
 import type { StorageService } from "../../storage/types.js";
-import { releaseExpiredNativeProviderArtifactRun } from "./native-provider-artifacts.js";
+import {
+  checkpointRetentionMsFromHours,
+  expireNativeRunnerCheckpoints,
+  NATIVE_CHECKPOINT_RETENTION_DEFAULT_HOURS,
+  nextNativeCheckpointExpirationAt,
+} from "./native-checkpoint-expiration.js";
+
+export { NATIVE_CHECKPOINT_RETENTION_DEFAULT_HOURS };
 
 export const NATIVE_HARNESS_BACKUP_EXPIRATION_INTERVAL_MS = 60 * 60 * 1000;
 export const NATIVE_HARNESS_BACKUP_EXPIRATION_STARTUP_DELAY_MS = 2 * 60 * 1000;
@@ -51,6 +56,9 @@ const CHECKPOINT_EXPIRATION_MAX_FAILED_PASSES = 3;
 export type NativeHarnessBackupExpirationOptions = {
   duty?: "backups" | "evidence";
   closedForDays?: number;
+  /** Optional millisecond override for closed-issue backup retention (used under disk pressure). */
+  closedForMs?: number;
+  checkpointRetentionHours?: number;
   evidenceRetentionDays?: number;
   dryRun?: boolean;
   maxEntries?: number;
@@ -243,7 +251,9 @@ async function sessionRetentionBlocker(
     .orderBy(asc(nativeRunFinalizations.runId));
   const finalizations = await (input.checkpoint ? finalizationQuery.for("update") : finalizationQuery);
   if ((input.checkpoint && finalizations.length !== runIds.length)
-    || finalizations.some(row => !SETTLED_FINALIZATION_PHASES.includes(row.phase) || row.leaseOwner)) {
+    || finalizations.some(row => !SETTLED_FINALIZATION_PHASES.includes(row.phase)
+      || row.leaseOwner
+      || (input.checkpoint && row.recoveryState !== null))) {
     return { reason: "pending_finalization" };
   }
   const leaseReferences = [
@@ -375,100 +385,23 @@ export function nativeHarnessBackupExpirationService(
   }
 
   async function expireCheckpoints(options: {
-    closedBefore: Date; dryRun: boolean; maxEntries: number; maxRemovals: number; shouldContinue: () => boolean;
+    checkpointBefore: Date; dryRun: boolean; maxEntries: number; maxRemovals: number; shouldContinue: () => boolean;
   }, result: NativeHarnessBackupExpirationResult) {
-    // The partial header index enumerates retained checkpoints without reading
-    // event payloads or scanning runs that have no checkpoint left to expire.
-    const candidates = await db.select({ runId: heartbeatRuns.id, companyId: heartbeatRuns.companyId, sessionId: heartbeatRuns.nativeSessionId,
-      retirement: sql<Record<string, unknown> | null>`case when ${nativeRunnerCheckpoints.material}->>'schema' like 'paperclip.native-runner-checkpoint-retirement.%' then ${nativeRunnerCheckpoints.material} else null end` })
-      .from(nativeRunnerCheckpoints)
-      .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, nativeRunnerCheckpoints.runId))
-      .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeRunFinalizations.runId))
-      .where(and(
-        sql`${nativeRunnerCheckpoints.part} = 'header'`,
-        checkpointCursor ? gt(nativeRunnerCheckpoints.runId, checkpointCursor) : undefined,
-        lt(heartbeatRuns.finishedAt, options.closedBefore),
-        inArray(nativeRunFinalizations.phase, SETTLED_FINALIZATION_PHASES),
-        isNull(nativeRunFinalizations.leaseOwner), isNull(nativeRunFinalizations.recoveryState),
-      ))
-      .orderBy(asc(nativeRunnerCheckpoints.runId)).limit(options.maxEntries + 1);
-    const assessments = await assessSessionRetention(db, candidates.slice(0, options.maxEntries)
-      .filter(candidate => candidate.sessionId && !candidate.retirement)
-      .map(candidate => ({ key: candidate.runId, scopeDigest: null,
-        identity: { runId: candidate.runId, normalizedSessionId: candidate.sessionId!, environmentLeaseId: null } })),
-    { closedBefore: options.closedBefore, checkpoint: true });
-    let processed = 0;
-    let removed = 0;
-    for (const candidate of candidates) {
-      if (!options.shouldContinue() || processed >= options.maxEntries || removed >= options.maxRemovals) {
-        result.truncated = true;
-        return;
-      }
-      processed++;
-      checkpointCursor = candidate.runId;
-      if (!candidate.sessionId) continue; // Unknown identity is never expiration evidence.
-      const assessment = assessments.get(candidate.runId);
-      if (assessment && (assessment.reason || assessment.resumable
-        || assessment.runIds.length > MAX_NATIVE_CHECKPOINT_RETIREMENT_RUNS)) continue;
-      try {
-        const previousRetirement = readNativeCheckpointRetirement(candidate.retirement, candidate);
-        if (previousRetirement && previousRetirement.sessionId !== candidate.sessionId) throw new Error("native_runner_checkpoint_retirement_invalid");
-        const retirement = previousRetirement ?? await db.transaction(async tx => {
-          const blocker = await sessionRetentionBlocker(tx, {
-            scopeDigest: null, checkpoint: true, closedBefore: options.closedBefore,
-            identity: { runId: candidate.runId, normalizedSessionId: candidate.sessionId!, environmentLeaseId: null },
-          });
-          if ("reason" in blocker || blocker.runIds.length > MAX_NATIVE_CHECKPOINT_RETIREMENT_RUNS) return false;
-          const [resume] = await tx.select({ id: agentTaskSessions.id }).from(agentTaskSessions).where(and(
-            eq(agentTaskSessions.companyId, blocker.companyId), eq(agentTaskSessions.agentId, blocker.agentId),
-            or(inArray(agentTaskSessions.lastRunId, blocker.runIds),
-              sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${candidate.sessionId}`),
-          )).limit(1);
-          if (resume) return false;
-          result.checkpointCandidates++;
-          if (options.dryRun) return false;
-          // Serialize with checkpoint writers and retire every old authority for
-          // this session, including a predecessor authorized for warm handoff.
-          await tx.update(nativeRunFinalizations).set({
-            controllerGeneration: sql`${nativeRunFinalizations.controllerGeneration} + 1`,
-          }).where(inArray(nativeRunFinalizations.runId, blocker.runIds));
-          const retired = nativeCheckpointRetirement({ companyId: blocker.companyId, agentId: blocker.agentId,
-            sessionId: candidate.sessionId!, runIds: blocker.runIds });
-          await tx.update(nativeRunnerCheckpoints).set({ material: retired, updatedAt: new Date() }).where(and(
-            eq(nativeRunnerCheckpoints.companyId, blocker.companyId), inArray(nativeRunnerCheckpoints.runId, blocker.runIds),
-            eq(nativeRunnerCheckpoints.part, "header")));
-          return retired;
-        });
-        let expired = false;
-        if (retirement && !options.dryRun) {
-          const storage = defaults.storage ?? durableNativeHarnessStorage();
-          if (!storage) {
-            const [pending] = await db.select({ id: nativeProviderArtifactReferences.id }).from(nativeProviderArtifactReferences).where(and(
-              eq(nativeProviderArtifactReferences.companyId, retirement.companyId), inArray(nativeProviderArtifactReferences.runId, retirement.runIds),
-              isNull(nativeProviderArtifactReferences.backupId))).limit(1);
-            if (pending) throw new Error("native_provider_artifacts_storage_unavailable");
-          }
-          if (storage) for (const runId of retirement.runIds) await releaseExpiredNativeProviderArtifactRun({ db, storage,
-            companyId: retirement.companyId, runId, signal: AbortSignal.timeout(60_000) });
-          expired = !options.dryRun && await db.transaction(async tx => {
-            const [header] = await tx.select().from(nativeRunnerCheckpoints).where(and(
-              eq(nativeRunnerCheckpoints.companyId, retirement.companyId), eq(nativeRunnerCheckpoints.runId, candidate.runId),
-              eq(nativeRunnerCheckpoints.part, "header"))).for("update");
-            const current = header && readNativeCheckpointRetirement(header.material, candidate);
-            if (!current || current.retiredAt !== retirement.retiredAt || current.agentId !== retirement.agentId
-              || current.sessionId !== retirement.sessionId || current.runIds.join(",") !== retirement.runIds.join(",")) return false;
-            const rows = await tx.delete(nativeRunnerCheckpoints).where(and(eq(nativeRunnerCheckpoints.companyId, retirement.companyId),
-              eq(nativeRunnerCheckpoints.runId, candidate.runId))).returning({ part: nativeRunnerCheckpoints.part });
-            return rows.length > 0;
-          });
-        }
-        if (expired) { removed++; result.expiredCheckpoints++; }
-      } catch (err) {
-        result.failed++;
-        logger.warn({ err, runId: candidate.runId }, "native runner checkpoint expiration skipped a run");
-      }
-    }
-    checkpointCursor = null;
+    const next = await expireNativeRunnerCheckpoints(
+      db,
+      {
+        checkpointBefore: options.checkpointBefore,
+        dryRun: options.dryRun,
+        maxEntries: options.maxEntries,
+        maxRemovals: options.maxRemovals,
+        shouldContinue: options.shouldContinue,
+        storage: defaults.storage ?? durableNativeHarnessStorage(),
+        cursor: checkpointCursor,
+        sessionRetentionBlocker,
+      },
+      result,
+    );
+    checkpointCursor = next.cursor;
   }
 
   async function settleLeftovers(backupRoot: string) {
@@ -693,6 +626,7 @@ export function nativeHarnessBackupExpirationService(
   }
 
   async function tick(options: NativeHarnessBackupExpirationOptions = {}) {
+    const closedForMs = options.closedForMs ?? defaults.closedForMs;
     const closedForDays = Math.max(
       1,
       options.closedForDays ?? defaults.closedForDays ?? NATIVE_HARNESS_BACKUP_EXPIRATION_DEFAULT_DAYS,
@@ -705,7 +639,9 @@ export function nativeHarnessBackupExpirationService(
     const isSessionBusy = options.isSessionBusy ?? defaults.isSessionBusy ?? nativeSessionScopeDigestIsBusy;
     const base = path.resolve(options.stateBase ?? defaults.stateBase ?? nativeHarnessStateBase());
     const now = (options.now ?? defaults.now ?? new Date()).getTime();
-    const closedBefore = new Date(now - closedForDays * DAY_MS);
+    const closedBefore = closedForMs !== undefined
+      ? new Date(now - Math.max(0, closedForMs))
+      : new Date(now - closedForDays * DAY_MS);
     const result = emptyResult();
     const hasBudget = () => shouldContinue() && result.candidates + result.evidenceCandidates < maxRemovals;
     if (!passActive && !includeBackups && evidenceDueAt > now) return result;
@@ -819,11 +755,16 @@ export function nativeHarnessBackupExpirationService(
 
   async function tickCheckpoints(options: NativeHarnessBackupExpirationOptions = {}) {
     const closedForDays = Math.max(1, options.closedForDays ?? defaults.closedForDays ?? NATIVE_HARNESS_BACKUP_EXPIRATION_DEFAULT_DAYS);
+    const checkpointRetentionMs = checkpointRetentionMsFromHours(
+      options.checkpointRetentionHours ?? defaults.checkpointRetentionHours,
+    );
     const result = emptyResult();
     const shouldContinue = options.shouldContinue ?? defaults.shouldContinue ?? (() => true);
     if (!shouldContinue()) return { ...result, truncated: true };
+    const nowMs = (options.now ?? defaults.now ?? new Date()).getTime();
     const pass = {
-      closedBefore: new Date((options.now ?? defaults.now ?? new Date()).getTime() - closedForDays * DAY_MS),
+      closedBefore: new Date(nowMs - closedForDays * DAY_MS),
+      checkpointBefore: new Date(nowMs - checkpointRetentionMs),
       dryRun: options.dryRun ?? defaults.dryRun ?? false,
       maxEntries: Math.max(1, options.maxEntries ?? defaults.maxEntries ?? 200),
       maxRemovals: Math.max(1, options.maxRemovals ?? defaults.maxRemovals ?? 50),
@@ -839,40 +780,82 @@ export function nativeHarnessBackupExpirationService(
     return result;
   }
 
+  async function nextCheckpointExpirationAt(options: NativeHarnessBackupExpirationOptions = {}) {
+    const closedForDays = Math.max(1, options.closedForDays ?? defaults.closedForDays ?? NATIVE_HARNESS_BACKUP_EXPIRATION_DEFAULT_DAYS);
+    const checkpointRetentionMs = checkpointRetentionMsFromHours(
+      options.checkpointRetentionHours ?? defaults.checkpointRetentionHours,
+    );
+    return nextNativeCheckpointExpirationAt(db, {
+      checkpointRetentionMs,
+      backupClosedForDays: closedForDays,
+      storageConfigured: Boolean(defaults.storage ?? durableNativeHarnessStorage()),
+      now: options.now ?? defaults.now,
+    });
+  }
+
   function registerCheckpointExpiration(coordinator: ReturnType<typeof createDeliveryWorkCoordinator>) {
-    // Opportunistic startup retention, not a recurring expiry obligation. A
-    // protected/recent checkpoint is reconsidered on the next server startup.
-    // Persisted rows remain safe; seven days is a minimum age, not a deadline.
-    let pending = true;
+    const canRun = defaults.shouldContinue ?? (() => true);
+    let continuationAt: number | null = null;
     let retryFailedPage = false;
     let failedPasses = 0;
-    const failedPass = (err?: unknown) => {
-      pending = ++failedPasses < CHECKPOINT_EXPIRATION_MAX_FAILED_PASSES;
-      logger.warn({ err, failedPasses }, pending
-        ? "startup checkpoint expiration will retry a failed pass"
-        : "startup checkpoint expiration retries exhausted; retained checkpoints deferred to next startup");
-    };
-    return coordinator.register(DELIVERY_QUEUES.nativeCheckpointExpiration, {
-      retryMs: 1000,
-      pausePassiveMaintenance: true,
-      run: async () => {
-        if (!pending) return;
+    let lastFailed = false;
+    return registerDeadlineWork(coordinator, DELIVERY_QUEUES.nativeCheckpointExpiration, {
+      retryMs: 30_000,
+      continuationMs: 1_000,
+      minimumSpacingMs: 1_000,
+      canRun,
+      onSettled: () => {
+        failedPasses = 0;
+        retryFailedPage = false;
+        lastFailed = false;
+      },
+      run: async (signal) => {
+        lastFailed = false;
         try {
-          const result = await tickCheckpoints();
+          const result = await tickCheckpoints({
+            shouldContinue: () => !signal.aborted && canRun(),
+          });
           retryFailedPage ||= result.failed > 0;
-          pending = result.truncated || retryFailedPage;
-          if (!result.truncated) {
-            if (retryFailedPage) failedPass();
+          if (result.truncated) {
+            continuationAt = Date.now() + 1_000;
+          } else if (retryFailedPage) {
             retryFailedPage = false;
+            failedPasses++;
+            lastFailed = true;
+            if (failedPasses < CHECKPOINT_EXPIRATION_MAX_FAILED_PASSES) {
+              continuationAt = Date.now() + Math.min(60 * 60_000, 30_000 * 2 ** (failedPasses - 1));
+              logger.warn({ failedPasses, failed: result.failed },
+                "native checkpoint expiration will retry a failed pass");
+            } else {
+              continuationAt = null;
+              logger.warn({ failedPasses, failed: result.failed },
+                "native checkpoint expiration retries exhausted; retained checkpoints deferred until next change");
+            }
+          } else {
+            failedPasses = 0;
+            continuationAt = null;
           }
-          if (result.checkpointCandidates || result.failed) logger.info(result, "startup native checkpoint expiration");
+          if (result.checkpointCandidates || result.expiredCheckpoints || result.expired || result.failed) {
+            logger.info(result, "native checkpoint expiration");
+          }
         } catch (err) {
-          // Candidate-query failures need the same finite startup budget as
-          // per-row failures; the shared coordinator otherwise retries forever.
-          failedPass(err);
+          failedPasses++;
+          lastFailed = true;
+          if (failedPasses < CHECKPOINT_EXPIRATION_MAX_FAILED_PASSES) {
+            continuationAt = Date.now() + Math.min(60 * 60_000, 30_000 * 2 ** (failedPasses - 1));
+            logger.warn({ err, failedPasses }, "native checkpoint expiration will retry a failed pass");
+          } else {
+            continuationAt = null;
+            logger.warn({ err, failedPasses },
+              "native checkpoint expiration retries exhausted; retained checkpoints deferred until next change");
+          }
         }
       },
-      hasPending: async () => pending,
+      next: async () => {
+        if (continuationAt !== null) return continuationAt;
+        if (lastFailed) return null;
+        return nextCheckpointExpirationAt();
+      },
     });
   }
 
@@ -944,6 +927,6 @@ export function nativeHarnessBackupExpirationService(
     return result;
   }
 
-  return { tick, noteEvidence, nextEvidenceAt, tickCheckpoints, registerCheckpointExpiration,
+  return { tick, noteEvidence, nextEvidenceAt, tickCheckpoints, nextCheckpointExpirationAt, registerCheckpointExpiration,
     reconcileBackup, backupScopes, expireBackup, resolveBackupScope };
 }

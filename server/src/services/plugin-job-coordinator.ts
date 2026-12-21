@@ -262,6 +262,10 @@ export function createLeaderGatedPluginJobScheduler(
           activeJobIds: [],
           tickCount: 0,
           lastTickAt: null,
+          lastTickCompletedAt: null,
+          tickFailureCount: 0,
+          tickTimeoutCount: 0,
+          jobs: [],
         };
       }
       return scheduler.diagnostics();

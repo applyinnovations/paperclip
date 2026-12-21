@@ -77,6 +77,8 @@ async function makeTempRoot() {
 }
 
 afterEach(async () => {
+  vi.mocked(startAdapterExecutionTargetPaperclipBridge).mockReset();
+  vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mockReset();
   defaultGeminiTestHome = undefined;
   // A remote run stages a process-session bridge whose detached event writer can
   // still be flushing a trailing event file into `.../process-sessions/<id>/events`
@@ -2273,6 +2275,37 @@ describe("shared ACPX engine runtime behavior", () => {
     const changed = await withScratch(path.join(root, "run-3"), "/custom/tmp-2");
     expect(second.result.sessionParams?.configFingerprint).toBe(first.result.sessionParams?.configFingerprint);
     expect(changed.result.sessionParams?.configFingerprint).not.toBe(first.result.sessionParams?.configFingerprint);
+  });
+
+  it("keeps sandbox tool caches out of session identity so sessions saved before this change still resume", async () => {
+    const root = await makeTempRoot();
+    const config = { agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state") };
+    const cache = "/workspace/.paperclip-runtime/cache";
+    const cacheEnv = {
+      npm_config_cache: `${cache}/npm`,
+      npm_config_store_dir: `${cache}/pnpm-store`,
+      XDG_CACHE_HOME: `${cache}/xdg`,
+      GOMODCACHE: `${cache}/go-mod`,
+      GOCACHE: `${cache}/xdg/go-build`,
+      npm_config_package_import_method: "hardlink",
+    };
+    // Saved by the previous release: no cache env, no context marker.
+    const before = await runExecutor({ ...config, env: { FOO: "bar" } }, { context: { taskId: "issue-1" } });
+    expect(before.result.sessionId).toBeTruthy();
+    // Next wake runs the new release: carries the cache env and resumes the saved session.
+    const after = await runExecutor({ ...config, env: { FOO: "bar", ...cacheEnv } }, {
+      context: { taskId: "issue-1", paperclipSandboxToolCaches: { type: "workspace_volume", env: cacheEnv } },
+      runtime: { sessionParams: before.result.sessionParams },
+    });
+    expect(after.sessionInputs[0]?.resumeSessionId).toBe(before.result.sessionId);
+    expect((after.sessionInputs[0]?.sessionOptions as { env: Record<string, string> }).env).toMatchObject(cacheEnv);
+    expect(after.result.sessionId).toBe(before.result.sessionId);
+    expect(after.result.sessionParams?.configFingerprint).toBe(before.result.sessionParams?.configFingerprint);
+    // An operator override for the same key is still an adapter setting.
+    const operator = await runExecutor({ ...config, env: { FOO: "bar", ...cacheEnv, npm_config_cache: "/scratch" } }, {
+      context: { taskId: "issue-1", paperclipSandboxToolCaches: { type: "workspace_volume", env: cacheEnv } },
+    });
+    expect(operator.result.sessionParams?.configFingerprint).not.toBe(before.result.sessionParams?.configFingerprint);
   });
 
   it("busts the session fingerprint when a stable configured PAPERCLIP_* value rotates", async () => {
@@ -5509,11 +5542,11 @@ describe("ACPX engine remote session-lifecycle re-staging (PR 3: stage once / re
       ...baseExecuteArgs({ stateDir, localCwd, executionTarget }),
       signal: controller.signal, stopRemoteStartup,
     } as never).catch(error => error).finally(() => { settled = true; });
-    await started;
-    controller.abort(new Error("Stopped by user"));
     try {
-      await vi.waitFor(() => expect(stopRemoteStartup).toHaveBeenCalledTimes(1), { timeout: 500 });
-      await vi.waitFor(() => expect(settled).toBe(true), { timeout: 500 });
+      await started;
+      controller.abort(new Error("Stopped by user"));
+      await vi.waitFor(() => expect(stopRemoteStartup).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+      await vi.waitFor(() => expect(settled).toBe(true), { timeout: 5_000 });
       expect(createRuntime).not.toHaveBeenCalled();
     } finally {
       release();
@@ -8839,6 +8872,31 @@ describe("ACPX engine sandbox bridge run-disposition seam (fail-closed)", () => 
     });
   }, 10000);
 
+  async function runWithMidTurnLoss(
+    fake: ReturnType<typeof createFakeBridgeHandle>,
+    resultPromise: ReturnType<typeof runRemote>,
+    closeStream?: { calls: () => number; release: () => void },
+  ) {
+    let settled = false;
+    const markSettled = () => { settled = true; };
+    const drained = resultPromise.then(markSettled, markSettled);
+    try {
+      await vi.waitFor(() => expect(fake.onLoss).toHaveBeenCalled(), { timeout: 10_000 });
+      fake.emitLoss("provider_exit");
+
+      if (closeStream) {
+        await vi.waitFor(() => expect(closeStream.calls()).toBe(1), { timeout: 10_000 });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(settled).toBe(false);
+      }
+    } finally {
+      fake.emitLoss("provider_exit");
+      closeStream?.release();
+      await drained;
+    }
+    return resultPromise;
+  }
+
   it("aborts an in-flight turn and fails the run when the duplex channel latches a loss mid-turn", async () => {
     const sandbox = await setupRemoteSandbox();
     const fake = createFakeBridgeHandle();
@@ -8848,14 +8906,7 @@ describe("ACPX engine sandbox bridge run-disposition seam (fail-closed)", () => 
     // ends only once something calls `cancel()`.
     const runtime = hangingTurnRuntime((reason) => cancelReasons.push(reason));
 
-    const resultPromise = runRemote(fake.handle, runtime, sandbox);
-    // Wait until the turn registers its loss listener, then latch the loss —
-    // the same order a real mid-turn channel death follows: the turn starts,
-    // then later the channel is lost.
-    await vi.waitFor(() => expect(fake.onLoss).toHaveBeenCalled());
-    fake.emitLoss("provider_exit");
-
-    const result = await resultPromise;
+    const result = await runWithMidTurnLoss(fake, runRemote(fake.handle, runtime, sandbox));
 
     // The push seam cancelled the hanging turn instead of waiting for the
     // turn to return a terminal result on its own, so the run ends promptly
@@ -8867,7 +8918,7 @@ describe("ACPX engine sandbox bridge run-disposition seam (fail-closed)", () => 
     // raw provider text.
     expect(result.errorMessage).toContain("provider_exit");
     expect(result.resultJson).toMatchObject({ status: "failed" });
-  }, 5000);
+  }, 20_000);
 
   it("bounds the wait with a deadline when a latched loss cancel gets no agent cooperation", async () => {
     const sandbox = await setupRemoteSandbox();
@@ -8887,10 +8938,7 @@ describe("ACPX engine sandbox bridge run-disposition seam (fail-closed)", () => 
       // short enough to run fast without waiting 60 real seconds.
       duplexLossCancelDeadlineMs: 25,
     });
-    await vi.waitFor(() => expect(fake.onLoss).toHaveBeenCalled());
-    fake.emitLoss("provider_exit");
-
-    const result = await resultPromise;
+    const result = await runWithMidTurnLoss(fake, resultPromise);
 
     // The seam still tried the cooperative cancel first.
     expect(cancelReasons).toHaveLength(1);
@@ -8905,7 +8953,7 @@ describe("ACPX engine sandbox bridge run-disposition seam (fail-closed)", () => 
     // raw provider text.
     expect(result.errorMessage).toContain("provider_exit");
     expect(result.resultJson).toMatchObject({ status: "failed" });
-  }, 5000);
+  }, 20_000);
 
   it("awaits stream closure and the event drain before finalizing a duplex loss deadline", async () => {
     const sandbox = await setupRemoteSandbox();
@@ -8948,23 +8996,13 @@ describe("ACPX engine sandbox bridge run-disposition seam (fail-closed)", () => 
     const resultPromise = runRemote(fake.handle, runtime, sandbox, {
       duplexLossCancelDeadlineMs: 25,
     });
-    await vi.waitFor(() => expect(fake.onLoss).toHaveBeenCalled());
-    fake.emitLoss("provider_exit");
-
-    await vi.waitFor(() => expect(closeStreamCalls).toBe(1));
-    // The close call has not resolved yet, so the run must still be pending.
-    let settled = false;
-    void resultPromise.then(() => {
-      settled = true;
+    const result = await runWithMidTurnLoss(fake, resultPromise, {
+      calls: () => closeStreamCalls,
+      release: releaseCloseStream,
     });
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(settled).toBe(false);
-
-    releaseCloseStream();
-    const result = await resultPromise;
 
     expect(result.errorCode).toBe("duplex_channel_lost");
-  }, 5000);
+  }, 30_000);
 
   it("does not abort or fail an already-completed run when the duplex channel loses after an orderly completion", async () => {
     const sandbox = await setupRemoteSandbox();

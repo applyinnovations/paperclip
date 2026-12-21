@@ -17,13 +17,24 @@ import { beforeAll } from "vitest";
  * result for every test in the block.
  *
  * Read `.value` only inside a test body. It throws before `beforeAll` runs.
- * Defaults `beforeAll` timeout to 60s so cold Vite transforms of large route
- * graphs (for example `routes/issues.ts`) do not flake under serial CI load.
+ * Defaults `beforeAll` timeout to GRAPH_LOAD_TIMEOUT_MS (at least 120s) so cold
+ * Vite transforms of large route graphs (for example `routes/issues.ts`) do not
+ * flake under serial CI load.
  */
+// Loading a route graph cold (Vite transform plus evaluation of
+// src/routes/issues.ts and its ~1,800 dependencies) can cross the 30s
+// default hookTimeout on a loaded CI node, and vitest does not retry
+// hooks. This hook runs once per describe block, so it gets a larger
+// budget that still fails a genuinely hung import.
+const GRAPH_LOAD_TIMEOUT_MS = Math.max(
+  Number(process.env.PAPERCLIP_VITEST_HOOK_TIMEOUT_MS) || 0,
+  120_000,
+);
+
 export function hoistModuleGraph<T>(
   registerMocks: () => void,
   loadGraph: () => Promise<T>,
-  timeoutMs = 60_000,
+  timeoutMs = GRAPH_LOAD_TIMEOUT_MS,
 ): { readonly value: T } {
   let graph: T | undefined;
 

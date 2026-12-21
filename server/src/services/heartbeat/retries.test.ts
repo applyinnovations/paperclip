@@ -1,13 +1,18 @@
 import { randomUUID } from "node:crypto";
+import type { AddressInfo } from "node:net";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, projects, projectWorkspaces } from "@paperclipai/db";
+import { activityLog, agents, agentTaskSessions, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, projects, projectWorkspaces } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { HttpError } from "../../errors.js";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { logger } from "../../middleware/logger.js";
+import { startProcessMetricsServer } from "../../process-metrics.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createRunDispatch, isResolvedInteractionContinuationWakeContext, type PostCommitEffect } from "../../modules/run-dispatch/index.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
+import { ENVIRONMENT_PROVIDER_WAIT, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "../environment-provider-wait.js";
+import { resetEnvironmentProviderWaitCounts } from "../environment-provider-wait-metrics.js";
 import * as legacy from "../heartbeat.js";
 import { createHeartbeatRunState } from "./run-state.js";
 import * as extracted from "./retries.js";
@@ -182,6 +187,19 @@ describe("heartbeat retry module callbacks", () => {
     expect(deps.escalatePlanApprovalResumeFailureNeedsAttention).toHaveBeenCalledWith(expect.objectContaining({ run, maxAttempts: 10 }));
   });
 
+  it("gives every caller the sandbox-loss wait and reports its exhaustion", async () => {
+    const database = guardedDatabase();
+    const deps = callbacks();
+    const run = { ...unitRun(), status: "failed", errorCode: "sandbox_lost", scheduledRetryReason: "sandbox_lost_wait", scheduledRetryAttempt: 10,
+      contextSnapshot: { issueId: "issue", executionRetryAccounting: { version: 1, failureRetries: 2, maxTurnContinuations: 0 } } } as Run;
+    const retry = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(run, { adapterType: "claude_local" } as Agent);
+    expect(retry).toMatchObject({ outcome: "retry_exhausted", attempt: 11, maxAttempts: 10 });
+    expect(deps.appendRunEvent).toHaveBeenCalledWith(run, expect.objectContaining({
+      retryExhaustion: { retryReason: "sandbox_lost_wait", scheduledRetryAttempt: 10, maxAttempts: 10 },
+    }));
+    expect(database.access).not.toHaveBeenCalled();
+  });
+
   it("ends an answered interaction's runtime update wait at its limit and escalates it", async () => {
     const database = guardedDatabase();
     const deps = callbacks();
@@ -317,7 +335,7 @@ describePostgres("heartbeat retry module database wiring", () => {
     db = createDb(external ?? database.connectionString, { maxConnections: 6 });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
-  afterAll(async () => { await db?.$client.end({ timeout: 1 }); await database?.cleanup(); });
+  afterAll(async () => { await closeTestDatabase(db, database); });
 
   afterEach(async () => {
     await db.delete(activityLog);
@@ -589,6 +607,37 @@ describePostgres("heartbeat retry module database wiring", () => {
     expect(wake!.payload).toMatchObject({ mutation: "interaction", interactionId: "interaction-1", retryReason: "storage_unavailable_wait" });
   });
 
+  it("schedules a lost sandbox on its own long lane without spending failure retries", async () => {
+    const { run, agent } = await fixture();
+    const snapshot = { ...run.contextSnapshot, executionRetryAccounting: { version: 1, failureRetries: 2, maxTurnContinuations: 0 } };
+    // A conversation adapter's failed run carries the continuation policy, so
+    // the retry continues the conversation instead of replaying provider work.
+    const [failed] = await db.update(heartbeatRuns).set({ status: "failed", errorCode: "sandbox_lost", contextSnapshot: snapshot,
+      resultJson: { conversationContinuation: "continue_conversation_v1" } })
+      .where(eq(heartbeatRuns.id, run.id)).returning();
+    // Both transient retries are already spent; a lost sandbox still waits.
+    const result = await boundRetries().retries.scheduleBoundedRetryForRun(failed!, agent, { now });
+    expect(result).toMatchObject({ outcome: "scheduled", attempt: 1, maxAttempts: 10 });
+    const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
+    expect(successor).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "sandbox_lost_wait", scheduledRetryAttempt: 1 });
+    expect(successor!.scheduledRetryAt!.getTime()).toBe(now.getTime() + 120_000);
+    expect(successor!.contextSnapshot).toMatchObject({ wakeReason: "sandbox_lost_retry", executionRetryAccounting: { failureRetries: 2 } });
+  });
+
+  it("keeps an answered interaction through a sandbox-loss wait", async () => {
+    const { run, agent } = await fixture();
+    const snapshot = { ...run.contextSnapshot, interactionId: "interaction-1", interactionStatus: "answered", interactionKind: "ask_user_questions",
+      mutation: "interaction", wakeReason: "issue_commented" };
+    const [failed] = await db.update(heartbeatRuns).set({ errorCode: "sandbox_lost", contextSnapshot: snapshot })
+      .where(eq(heartbeatRuns.id, run.id)).returning();
+    expect((await boundRetries().retries.scheduleBoundedRetryForRun(failed!, agent, { now })).outcome).toBe("scheduled");
+    const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
+    expect(successor).toMatchObject({ scheduledRetryReason: "sandbox_lost_wait" });
+    expect(isResolvedInteractionContinuationWakeContext(successor!.contextSnapshot)).toBe(true);
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, successor!.wakeupRequestId!));
+    expect(wake!.payload).toMatchObject({ mutation: "interaction", interactionId: "interaction-1", retryReason: "sandbox_lost_wait" });
+  });
+
   it("resolves current skills on a retry while retaining the failed attempt snapshot", async () => {
     const {run,agent}=await fixture();
     const snapshot={...run.contextSnapshot,skillVersions:{"company/review":"v1"},skillSelectionSnapshot:true,shadowedSkills:[{key:"old",shadowedBy:"company/review"}]};
@@ -657,6 +706,44 @@ describePostgres("heartbeat retry module database wiring", () => {
     expect(deps.applyRunDispatchPostCommitEffects).toHaveBeenCalledWith([expect.objectContaining({ kind: "run_queued", runId: scheduled.run.id })]);
   });
 
+  it("retries a run that lost the Kubernetes API mid-exec from its saved session on the same workspace", async () => {
+    const { companyId, agent: codexAgent, issue, run } = await fixture();
+    const [agent] = await db.update(agents).set({ adapterType: "claude_local" }).where(eq(agents.id, codexAgent.id)).returning();
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId, sourceIssueId: issue.id,
+      mode: "isolated_workspace", strategyType: "git_worktree", name: "Task workspace" }).returning();
+    await db.update(issues).set({ executionWorkspaceId: workspace!.id }).where(eq(issues.id, issue.id));
+    // Provider work had started: no bootstrap evidence, and the failure path
+    // recorded the conversation continuation policy for the claude_local run.
+    const [failed] = await db.update(heartbeatRuns).set({ errorCode: "kubernetes_api_unavailable",
+      error: "Kubernetes API server unavailable during sandbox exec: connect ECONNREFUSED 10.96.0.1:443",
+      runtimeMode: "legacy", resultJson: { conversationContinuation: "continue_conversation_v1" },
+    }).where(eq(heartbeatRuns.id, run.id)).returning();
+    const state = createHeartbeatRunState(db);
+    await state.upsertTaskSession({ companyId, agentId: agent!.id, adapterType: "claude_local", taskKey: issue.id,
+      sessionParamsJson: { sessionId: "saved-claude-session" }, sessionDisplayId: "saved-claude-session",
+      lastRunId: run.id, lastError: failed!.error });
+
+    expect(extracted.isTransientWorkspacePreparationCode("kubernetes_api_unavailable")).toBe(true);
+    const result = await boundRetries().retries.scheduleBoundedRetryForRun(failed!, agent!, { now, random: () => 0.5 });
+    expect(result).toMatchObject({ outcome: "scheduled", attempt: 1 });
+    const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
+    expect(successor).toMatchObject({
+      status: "scheduled_retry", scheduledRetryReason: "transient_failure", scheduledRetryAttempt: 1,
+      sessionIdBefore: "saved-claude-session", issueId: issue.id,
+      resultJson: { conversationContinuation: "continue_conversation_v1" },
+      contextSnapshot: expect.objectContaining({ issueId: issue.id, wakeReason: "transient_failure_retry" }),
+    });
+    // The first bounded attempt waits 30s (random() = 0.5 is the jitter midpoint).
+    expect(successor!.scheduledRetryAt!.getTime() - now.getTime()).toBe(30_000);
+    // The workspace is kept for the retry, not quarantined.
+    const [current] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    expect(current!.executionWorkspaceId).toBe(workspace!.id);
+    await db.delete(agentTaskSessions).where(eq(agentTaskSessions.companyId, companyId));
+    await db.delete(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+    await db.update(issues).set({ executionWorkspaceId: null }).where(eq(issues.id, issue.id));
+    await db.delete(executionWorkspaces).where(eq(executionWorkspaces.companyId, companyId));
+  });
+
   it("binds retry-now to the requested issue and persists its actor before promotion", async () => {
     const selected = await fixture(), other = await fixture();
     const { retries, deps } = boundRetries();
@@ -671,6 +758,116 @@ describePostgres("heartbeat retry module database wiring", () => {
     } });
     expect(await deps.getRun(foreign.run.id)).toMatchObject({ status: "scheduled_retry", scheduledRetryAt: foreign.dueAt });
     expect(await retries.retryScheduledRetryNow({ issueId: selected.issue.id, now })).toMatchObject({ outcome: "already_promoted" });
+  });
+
+  it("counts environment provider wait requeues and exhaustions on /metrics without double-counting reused retries", async () => {
+    resetEnvironmentProviderWaitCounts();
+    const warnSpy = vi.spyOn(logger, "warn");
+    const metricsServer = await startProcessMetricsServer({ config: { port: 0, host: "127.0.0.1" } });
+    const { port } = metricsServer.address() as AddressInfo;
+    const scrape = async () => (await fetch(`http://127.0.0.1:${port}/metrics`)).text();
+    const environmentId = randomUUID();
+    const provider = { environmentId, environmentName: "Kubernetes Sandbox" };
+    const bootstrap = { kind: "bootstrap", providerWorkStarted: false };
+    const failure = (extra: { httpStatus?: number; providerCode?: string }) => ({
+      schema: "paperclip.provider-failure.v1", provider: "kubernetes", phase: "startup",
+      category: "overloaded", message: "Sandbox provider temporarily unavailable", retryability: "transient", ...extra,
+    });
+    try {
+      const { retries } = boundRetries();
+      // Fast transient retries before the wait lane do not increment the wait-lane counter.
+      const fastFixture = await fixture();
+      const [fastRefusal] = await db.update(heartbeatRuns).set({
+        errorCode: "environment_provider_unavailable",
+        resultJson: { executionRecovery: bootstrap, environmentProvider: provider, providerFailure: failure({ httpStatus: 503 }) },
+      }).where(eq(heartbeatRuns.id, fastFixture.run.id)).returning();
+      expect(await retries.scheduleBoundedRetryForRun(fastRefusal!, fastFixture.agent, { now, random: () => 0 }))
+        .toMatchObject({ outcome: "scheduled", attempt: 1 });
+      expect(await scrape()).not.toMatch(/^paperclip_environment_provider_unavailable_total\{/m);
+
+      // Once the fast retries are spent, entering the wait lane counts `requeued` once even if retried again (e.g. by recovery).
+      const waitFixture = await fixture();
+      const [waitEntry] = await db.update(heartbeatRuns).set({
+        errorCode: "environment_provider_unavailable",
+        scheduledRetryReason: "transient_failure",
+        scheduledRetryAttempt: 2,
+        contextSnapshot: { ...waitFixture.run.contextSnapshot, executionRetryAccounting: { version: 1, failureRetries: 2, maxTurnContinuations: 0 } },
+        resultJson: { executionRecovery: bootstrap, environmentProvider: provider, providerFailure: failure({ httpStatus: 503 }) },
+      }).where(eq(heartbeatRuns.id, waitFixture.run.id)).returning();
+      const firstWait = await retries.scheduleBoundedRetryForRun(waitEntry!, waitFixture.agent, { now });
+      expect(firstWait).toMatchObject({ outcome: "scheduled", attempt: 1, maxAttempts: ENVIRONMENT_PROVIDER_WAIT.maxAttempts });
+      if (firstWait.outcome !== "scheduled") throw new Error("Expected first wait retry");
+      expect(firstWait.run.scheduledRetryReason).toBe(ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON);
+      expect(await retries.scheduleBoundedRetryForRun(waitEntry!, waitFixture.agent, { now }))
+        .toMatchObject({ outcome: "scheduled", reusedExisting: true, run: { id: firstWait.run.id } });
+      expect(await scrape()).toContain('paperclip_environment_provider_unavailable_total{outcome="requeued",reason="http_503"} 1');
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ event: "environment_provider_wait", outcome: "requeued", reason: "http_503", runId: waitEntry!.id }),
+        expect.stringContaining("environment_provider_wait"),
+      );
+
+      // A later wait-lane refusal with an errno counts under that errno.
+      const [secondRefusal] = await db.update(heartbeatRuns).set({
+        status: "failed",
+        errorCode: "environment_provider_unavailable",
+        resultJson: { executionRecovery: bootstrap, environmentProvider: provider, providerFailure: failure({ providerCode: "ECONNREFUSED" }) },
+      }).where(eq(heartbeatRuns.id, firstWait.run.id)).returning();
+      const secondWait = await retries.scheduleBoundedRetryForRun(secondRefusal!, waitFixture.agent, { now: new Date(now.getTime() + 60_000) });
+      expect(secondWait).toMatchObject({ outcome: "scheduled", attempt: 2, maxAttempts: ENVIRONMENT_PROVIDER_WAIT.maxAttempts });
+      if (secondWait.outcome !== "scheduled") throw new Error("Expected second wait retry");
+
+      // Past the 30-minute ceiling, the lane exhausts and counts `exhausted`.
+      const [finalRefusal] = await db.update(heartbeatRuns).set({
+        status: "failed",
+        errorCode: "environment_provider_unavailable",
+        resultJson: { executionRecovery: bootstrap, environmentProvider: provider, providerFailure: failure({ providerCode: "ECONNREFUSED" }) },
+      }).where(eq(heartbeatRuns.id, secondWait.run.id)).returning();
+      const exhausted = await retries.scheduleBoundedRetryForRun(finalRefusal!, waitFixture.agent, {
+        now: new Date(now.getTime() + ENVIRONMENT_PROVIDER_WAIT.ceilingMs + 1_000),
+      });
+      expect(exhausted).toMatchObject({ outcome: "retry_exhausted", attempt: 3, maxAttempts: 2 });
+
+      // Reaching maxAttempts without structured refusal details exhausts with reason="unknown".
+      const capFixture = await fixture();
+      const [capRefusal] = await db.update(heartbeatRuns).set({
+        errorCode: "environment_provider_unavailable",
+        scheduledRetryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
+        scheduledRetryAttempt: ENVIRONMENT_PROVIDER_WAIT.maxAttempts,
+        contextSnapshot: { ...capFixture.run.contextSnapshot, environmentProviderWait: { ...provider, waitingSince: now.toISOString() } },
+        resultJson: { executionRecovery: bootstrap, environmentProvider: provider },
+      }).where(eq(heartbeatRuns.id, capFixture.run.id)).returning();
+      expect(await retries.scheduleBoundedRetryForRun(capRefusal!, capFixture.agent, { now: new Date(now.getTime() + 60_000) }))
+        .toMatchObject({ outcome: "retry_exhausted", attempt: ENVIRONMENT_PROVIDER_WAIT.maxAttempts + 1, maxAttempts: ENVIRONMENT_PROVIDER_WAIT.maxAttempts });
+
+      // A suppressed retry (e.g. paused/uninvokable agent) does not count as requeued or exhausted.
+      const pausedFixture = await fixture();
+      await db.update(agents).set({ status: "paused" }).where(eq(agents.id, pausedFixture.agent.id));
+      const [pausedAgent] = await db.select().from(agents).where(eq(agents.id, pausedFixture.agent.id));
+      const [pausedRefusal] = await db.update(heartbeatRuns).set({
+        errorCode: "environment_provider_unavailable",
+        scheduledRetryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
+        scheduledRetryAttempt: 1,
+        contextSnapshot: { ...pausedFixture.run.contextSnapshot, environmentProviderWait: { ...provider, waitingSince: now.toISOString() } },
+        resultJson: { executionRecovery: bootstrap, environmentProvider: provider, providerFailure: failure({ httpStatus: 502 }) },
+      }).where(eq(heartbeatRuns.id, pausedFixture.run.id)).returning();
+      expect(await retries.scheduleBoundedRetryForRun(pausedRefusal!, pausedAgent!, { now: new Date(now.getTime() + 60_000) }))
+        .toMatchObject({ outcome: "not_scheduled", errorCode: "agent_not_invokable" });
+
+      const metrics = await scrape();
+      expect(metrics).toContain('paperclip_environment_provider_unavailable_total{outcome="requeued",reason="http_503"} 1');
+      expect(metrics).toContain('paperclip_environment_provider_unavailable_total{outcome="requeued",reason="ECONNREFUSED"} 1');
+      expect(metrics).toContain('paperclip_environment_provider_unavailable_total{outcome="exhausted",reason="ECONNREFUSED"} 1');
+      expect(metrics).toContain('paperclip_environment_provider_unavailable_total{outcome="exhausted",reason="unknown"} 1');
+      expect(metrics).not.toContain('reason="http_502"');
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ event: "environment_provider_wait", outcome: "exhausted", reason: "ECONNREFUSED", runId: finalRefusal!.id }),
+        expect.stringContaining("environment_provider_wait"),
+      );
+    } finally {
+      warnSpy.mockRestore();
+      resetEnvironmentProviderWaitCounts();
+      await new Promise<void>((resolve) => metricsServer.close(() => resolve()));
+    }
   });
 });
 

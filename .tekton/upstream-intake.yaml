@@ -1,0 +1,246 @@
+# Weekly upstream checkpoint (Mondays, Australia/Brisbane:
+# xlab-deployments nightly-cron-trigger, PaC incoming webhook, day 1) and
+# expedited pins: fast-forward master to upstream and open
+# intake/checkpoint-YYYYMMDD -> xlab at the newest green upstream master
+# commit, or at the pin (incoming-webhook parameter UPSTREAM_REF=<sha>, else
+# .xlab/upstream-pin.txt), with the factual intake report. See .xlab/README.md.
+#
+# Zero PVCs: runs in a single pod with bounded emptyDir volumes and Tekton
+# step-isolated workspaces so no scratch-local or local-nvme claim is
+# provisioned and no nodeSelector pins the run.
+# - clone-trusted and clone-source run the central git-clone StepAction (holding
+#   only git-auth) into separate emptyDir checkouts (`trusted` sparse /.xlab/
+#   and `source` full history).
+# - lookup holds only git-auth and runs .xlab/intake_lookup.py from read-only
+#   `trusted`, writing lookup.json to `plan`.
+# - plan holds NO credentials (neither git-auth nor deploy-key) and never
+#   mounts `trusted`; it runs .xlab/upstream-intake.sh on `source` and writes
+#   only pure-data plan files into `plan`.
+# - push holds only paperclip-intake-deploy-key (a write deploy key for this
+#   fork: upstream changes .github/workflows/, which the PaC GitHub App may not
+#   push, and the "master mirrors upstream" ruleset lets only this key and the
+#   App update master) and runs .xlab/intake-push.sh from read-only `trusted`,
+#   taking every commit it pushes from upstream master itself.
+# - pull-request holds only git-auth and runs .xlab/intake_pr.py from read-only
+#   `trusted` to open the PR; it is never auto-merged.
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: upstream-sync-
+  annotations:
+    pipelinesascode.tekton.dev/on-event: "[incoming]"
+    pipelinesascode.tekton.dev/on-target-branch: "[xlab]"
+    pipelinesascode.tekton.dev/target-namespace: tekton-buildkit
+    pipelinesascode.tekton.dev/max-keep-runs: "7"
+spec:
+  params:
+    - name: revision
+      value: "{{ revision }}"
+    # Expedited pin: a full upstream master SHA, from the incoming webhook's
+    # params (the Repository's incoming.params). Unset, PaC leaves the
+    # placeholder, which intake_lookup.py treats as no pin.
+    - name: upstream-ref
+      value: "{{ UPSTREAM_REF }}"
+  taskRunTemplate:
+    serviceAccountName: default
+    podTemplate:
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 65534
+        fsGroupChangePolicy: OnRootMismatch
+  timeouts:
+    pipeline: 30m
+  pipelineSpec:
+    params:
+      - name: revision
+        type: string
+      - name: upstream-ref
+        type: string
+        default: ""
+    workspaces:
+      - name: git-auth
+      - name: intake-deploy-key
+    tasks:
+      - name: intake
+        timeout: 25m
+        params:
+          - { name: revision, value: "$(params.revision)" }
+          - { name: upstream-ref, value: "$(params.upstream-ref)" }
+        workspaces:
+          - { name: git-auth, workspace: git-auth }
+          - { name: deploy-key, workspace: intake-deploy-key }
+        taskSpec:
+          params:
+            - name: revision
+              type: string
+            - name: upstream-ref
+              type: string
+          workspaces:
+            - name: git-auth
+              readOnly: true
+            - name: deploy-key
+              readOnly: true
+          volumes:
+            - name: trusted
+              emptyDir:
+                sizeLimit: 64Mi
+            - name: source
+              emptyDir:
+                sizeLimit: 2Gi
+            - name: plan
+              emptyDir:
+                sizeLimit: 64Mi
+            - name: work
+              emptyDir:
+                sizeLimit: 2Gi
+            - name: tmp
+              emptyDir:
+                sizeLimit: 256Mi
+          steps:
+            # Separate checkout of /.xlab/ at this run's revision; plan never
+            # mounts it, and lookup/push/pull-request mount it read-only.
+            - name: clone-trusted
+              ref:
+                name: git-clone
+              timeout: 5m
+              workspaces:
+                - name: git-auth
+              params:
+                - { name: outputVolume, value: trusted }
+                - { name: url, value: https://github.com/applyinnovations/paperclip.git }
+                - { name: revision, value: $(params.revision) }
+                - { name: expectedCommitSha, value: $(params.revision) }
+                - { name: sparseCheckoutPatterns, value: /.xlab/ }
+                - { name: basicAuthBound, value: $(workspaces.git-auth.bound) }
+                - { name: basicAuthPath, value: $(workspaces.git-auth.path) }
+            # Full history (blobs stay lazy; upstream-intake.sh registers
+            # upstream as a promisor remote too so trial_merge resolves both
+            # fork and upstream blobs).
+            - name: clone-source
+              ref:
+                name: git-clone
+              timeout: 5m
+              workspaces:
+                - name: git-auth
+              params:
+                - { name: outputVolume, value: source }
+                - { name: url, value: https://github.com/applyinnovations/paperclip.git }
+                - { name: revision, value: $(params.revision) }
+                - { name: expectedCommitSha, value: $(params.revision) }
+                - { name: depth, value: "0" }
+                - { name: basicAuthBound, value: $(workspaces.git-auth.bound) }
+                - { name: basicAuthPath, value: $(workspaces.git-auth.path) }
+            # GitHub API reads for the plan, with the token; writes lookup.json
+            # into the plan emptyDir, which plan reads as data.
+            - name: lookup
+              image: python:3.13-alpine@sha256:2dd78ad5cf13a0b68f5134dc49aa9950203a8cf4b7463431b9f3b398287c5059
+              timeout: 15m
+              workspaces:
+                - name: git-auth
+              securityContext:
+                allowPrivilegeEscalation: false
+                runAsNonRoot: true
+                runAsUser: 65534
+                runAsGroup: 65534
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+              volumeMounts:
+                - { name: trusted, mountPath: /workspace/trusted, readOnly: true }
+                - { name: plan, mountPath: /workspace/plan }
+              env:
+                - name: UPSTREAM_REF
+                  value: $(params.upstream-ref)
+              script: |
+                #!/bin/sh
+                set -eu
+                exec python3 -I /workspace/trusted/.xlab/intake_lookup.py /workspace/plan/lookup.json "$(workspaces.git-auth.path)/git-provider-token"
+            # Plan with NO credentials and no access to trusted: upstream-intake.sh
+            # fetches public origin/upstream refs and runs stdlib intake_plan.py.
+            - name: plan
+              image: docker.io/library/python:3.13-bookworm@sha256:ee1a30c36c5cf43df939eb664489fb167e1bbe07cd884ea694054f6aff4dd9d9
+              timeout: 15m
+              securityContext:
+                privileged: false
+                allowPrivilegeEscalation: false
+                runAsUser: 0
+                runAsGroup: 0
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+              workingDir: /workspace/source
+              volumeMounts:
+                - { name: source, mountPath: /workspace/source }
+                - { name: plan, mountPath: /workspace/plan }
+                - { name: tmp, mountPath: /tmp }
+              env:
+                - name: HOME
+                  value: /tmp
+                - name: TMPDIR
+                  value: /tmp
+              computeResources:
+                requests: { cpu: 500m, memory: 512Mi }
+                limits: { memory: 2Gi }
+              script: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+                trap 'rm -rf /workspace/source/* /workspace/source/.[!.]* /workspace/source/..?* /tmp/* /tmp/.[!.]* /tmp/..?* 2>/dev/null || true' EXIT
+                bash /workspace/source/.xlab/upstream-intake.sh /workspace/plan/intake /workspace/plan/lookup.json
+            # Fast-forward master and push intake/checkpoint-YYYYMMDD at the
+            # upstream checkpoint commit (.xlab/intake-push.sh).
+            - name: push
+              image: docker.io/alpine/git:2.47.2@sha256:062a01ad7a0eb17cff382bc5e26086b4d710e56dfdfdf001109a49b6d9bd378c
+              workspaces:
+                - name: deploy-key
+              securityContext:
+                allowPrivilegeEscalation: false
+                runAsNonRoot: true
+                runAsUser: 65534
+                runAsGroup: 65534
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+              volumeMounts:
+                - { name: trusted, mountPath: /workspace/trusted, readOnly: true }
+                - { name: plan, mountPath: /workspace/plan, readOnly: true }
+                - { name: work, mountPath: /work }
+              script: |
+                #!/bin/sh
+                set -eu
+                exec sh /workspace/trusted/.xlab/intake-push.sh /workspace/plan/intake "$(workspaces.deploy-key.path)/ssh-privatekey" /work
+            # Open the PR with the intake report and label it
+            # (.xlab/intake_pr.py).
+            - name: pull-request
+              image: python:3.13-alpine@sha256:2dd78ad5cf13a0b68f5134dc49aa9950203a8cf4b7463431b9f3b398287c5059
+              workspaces:
+                - name: git-auth
+              securityContext:
+                allowPrivilegeEscalation: false
+                runAsNonRoot: true
+                runAsUser: 65534
+                runAsGroup: 65534
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+              volumeMounts:
+                - { name: trusted, mountPath: /workspace/trusted, readOnly: true }
+                - { name: plan, mountPath: /workspace/plan, readOnly: true }
+                - { name: work, mountPath: /work }
+              script: |
+                #!/bin/sh
+                set -eu
+                exec python3 -I /workspace/trusted/.xlab/intake_pr.py /workspace/plan/intake /work/pushed-branch "$(workspaces.git-auth.path)/git-provider-token"
+  workspaces:
+    - name: git-auth
+      secret:
+        secretName: "{{ git_auth_secret }}"
+    # Key ssh-privatekey; write deploy key for this fork (see top).
+    - name: intake-deploy-key
+      secret:
+        secretName: paperclip-intake-deploy-key

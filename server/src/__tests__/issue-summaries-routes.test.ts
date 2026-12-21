@@ -556,10 +556,10 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
 
     expect(readableChildren.filter((row) => expectedParticipants.has(row.id)).map((row) => row.title).sort()).toEqual([
       "activity-qualifying", "approved-receipt", "assigned", "direct-comment",
-      "direct-created", "pending-active", "pending-read", "withdrawn-approval",
+      "direct-created", "pending-active", "pending-done", "pending-read", "withdrawn-approval",
     ]);
     expect(readableChildren.filter((row) => expectedUnread.has(row.id)).map((row) => row.title).sort()).toEqual([
-      "activity-qualifying", "assigned", "direct-comment", "direct-created", "pending-active", "withdrawn-approval",
+      "activity-qualifying", "assigned", "direct-comment", "direct-created", "pending-active", "pending-done", "withdrawn-approval",
     ]);
 
     const res = await request(app(f.actor)).get(url(f.companyId)).query({

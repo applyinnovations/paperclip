@@ -43,6 +43,8 @@ import { aiConnectionService } from "../services/ai-connections.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "../services/ai-billing-policy.js";
 import { validate } from "../middleware/validate.js";
 import { probeCopilotConnection } from "../services/copilot-connection-probe.js";
+import { recordClaudeOwnerReport } from "../services/ai-owner-report.js";
+import { aiConnectionLimits } from "../services/ai-connection-limits.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
 /** Agent API calls inherit authenticated run identity, never the agent's own ID. */
@@ -295,8 +297,13 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
         canManagePromise,
       ]);
     });
+    // A subscription allowance belongs to the connection; show its active limit.
+    const limits = await aiConnectionLimits(db, { companyId, connectionIds: accounts.map(account => account.id), now: new Date() });
     const connections = accounts.map(account => ({
       ...account,
+      ...(limits.has(account.id) ? { usageLimit: {
+        resetAt: limits.get(account.id)!.resetAt.toISOString(), resetReported: limits.get(account.id)!.resetReported,
+      } } : {}),
       ...(personalDefaultCapability === undefined ? {} : {
         canSetDefault: personalDefaultCapability && account.ownership === "personal" && account.ownerUserId === currentUserId && !account.routing,
       }),
@@ -310,6 +317,16 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     } satisfies AiConnectionList);
   });
   router.get(
+    "/companies/:companyId/ai-connections/usage", managementGuard("connections:read", "GET /companies/:companyId/ai-connections/usage", { personal: true }),
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      assertBoardOrAgent(req);
+      assertCompanyAccess(req, companyId);
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ accounts: await service.usageSummary(companyId, responsibleUserForAiRequest(req)!) });
+    },
+  );
+  router.get(
     "/companies/:companyId/ai-connections/:connectionId/usage", managementGuard("connections:read", "GET /companies/:companyId/ai-connections/:connectionId/usage", { personal: true }),
     async (req, res) => {
       const companyId = req.params.companyId as string;
@@ -320,6 +337,26 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       if (!connectionId.success || !grantId.success) throw unprocessable("Invalid connection or grant ID");
       res.setHeader("Cache-Control", "no-store");
       res.json(await service.probeUsage(companyId, responsibleUserForAiRequest(req)!, connectionId.data, grantId.data));
+    },
+  );
+  router.post(
+    "/companies/:companyId/ai-connections/:connectionId/claude-status-line",
+    managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/:connectionId/claude-status-line", { personal: true }),
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      assertBoard(req);
+      assertCompanyAccess(req, companyId);
+      if (req.actor.source !== "board_key" || !req.actor.userId || req.actor.runId) {
+        throw forbidden("An authenticated Board CLI owner is required");
+      }
+      const connectionId = req.params.connectionId as string;
+      const changed = await recordClaudeOwnerReport(db, { companyId, connectionId, userId: req.actor.userId }, req.body);
+      if (changed) await logActivity(db, {
+        companyId, ...connectionRequestActor(req), action: "ai_connection.owner_reported_usage",
+        entityType: "tool_connection", entityId: connectionId,
+      });
+      res.setHeader("Cache-Control", "no-store");
+      res.status(204).end();
     },
   );
   router.get(

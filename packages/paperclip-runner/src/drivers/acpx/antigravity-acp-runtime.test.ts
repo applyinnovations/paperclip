@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { normalizeAcpxPermission } from "./acp-permission-adapter.js";
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
+import * as quotaReader from "./antigravity-quota.js";
 import { AntigravityAcpError, openAntigravityAcpRuntime } from "./antigravity-acp-runtime.js";
 import { ANTIGRAVITY_RUNTIME_VERSION } from "./generated-profiles.js";
 import { acpxTerminalResult } from "./provider-failure.js";
@@ -259,7 +260,7 @@ rl.on('line', line => {
   return { root, cwd, stateDirectory, logFile, openOptions };
 }
 
-describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", () => {
+describe("openAntigravityAcpRuntime (unified agy acp 1.5.30 ordinary turns)", () => {
   it("runs an ordinary OAuth turn, supports warm setModel, neutralizes leading slash commands, and records usage", async () => {
     const { logFile, openOptions } = await makeFixture("ok");
     const runtime = await openAntigravityAcpRuntime(openOptions(), { awaitProviderOwnership: async () => undefined });
@@ -307,6 +308,34 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
         headers: [{ name: "Authorization", value: "Bearer tok-123" }],
       }]);
     } finally {
+      await runtime.close({ reason: "test" });
+    }
+  });
+
+  it.each([false, true])("restricts explicit quota reads to the admitted Google session (API key %s)", async apiKey => {
+    const { root, logFile, openOptions } = await makeFixture("ok");
+    const reader = vi.spyOn(quotaReader, "createAntigravityQuotaReader");
+    const options = openOptions({
+      antigravityStateDirectory: root,
+      launchEnvironment: {
+        AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+        ...(apiKey ? { GEMINI_API_KEY: "fixture-key" } : {}),
+      },
+    });
+    const runtime = await openAntigravityAcpRuntime(options, { awaitProviderOwnership: async () => undefined });
+    try {
+      expect(reader).toHaveBeenCalledExactlyOnceWith(apiKey ? undefined : root, expect.any(Promise));
+      const read = vi.spyOn(reader.mock.results[0]!.value, "read").mockResolvedValue(null);
+      const signal = new AbortController().signal;
+      expect(read).not.toHaveBeenCalled();
+      await runtime.readSubscriptionQuota!(signal);
+      expect(read).toHaveBeenCalledExactlyOnceWith(signal);
+      expect(await readFile(logFile, "utf8")).not.toContain("session/prompt");
+      await runtime.close({ reason: "test" });
+      expect(await runtime.readSubscriptionQuota!(signal)).toBeNull();
+      expect(read).toHaveBeenCalledOnce();
+    } finally {
+      reader.mockRestore();
       await runtime.close({ reason: "test" });
     }
   });

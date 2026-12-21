@@ -430,6 +430,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           .update(toolApplications)
           .set({
             status: "active",
+            archivedAt: null,
             updatedAt: new Date(),
           })
           .where(eq(toolApplications.id, updatedConnection.applicationId));
@@ -705,7 +706,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         throw new Error("OAuth connection was not found");
       await tx
         .update(toolApplications)
-        .set({ status: "active", updatedAt: new Date() })
+        .set({ status: "active", archivedAt: null, updatedAt: new Date() })
         .where(eq(toolApplications.id, updatedConnection.applicationId));
       // The organization grant is created before OAuth has any secrets to attach.
       // Synchronize it after every successful callback/rotation so all real tool

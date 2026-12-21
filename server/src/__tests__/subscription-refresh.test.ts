@@ -26,7 +26,7 @@ function database() {
     select: () => ({ from: () => ({ where: async () => [{ credentialKey: "fixture-key" }] }) }),
   } as unknown as Db;
 }
-const input = (id: string): SubscriptionConnection => ({ companyId: id, connectionId: id, grantId: id, provider: "openai", name: id, ownerUserId: "alice", credential: "fixture" });
+const input = (id: string): SubscriptionConnection => ({ companyId: id, connectionId: id, grantId: id, provider: "xai", name: id, ownerUserId: "alice", credential: "fixture" });
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -35,6 +35,12 @@ beforeEach(() => {
 });
 
 describe("subscription discovery capacity", () => {
+  it.each(["openai", "anthropic", "google"] as const)("never performs a background profile check for %s", async provider => {
+    const request = vi.fn();
+    await refreshSubscriptionConnection(database(), { ...input("silent"), provider }, "silent", request);
+    expect(mocks.probe).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+  });
   it("tracks detached provider refresh through its final database write", async () => {
     const db = database(), probe = deferred<{ credentialKey: string }>(), save = deferred<string>();
     const before = idleWorkSnapshot();
@@ -81,7 +87,7 @@ describe("subscription discovery capacity", () => {
       if (index === 0 && fails) throw new Error("fixture provider failure");
       return { credentialKey: "fixture-key" };
     });
-    mocks.accounts.mockResolvedValue([{ summary: { status: "connected", provider: "openai" },
+    mocks.accounts.mockResolvedValue([{ summary: { status: "connected", provider: "xai" },
       connection: { id: "fifth", name: "Fifth account" }, grant: { id: "fifth", subjectUserId: "alice" } }]);
     const running = Array.from({ length: 4 }, (_, i) => refreshSubscriptionConnection(db, input(`busy-${i}`), `busy-${i}`));
     let discovery: Promise<void> | undefined;

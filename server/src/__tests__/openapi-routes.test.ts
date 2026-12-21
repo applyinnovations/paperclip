@@ -95,6 +95,7 @@ const apiPrefixes: Record<string, string> = {
   "primary-agent.ts": "/api",
   "public-mcp.ts": "/api",
   "project-tools.ts": "/api",
+  "run-mcp.ts": "/api",
   "resource-memberships.ts": "/api",
   "remote-agent-profiles.ts": "/api",
   "routines.ts": "/api",
@@ -1596,6 +1597,9 @@ describe("openapi routes", () => {
     });
     expect(
       spec.paths["/runtime-tools/github/credentials"].post.security,
+    ).toEqual([{ RuntimeToolsBearerAuth: [] }]);
+    expect(
+      spec.paths["/runtime-tools/github/push-attempts"].post.security,
     ).toEqual([{ RuntimeToolsBearerAuth: [] }]);
     expect(spec.paths["/api/plugins/install"].post.security).toEqual([
       { BoardSessionAuth: [] },

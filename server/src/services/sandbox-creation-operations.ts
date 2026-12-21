@@ -281,6 +281,16 @@ export async function recoverSandboxCreations(db: Db,
           .where(eq(sandboxCreationOperations.id, candidate.id)).for("update");
         if (!operation || operation.state !== "pending") return;
         await notifyEnvironmentCleanup(tx, { companyId: operation.companyId });
+        // The runtime only inspects v1 providers with verified credentials.
+        // Their deterministic resource name may differ from the operation ID.
+        if (company && operation.metadata.sandboxProviderPlugin === true && observation?.state === "destroyed" &&
+            observation.creationCleanup === undefined && observation.creationLease === undefined) {
+          const settledAt = Date.parse(typeof operation.metadata.creationSettleAt === "string" ? operation.metadata.creationSettleAt : "");
+          if (!Number.isFinite(settledAt) || Date.now() < settledAt) throw new Error("Sandbox creation has not settled yet");
+          await tx.update(sandboxCreationOperations).set({ state: "resolved", updatedAt: new Date() })
+            .where(eq(sandboxCreationOperations.id, operation.id));
+          return;
+        }
         if (!company || !cleanup) {
           logger.warn({ errorKind: "sandbox_creation_needs_reconciliation", operationId: operation.id, companyId: operation.companyId },
             "Sandbox creation could not be identified; operator reconciliation is required");

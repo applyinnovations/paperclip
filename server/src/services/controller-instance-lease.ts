@@ -143,6 +143,7 @@ function holdsStampedWorkSql(bootId: string) {
       and lease_holder->>'token' = lease_owner and lease_holder->>'bootId' = ${bootId})
     or exists (select 1 from native_run_finalizations where controller_boot_id = ${bootId}
       and phase not in ('committed', 'terminal_failure', 'applied'))
+    or exists (select 1 from heartbeat_runs where runner_profile_json->'nativeWorkspaceFinalizationOwner'->>'controllerBootId' = ${bootId})
     or exists (select 1 from heartbeat_runs where status = 'running' and controller_boot_id::text = ${bootId})
     or exists (select 1 from company_skill_repository_snapshots where maintenance_at is not null
       and storage is null
@@ -227,6 +228,7 @@ function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
 export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
   options: {
     onLost?: (reason: "fenced" | "lease_lost") => void;
+    initialEpoch?: number;
     now?: () => number;
     renew?: (stampedRecently: boolean) => Promise<RenewResult>;
     peerMetadata?: Partial<ControllerPeerMetadata>;
@@ -235,7 +237,7 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
   const current: LeaseState = {
     onLost: options.onLost ?? exitOnLostLease, now: options.now ?? (() => performance.now()),
     renew: options.renew ?? renewInDatabase(db, options.peerMetadata), lastStampAt: Number.NEGATIVE_INFINITY, failingSince: null,
-    active: false, epoch: null, stopped: false,
+    active: false, epoch: options.initialEpoch ?? null, stopped: false,
     sawOtherWorkDuringTick: false, coordinatorRunActive: false, workerHandle: null, ownRunEndGeneration: null, settleRecheckAt: null,
     unsubscribe: () => {}, wake: () => {}, reschedule: () => {},
     lastStampWallAt: Number.NEGATIVE_INFINITY, lastTickAt: Number.NEGATIVE_INFINITY, stampSeq: 0,

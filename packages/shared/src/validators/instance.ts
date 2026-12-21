@@ -8,6 +8,11 @@ import {
 } from "../types/instance.js";
 import { feedbackDataSharingPreferenceSchema } from "./feedback.js";
 import { shapeWithoutDefaults } from "./partial.js";
+import {
+  AGENT_HANDOFF_DENY_PATTERN_MAX_COUNT,
+  AGENT_HANDOFF_DENY_PATTERN_MAX_LENGTH,
+  agentHandoffDenyPatternError,
+} from "../agent-handoff-guard.js";
 
 function presetSchema<T extends readonly number[]>(presets: T, label: string) {
   return z.number().refine(
@@ -22,6 +27,9 @@ export const backupRetentionPolicySchema = z.object({
   monthlyMonths: presetSchema(MONTHLY_RETENTION_PRESETS, "monthlyMonths").default(DEFAULT_BACKUP_RETENTION.monthlyMonths),
 });
 
+// A sandbox provider key (plugin driverKey), e.g. "mac-lanes".
+const sandboxProviderKeySchema = z.string().max(100).regex(/^[a-z0-9][a-z0-9._-]*$/);
+
 export const instanceGeneralSettingsSchema = z.object({
   censorUsernameInLogs: z.boolean().default(false),
   feedbackDataSharingPreference: feedbackDataSharingPreferenceSchema.default(
@@ -31,6 +39,25 @@ export const instanceGeneralSettingsSchema = z.object({
   // Execution policy. Absent/"any" = unrestricted; "kubernetes" forces the
   // Kubernetes sandbox provider and denies local/ssh execution (cloud_tenant).
   executionMode: z.enum(["kubernetes", "any"]).optional(),
+  // Sandbox providers also allowed under executionMode "kubernetes".
+  allowedSandboxProviders: z.array(sandboxProviderKeySchema).max(16).optional(),
+  // Patterns an agent's user hand-off may not match. Absent = the defaults in
+  // agent-handoff-guard.ts (a null write restores them); an empty list turns
+  // the guard off.
+  agentHandoffDenyPatterns: z
+    .array(
+      z
+        .string()
+        .min(1)
+        .max(AGENT_HANDOFF_DENY_PATTERN_MAX_LENGTH)
+        .superRefine((source, ctx) => {
+          const error = agentHandoffDenyPatternError(source);
+          if (error) ctx.addIssue({ code: "custom", message: `Invalid pattern: ${error}` });
+        }),
+    )
+    .max(AGENT_HANDOFF_DENY_PATTERN_MAX_COUNT)
+    .nullable()
+    .optional(),
 }).strict();
 
 export const patchInstanceGeneralSettingsSchema = z

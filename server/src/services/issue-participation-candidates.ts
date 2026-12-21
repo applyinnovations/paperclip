@@ -12,6 +12,7 @@ import {
   directHumanCommentIndexPrefixCondition,
   directHumanCommentPostIndexCondition,
   humanCreatedIssueCondition,
+  inboxActiveForUserCondition,
   pendingUserRequestInteractionCondition,
   userParticipationActivityCondition,
 } from "./issue-participation.js";
@@ -201,7 +202,6 @@ export function buildBoundedRecentCutoffCtes(
 function archiveReactivationInteractionPredicate(
   companyId: string,
   userId: string,
-  statusExpr: SQL,
 ) {
   return sql`(
     ${issueThreadInteractions.kind} IN (
@@ -209,10 +209,7 @@ function archiveReactivationInteractionPredicate(
       'ask_user_questions',
       'request_confirmation'
     )
-    OR (
-      ${statusExpr} NOT IN ('done', 'cancelled')
-      AND ${pendingUserRequestInteractionCondition(companyId, userId)}
-    )
+    OR ${pendingUserRequestInteractionCondition(companyId, userId)}
   )`;
 }
 
@@ -257,7 +254,7 @@ function inboxArchiveReactivationBranchConditions(
       WHERE ${issueThreadInteractions.issueId} = ${ref.issueId}
         AND ${issueThreadInteractions.companyId} = ${companyId}
         AND ${issueThreadInteractions.createdAt} > ${ref.archivedAt}
-        AND ${archiveReactivationInteractionPredicate(companyId, userId, ref.status)}
+        AND ${archiveReactivationInteractionPredicate(companyId, userId)}
     )`,
     sql`EXISTS (
       SELECT 1
@@ -470,7 +467,6 @@ export async function selectParticipationCandidates(
           ON i.id = ${issueThreadInteractions.issueId}
           AND i.company_id = ${companyId}
         WHERE ${pendingUserRequestInteractionCondition(companyId, touchedByUserId)}
-          AND i.status NOT IN ('done', 'cancelled')
       ) raw_fast_participants
     ),
     participant_ids AS MATERIALIZED (
@@ -501,6 +497,7 @@ export async function selectParticipationCandidates(
       FROM ${issues}
       ${inboxArchivedByUserId ? sql`LEFT JOIN user_archives _mine_arch ON _mine_arch.issue_id = ${issues.id}` : sql``}
       WHERE ${issues.id} = ANY(ARRAY(SELECT id FROM participant_ids))
+        ${inboxArchivedByUserId ? sql`AND ${inboxActiveForUserCondition(companyId, inboxArchivedByUserId)}` : sql``}
         AND ${and(...baseConditions)}
     )
   `;

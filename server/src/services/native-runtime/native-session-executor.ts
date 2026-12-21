@@ -1,3 +1,4 @@
+import { PROVIDER_ARTIFACT_INCOMPATIBLE_CODE, preTurnArtifactError, requiresProviderPack } from "../provider-artifact-wait.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { assertHostProcessAllowed, hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { isConfirmedStoppedUnavailablePluginCheckpoint } from "../environment-task-runtime.js";
@@ -170,6 +171,7 @@ import { reconcileControllerJournalWithRunner, refreshRetiredWarmOwnerProjection
 import { inspectPluginRunnerCheckpointSettlement, pendingPluginRunnerSuspend } from "./plugin-runner-checkpoint-recovery.js";
 import { createNativeGitHubAccess, type NativeGitHubAccess } from "./native-github-access.js";
 import { resolveGitHubOperationCredentials } from "../github-operation-credentials.js";
+import { recordPushAttempts } from "../github-push-provenance.js";
 import type { ManagedAiCredentialWritebackBinding } from "../managed-ai-credential-writeback.js";
 import { prepareNativeCredentialWriteback } from "./native-credential-writeback.js";
 import { completeManagedNativeCredentialTurn } from "./managed-native-credentials.js";
@@ -311,6 +313,7 @@ import {
   type SandboxSyncOptions,
 } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { readRemoteUserHome } from "./remote-user-home.js";
+import { isSandboxToolCachePath } from "../heartbeat/sandbox-tool-caches.js";
 import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver, resolveRemoteRunnerTransportMode, type NativeRunnerAttachmentContext, type RemoteRunnerTransportMode } from "./native-runner-execution-driver.js";
 import { NativeRunnerAttachmentRegistry } from "./native-runner-attachment-contexts.js";
 import type { Db } from "@paperclipai/db";
@@ -357,6 +360,8 @@ import { usesLiveApps } from "./app-tool-contract.js";
 import { liveAppsForExecution, warmAppCatalog } from "./live-assigned-mcp-tools.js";
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
 import { withToolDiscoveryScope } from "../tool-gateway.js";
+import { createRunMcpTools, type RunMcpToolServer } from "./run-mcp-tools.js";
+import { findRunMcpUnavailableError } from "../run-mcp-availability.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { NativeChatAttachmentReadScope } from "./chat-attachment-read.js";
 import {
@@ -395,6 +400,7 @@ import {
 import {
   nativeStagedAttachmentRefusal, type NativeStagedAttachmentCheck, type NativeStagedAttachmentRefusal,
 } from "./native-staged-attachment-diagnostics.js";
+import { readRemoteRunnerMonitor } from "./remote-runner-monitor.js";
 import { isPluginRpcTimeout, readRemoteRunnerRecoveryProbe, REMOTE_RUNNER_PLUGIN_STALL_BUDGET_MS, REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS, remoteRunnerPluginStall, type RemoteRunnerPluginStall } from "./remote-runner-recovery-probe.js";
 import { describeOwnFailedAttachment, inspectRemoteWarmSessionRecovery, isSettledRemoteWarmControlState, summarizePostTerminalEvents, type RemoteWarmSessionRecovery, unsettledControllerCommands, waitForLiveWarmSessionOwner } from "./remote-warm-session-recovery.js";
 import { assertNativeWarmIngressRetirement, nativeWarmIngressAllocation, nativeWarmIngressIdentity, type NativeWarmIngressClaim, type NativeWarmIngressOwner } from "./native-warm-ingress-ownership.js";
@@ -433,6 +439,7 @@ import { createNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js
 import { readNativeRunWakeRequestedAtMs } from "./native-run-wake-anchor.js";
 import { noteNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
+import { registerSubscriptionReader } from "../runner-subscription-reads.js";
 import { registerLiveRunnerGoalController } from "../runner-goal-control-broker.js";
 import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
 import { currentControllerProcessStamp, currentProcessSpaceHash } from "../controller-process-identity.js";
@@ -12459,6 +12466,8 @@ export async function executePaperclipNativeSession(input: {
   dotWorkspaceRoot?: string;
   observability?: ProviderObservabilityLaunch;
   runnerEnvironment?: NodeJS.ProcessEnv;
+  /** Operator run-MCP servers for this run, already proven to answer (APP-4823). The server is their MCP client; tokens never reach the runner. */
+  runMcpServers?: readonly RunMcpToolServer[];
   outputSecrets?: readonly string[];
   /** Private grant materialization; never a user-configured host path. */
   managedAiCredentialHome?: string;
@@ -12471,6 +12480,8 @@ export async function executePaperclipNativeSession(input: {
   onTaskDispatched?: () => Promise<void> | void;
   pluginTaskDescription?: PluginTaskDescription;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
+  /** Target-owned XDG_CACHE_HOME verified inside the sandbox (container or workspace volume). */
+  sandboxTargetXdgCacheHome?: string;
   /** Resolved per-run authorization; not an independent instance setting. */
   runnerIngressAuthorized?: boolean;
   runnerPublicUrl?: string | null;
@@ -13972,6 +13983,7 @@ async function executePaperclipNativeSessionAttempt(
   let firstAgentEventRecorded = false;
   let firstTokenRecorded = false;
   const observeDeliverableText = createNativeDeliverableTextObservation();
+  let selectedPackDigest: string | undefined;
   let providerUsageLimitObserved = false;
   // Antigravity runs on a Gemini API key exactly when one is bound; otherwise
   // on a Google sign-in (the same rule its credential preparation applies).
@@ -14472,6 +14484,11 @@ async function executePaperclipNativeSessionAttempt(
   );
   let native: Awaited<ReturnType<typeof executeNativeSession>>;
   let acceptedOutcome: NativeAcceptedOutcome | null = null;
+  let releaseSubscriptionReader: (() => void) | undefined;
+  const unregisterSubscriptionReader = () => {
+    releaseSubscriptionReader?.();
+    releaseSubscriptionReader = undefined;
+  };
   let releaseGoalController: (() => void) | null = null;
   const releaseRegisteredGoalController = () => {
     // The controller is assigned from the asynchronous onSession callback.
@@ -14765,6 +14782,7 @@ async function executePaperclipNativeSessionAttempt(
           cwd: input.execution.workspace.cwd!,
           env: resolveNativeProviderEnvironment(input.execution.provider, input.runnerEnvironment, input.runnerExecutionTarget),
           resolveCredentials: (binding) => resolveGitHubOperationCredentials(input.db, binding),
+          recordPushAttempts: (binding, body) => recordPushAttempts(input.db, binding, body),
           onLog: input.onLog,
           launcherKey: nativeGitHubLauncherKey(input.execution),
         }));
@@ -14825,6 +14843,7 @@ async function executePaperclipNativeSessionAttempt(
       toolCatalogStartup,
       takeWarmAppTools: warmApps.take,
       onDiagnosticLease: ownDiagnosticLease,
+      onPackSelected: digest => { selectedPackDigest = digest; },
       providerPackAdmissionSource,
       recoveryPurpose: claimedStopCleanup ? "stop_cleanup" : "execution",
       executionContext,
@@ -15698,6 +15717,17 @@ async function executePaperclipNativeSessionAttempt(
                 const bound = runnerdBackend?.bindManagedSession(session, input.managedAiCredentialHome ? undefined : { releaseResumeOnly: true }) ?? session;
                 if (input.managedAiCredentialHome) managedCredentialSession = bound;
               }
+              unregisterSubscriptionReader();
+              const provider = input.billingIdentity?.provider;
+              if (session && input.managedAiAccountIdentity && input.managedAiCredentialWriteback
+                && input.billingIdentity?.billingType === "subscription_included"
+                && (provider === "google" || provider === "openai")) {
+                releaseSubscriptionReader = registerSubscriptionReader({
+                  companyId: input.execution.binding.companyId,
+                  provider,
+                  accountIdentity: input.managedAiAccountIdentity,
+                }, session);
+              }
               releaseRegisteredGoalController();
               liveQuestions.close();
               if (session?.goal) {
@@ -16156,7 +16186,12 @@ async function executePaperclipNativeSessionAttempt(
           }
         }
       }
-      const preTurnPluginFailureCode = turnStartedAtMs === null
+      // Only a new bootstrap can be replayed. A persisted Runner still owns its exact identity.
+      const preTurnArtifact = turnStartedAtMs === null
+        && attemptLaunchesFreshBootstrap(input.restartRecovery) && !retainedTransition && !remoteWarmRecovery
+        && !providerUsageLimitObserved && nativeSessionFailureSourceCode(error,
+          attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved())) === PROVIDER_ARTIFACT_INCOMPATIBLE_CODE;
+      const preTurnPluginFailureCode = preTurnArtifact ? PROVIDER_ARTIFACT_INCOMPATIBLE_CODE : turnStartedAtMs === null
         ? (isRunnerRevisionMismatch(error)
           ? RUNNER_REVISION_MISMATCH_CODE
           : (findRetryableWorkspaceStorageSetupCode(error) ?? findPermanentWorkspaceProviderFailureCode(error)))
@@ -16193,6 +16228,12 @@ async function executePaperclipNativeSessionAttempt(
         }
         await controlPlane.flushEventPersistenceObservers().catch(() => {});
         await trace.finish("ok");
+        if (settled && preTurnArtifact) {
+          throw await preTurnArtifactError(input.db, input.execution.binding, error,
+            target?.kind === "remote" ? target.environmentId ?? null : null,
+            requiresProviderPack(target?.kind === "remote", input.execution.provider.kind),
+            input.runnerRemoteProviderPackPath, selectedPackDigest);
+        }
         throw error;
       }
       if (
@@ -16748,6 +16789,7 @@ async function executePaperclipNativeSessionAttempt(
               statusVersion: failureBlockStatusVersion,
             } } : {}),
             coordinatorAttempt: attempt,
+            ...(sourceFailureCode === PROVIDER_ARTIFACT_INCOMPATIBLE_CODE ? { providerArtifactReplayDenied: true } : {}),
             sourceFailureCode,
             ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
             ...(pluginTaskError ? { pluginTaskError } : {}),
@@ -16918,6 +16960,8 @@ async function executePaperclipNativeSessionAttempt(
       if (protocolIntegrityFailure !== null) throw protocolIntegrityFailure;
     }
   } finally {
+    // A retained warm process no longer belongs to this run's subscription reader.
+    unregisterSubscriptionReader();
     // The provider turn is over, whether it succeeded or threw: what follows is
     // release and hand-back, which a follow-up's admission may wait for
     // (`warmSessionReleaseWait`). The outer execution's finally clears it.
@@ -19660,35 +19704,35 @@ export function createRemoteRunnerProcessLauncher(input: {
 
       let supervisionUnknownSince: number | null = null;
       while (true) {
-        let observed: Awaited<ReturnType<typeof readRemoteRunnerRecoveryProbe>>;
+        const probeStarted = Date.now();
+        let observed: Awaited<ReturnType<typeof readRemoteRunnerMonitor>>;
         try {
-          observed = await readRemoteRunnerRecoveryProbe({
-            runner,
-            stage: "process_verification",
-            deadline: Date.now() + (
-              input.target.transport === "ssh"
-                ? REMOTE_RUNNER_SSH_PROCESS_IDENTITY_WAIT_MS
-                : REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS
-            ),
-            ...(input.target.transport === "ssh"
-              ? { attemptTimeoutMs: REMOTE_RUNNER_SSH_PROCESS_IDENTITY_READ_TIMEOUT_MS }
-              : {}),
-            readOnly: true,
-            request: {
-              command: "sh",
-              args: [
-                "-c",
-                REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT,
-                "paperclip-runner-monitor",
-                input.processIdentityPath,
-                identityNonce,
-                input.runnerInstanceId,
-                String(identity.pid),
-                ...(identity.processStartFingerprint ? [identity.processStartFingerprint] : []),
-              ],
-              bypassSession: true,
-            },
-          });
+          // SSH hosts (including macOS) need upstream's longer identity wait
+          // and per-read cap; sandboxes long-poll inside the pod (APP-7831).
+          observed = input.target.transport === "ssh"
+            ? await readRemoteRunnerRecoveryProbe({
+              runner,
+              stage: "process_verification",
+              deadline: Date.now() + REMOTE_RUNNER_SSH_PROCESS_IDENTITY_WAIT_MS,
+              attemptTimeoutMs: REMOTE_RUNNER_SSH_PROCESS_IDENTITY_READ_TIMEOUT_MS,
+              readOnly: true,
+              request: {
+                command: "sh",
+                args: [
+                  "-c",
+                  REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT,
+                  "paperclip-runner-monitor",
+                  input.processIdentityPath,
+                  identityNonce,
+                  input.runnerInstanceId,
+                  String(identity.pid),
+                  ...(identity.processStartFingerprint ? [identity.processStartFingerprint] : []),
+                ],
+                bypassSession: true,
+              },
+            })
+            : await readRemoteRunnerMonitor(runner, input.processIdentityPath, identityNonce,
+              input.runnerInstanceId, identity.pid, identity.processStartFingerprint);
         } catch (error) {
           supervisionUnknownSince ??= Date.now();
           if (
@@ -19702,9 +19746,9 @@ export function createRemoteRunnerProcessLauncher(input: {
         }
         supervisionUnknownSince = null;
         if (observed.exitCode === 0 && !observed.timedOut) {
-          await new Promise<void>((resolve) =>
-            setTimeout(resolve, REMOTE_RUNNER_PROCESS_POLL_MS),
-          );
+          // Rate-limit immediate one-shot replies without adding a gap between windows.
+          const delay = probeStarted + REMOTE_RUNNER_PROCESS_POLL_MS - Date.now();
+          if (delay > 0) await new Promise<void>(resolve => setTimeout(resolve, delay));
           continue;
         }
         if (observed.exitCode !== 45) {
@@ -19830,6 +19874,7 @@ export async function createRunnerdBackend(input: {
   observability?: ProviderObservabilityLaunch;
   runnerEnvironment?: NodeJS.ProcessEnv;
   prepareRunnerEnvironment?: () => Promise<NodeJS.ProcessEnv | undefined>;
+  runMcpServers?: readonly RunMcpToolServer[];
   /** Private grant materialization; never a user-configured host path. */
   managedAiCredentialHome?: string;
   managedAiCredentialIdentity?: string;
@@ -19846,6 +19891,7 @@ export async function createRunnerdBackend(input: {
   runnerRemoteBinaryPath?: string | null;
   runnerRemoteCodexPath?: string | null;
   runnerRemoteCodexNpmSpec?: string | null;
+  onPackSelected?: (digest: string) => void;
   runnerRemoteProviderPackPath?: string | null;
   preResolvedWakeComments?: { value: Awaited<ReturnType<typeof resolveCurrentWakeCommentsBinding>> };
   timeController?: ReturnType<typeof createRunPreparationTiming>;
@@ -19853,6 +19899,8 @@ export async function createRunnerdBackend(input: {
   toolTrace?: NativeToolTrace;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   onDiagnosticLease?: (lease: NativeDiagnosticLease) => void;
+  /** Target-owned XDG_CACHE_HOME verified inside the sandbox (container or workspace volume). */
+  sandboxTargetXdgCacheHome?: string;
   stopTaskForReassignment?: (target: { companyId: string; issueId: string; agentId: string; runId: string | null }) => Promise<void>;
   syncIssueExternalObjects?: (issueId: string) => Promise<void>;
   enqueueWakeup?: (
@@ -20266,6 +20314,7 @@ async function createRunnerdBackendWithinSessionClaim(
     preparedAssignedMcp,
     preparedDotAttachmentActor,
     preparedMuseAuthorizingUserId,
+    preparedRunMcp,
   ] = await Promise.allSettled([
     instructionRehydrate,
     input.preResolvedWakeComments
@@ -20308,9 +20357,25 @@ async function createRunnerdBackendWithinSessionClaim(
     input.execution.provider.kind === "muse"
       ? museRunnerBroker(input.db).authorizingUserIdForBinding(input.execution.provider.binding)
       : Promise.resolve(undefined),
+    reviewRunPromise.then((reviewRow) => !readNativeReviewAssignmentContext(reviewRow?.contextSnapshot)
+      && !firstPartyOnly && !museRuntime && input.runMcpServers?.length
+      ? timeController("run_mcp", () => createRunMcpTools({
+        servers: input.runMcpServers!,
+        workMode: input.execution.task.workMode,
+        ...(input.execution.provider.kind === "opencode" ? { delivery: "on_demand" as const } : {}),
+      }))
+        // Reattaching a run that already did work: go on without these tools.
+        .catch((error: unknown) => { if (input.restartRecovery && findRunMcpUnavailableError(error)) return undefined; throw error; })
+      : undefined),
   ]);
+  // Run MCP clients hold per-run tokens; close them on every path that does
+  // not hand them to the authority (APP-4823).
+  const releaseUnusedRunMcp = () => {
+    if (preparedRunMcp.status === "fulfilled") preparedRunMcp.value?.close();
+  };
   const releaseUnusedAssignedMcp = () => {
     if (preparedAssignedMcp.status === "fulfilled") preparedAssignedMcp.value?.close?.();
+    releaseUnusedRunMcp();
   };
   if (preparedWakeComments.status === "rejected") { releaseUnusedAssignedMcp(); await drainIndependentSetup(); throw preparedWakeComments.reason; }
   if (preparedReviewRun.status === "rejected") { releaseUnusedAssignedMcp(); await drainIndependentSetup(); throw preparedReviewRun.reason; }
@@ -20327,7 +20392,12 @@ async function createRunnerdBackendWithinSessionClaim(
     }
   }
   if (!nativeReview && preparedAssignedMcp.status === "rejected") {
+    releaseUnusedRunMcp();
     throw await resolveIndependentPrecedenceError(preparedAssignedMcp.reason, false);
+  }
+  if (preparedRunMcp.status === "rejected") {
+    releaseUnusedAssignedMcp();
+    throw await resolveIndependentPrecedenceError(preparedRunMcp.reason, false);
   }
   if (preparedDotAttachmentActor.status === "rejected") {
     releaseUnusedAssignedMcp();
@@ -20338,6 +20408,7 @@ async function createRunnerdBackendWithinSessionClaim(
     throw await resolveIndependentPrecedenceError(preparedMuseAuthorizingUserId.reason, true);
   }
   const assignedMcpTools = nativeReview ? undefined : (preparedAssignedMcp.status === "fulfilled" ? preparedAssignedMcp.value : undefined);
+  const runMcpTools = preparedRunMcp.value;
   if (input.toolCatalogStartup?.mode === "deferred") assignedMcpTools?.deferDirectTools?.();
   const assignedMcpHandle = createTransferableAssignedMcpHandle(assignedMcpTools);
   const assignedMcpTokenDigest = assignedMcpToken ? nativeSha256(assignedMcpToken) : null;
@@ -20360,6 +20431,7 @@ async function createRunnerdBackendWithinSessionClaim(
     assignedMcpTools: assignedMcpHandle.forInitialAuthority,
     assignedToolResultPresentation: input.execution.provider.kind === "acpx" && input.execution.provider.agent === "claude"
       ? "claude" : undefined,
+    runMcpTools,
     companyId: input.execution.binding.companyId,
     issueId: input.execution.binding.issueId,
     runId: input.execution.binding.runId,
@@ -20996,10 +21068,7 @@ async function createRunnerdBackendWithinSessionClaim(
         "paperclip-runner",
       )
     : null;
-  const requiresRemoteProviderPack =
-    remoteTarget !== null &&
-    (input.execution.provider.kind === "opencode" ||
-      input.execution.provider.kind === "acpx");
+  const requiresRemoteProviderPack = requiresProviderPack(remoteTarget !== null, input.execution.provider.kind);
   const artifactStorage = remoteTarget?.transport === "sandbox" && input.controllerPersistence
     && input.execution.provider.kind === "opencode" ? durableNativeHarnessStorage() : null;
   const providerArtifactsSignal = (stop?: AbortSignal) => {
@@ -21232,6 +21301,14 @@ async function createRunnerdBackendWithinSessionClaim(
       })
     : Promise.resolve();
 
+  if (expectedProviderPackManifest) input.onPackSelected?.(expectedProviderPackManifest.digest);
+  const verifiedPack = async (digest: string) => {
+    input.onPackSelected?.(digest);
+    if (!requiresRemoteProviderPack || !remoteTarget?.environmentId) return;
+    const { recoverProviderArtifacts } = await import("../provider-artifact-recovery.js");
+    await recoverProviderArtifacts(input.db, { companyId: input.execution.binding.companyId,
+      environmentId: remoteTarget.environmentId, verifiedDigest: digest, verifiedAgentId: input.execution.binding.agentId });
+  };
   const packProvider = toPackProvider(input.execution.provider);
   const verifyRemoteProviderPack = async (packRoot: string) => {
     if (providerPackVerified && packRoot === activeRemoteProviderPackRoot) return;
@@ -21242,6 +21319,7 @@ async function createRunnerdBackendWithinSessionClaim(
       cwd: remoteTarget.remoteCwd, packRoot, manifest: expectedProviderPackManifest,
       ...(packProvider ? { provider: packProvider } : {}), ...(seal ? { seal } : {}) });
     providerPackVerified = true;
+    await verifiedPack(expectedProviderPackManifest.digest);
   };
 
   const remoteNativeArtifacts = remoteTarget && remoteCommandRunner && remoteBinary && remoteRuntimeRoot
@@ -21342,6 +21420,7 @@ async function createRunnerdBackendWithinSessionClaim(
         expectedProviderPackManifest = manifest;
         activeRemoteProviderPackRoot = installation.root;
         providerPackVerified = true;
+        await verifiedPack(manifest.digest);
         return true;
       } catch (error) {
         if (error instanceof Error && error.name === "AbortError") throw error;
@@ -21428,6 +21507,7 @@ async function createRunnerdBackendWithinSessionClaim(
         expectedProviderPackManifest = prepared.manifest;
       }
       activeRemoteProviderPackRoot = prepared.root;
+      await verifiedPack(prepared.manifest.digest);
       providerPackVerified = true;
     }
     remotePrepared = true;
@@ -22701,6 +22781,16 @@ async function createRunnerdBackendWithinSessionClaim(
       const home = await readRemoteUserHome(remoteCommandRunner);
       // Paths from the controller's account cannot select a remote account's config.
       const hostPathKeys = new Set(["CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]);
+      // The sandbox tool cache (APP-20/APP-21) points XDG_CACHE_HOME at a
+      // verified path inside the sandbox target (container cache volume or
+      // `<remoteCwd>/.paperclip-runtime/cache`). That is target-owned, not a
+      // controller path.
+      const candidateXdgCache = effectiveRunnerEnvironmentBase.XDG_CACHE_HOME;
+      if (remoteTarget?.transport === "sandbox"
+        && (isSandboxToolCachePath(remoteTarget.remoteCwd, candidateXdgCache)
+          || (typeof input.sandboxTargetXdgCacheHome === "string" && candidateXdgCache === input.sandboxTargetXdgCacheHome))) {
+        hostPathKeys.delete("XDG_CACHE_HOME");
+      }
       const configured = configuredEnvironment(effectiveRunnerEnvironmentBase);
       for (const key of hostPathKeys) delete effectiveRunnerEnvironmentBase[key];
       if (configured.PAPERCLIP_CONFIGURED_ENV_KEYS !== undefined) {

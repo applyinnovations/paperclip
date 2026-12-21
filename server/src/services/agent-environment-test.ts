@@ -360,6 +360,22 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
           typeof realized.cwd === "string" && realized.cwd.trim().length > 0
             ? realized.cwd.trim()
             : null;
+        // Native sandbox file sync reads its confinement root from the lease
+        // metadata's `remoteCwd`, not from the target. Persist the realized
+        // directory on the Test lease, as a run does, so the probe's asset
+        // upload (for example the managed Claude config) can use native sync.
+        if (
+          realizedCwd &&
+          testEnvironment.driver === "sandbox" &&
+          leaseRecord.lease.metadata?.remoteCwd !== realizedCwd
+        ) {
+          const updated = await environmentsSvc.updateLeaseMetadata(leaseRecord.lease.id, {
+            ...(leaseRecord.lease.metadata ?? {}),
+            remoteCwd: realizedCwd,
+          });
+          if (!updated) throw new Error("Environment test lease disappeared");
+          leaseRecord.lease = updated;
+        }
       }
     } catch (err) {
       await releaseLease("failed");
@@ -563,7 +579,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
       await registerPluginTaskCredentialHandoff(db, { companyId: context.companyId, leaseId: target.leaseId }, managed.sessionIdentity, managed.credentialWriteback,
         managed.credentialWriteback.google ? "antigravity" : binding.provider === "xai" ? "grok" : undefined);
     }
-    const result = await probeManagedEnvironment(adapterType, context, binding, managed);
+    const result = await probeManagedEnvironment(adapterType, context, binding, managed, agentId);
     // A provider rejection invalidates the tested credential generation. A
     // missing CLI, unavailable environment, or other runtime error does not.
     if (result.status === "fail" && result.checks.some(check =>
@@ -578,7 +594,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     return result;
   }
 
-  async function probeManagedEnvironment(adapterType: string, context: Parameters<ReturnType<typeof requireServerAdapter>["testEnvironment"]>[0], binding: AiConnectionBinding, managed: Awaited<ReturnType<typeof prepareManagedAiRuntime>>): Promise<AdapterEnvironmentTestResult> {
+  async function probeManagedEnvironment(adapterType: string, context: Parameters<ReturnType<typeof requireServerAdapter>["testEnvironment"]>[0], binding: AiConnectionBinding, managed: Awaited<ReturnType<typeof prepareManagedAiRuntime>>, agentId?: string): Promise<AdapterEnvironmentTestResult> {
     if (binding.provider === "github") {
       try {
         const token = parseObject(context.config.env).COPILOT_GITHUB_TOKEN;
@@ -611,7 +627,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     }
     const result = adapterType === "paperclip_runner" && target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask
       ? await probePluginRunnerEnvironment(context, { identity: managed.identity, accountIdentity: managed.sessionIdentity,
-          home: managed.home ? join(managed.home, "provider") : undefined })
+          home: managed.home ? join(managed.home, "provider") : undefined, agentId })
       : await withRemoteCommandAdapter(adapterType, () => requireServerAdapter(adapterType).testEnvironment(context));
     if (result.status === "fail") return result;
     // Antigravity's native admission checks the selected managed account and

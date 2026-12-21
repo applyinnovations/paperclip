@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { approvalService } from "../services/approvals.ts";
+import { approvalIssuePriorityRank, approvalService, sortApprovalsForList } from "../services/approvals.ts";
 import { approvals, companies, issueApprovals } from "@paperclipai/db";
 
 vi.mock("../services/budgets.js", async importOriginal => ({
@@ -201,5 +201,95 @@ describe("approvalService.findOpenHireApprovalForAgent", () => {
     const result = await svc.findOpenHireApprovalForAgent("company-1", "agent-1");
 
     expect(result).toBeNull();
+  });
+});
+
+describe("severity-first approval list ordering (APP-5527)", () => {
+  it("ranks issue priorities critical < high < medium < low < unlinked", () => {
+    expect([
+      approvalIssuePriorityRank("critical"),
+      approvalIssuePriorityRank("high"),
+      approvalIssuePriorityRank("medium"),
+      approvalIssuePriorityRank("low"),
+      approvalIssuePriorityRank(null),
+      approvalIssuePriorityRank(undefined),
+    ]).toEqual([0, 1, 2, 3, 4, 4]);
+  });
+
+  it("orders pending approvals by highest linked issue priority then oldest waiting first", () => {
+    const item = (
+      id: string,
+      opts: { status?: string; linkedIssuePriority?: string | null; payload?: Record<string, unknown>; createdAt: string; updatedAt?: string },
+    ) => ({
+      id,
+      status: opts.status ?? "pending",
+      linkedIssuePriority: opts.linkedIssuePriority ?? null,
+      payload: opts.payload ?? {},
+      createdAt: new Date(opts.createdAt),
+      updatedAt: new Date(opts.updatedAt ?? opts.createdAt),
+    });
+
+    const unlinkedOld = item("unlinked-old", { createdAt: "2026-11-01T00:00:00Z" });
+    const lowOld = item("low-old", { linkedIssuePriority: "low", createdAt: "2026-11-02T00:00:00Z" });
+    const mediumOld = item("medium-old", { linkedIssuePriority: "medium", createdAt: "2026-11-03T00:00:00Z" });
+    const highOlder = item("high-older", { linkedIssuePriority: "high", createdAt: "2026-11-05T00:00:00Z" });
+    const highNewer = item("high-newer", { payload: { priority: "high" }, createdAt: "2026-11-08T00:00:00Z" });
+    const criticalNewest = item("critical-newest", { linkedIssuePriority: "critical", createdAt: "2026-11-10T00:00:00Z" });
+
+    const ordered = sortApprovalsForList(
+      [unlinkedOld, lowOld, mediumOld, highNewer, highOlder, criticalNewest],
+      "pending",
+    );
+    expect(ordered.map((entry) => entry.id)).toEqual([
+      "critical-newest",
+      "high-older",
+      "high-newer",
+      "medium-old",
+      "low-old",
+      "unlinked-old",
+    ]);
+  });
+
+  it("keeps resolved approvals newest-first and behind pending approvals in mixed lists", () => {
+    const pendingLow = {
+      id: "pending-low",
+      status: "pending",
+      linkedIssuePriority: "low",
+      payload: {},
+      createdAt: new Date("2026-11-01T00:00:00Z"),
+      updatedAt: new Date("2026-11-01T00:00:00Z"),
+    };
+    const pendingCritical = {
+      id: "pending-critical",
+      status: "pending",
+      linkedIssuePriority: "critical",
+      payload: {},
+      createdAt: new Date("2026-11-10T00:00:00Z"),
+      updatedAt: new Date("2026-11-10T00:00:00Z"),
+    };
+    const resolvedOlder = {
+      id: "resolved-older",
+      status: "approved",
+      linkedIssuePriority: "critical",
+      payload: {},
+      createdAt: new Date("2026-11-02T00:00:00Z"),
+      updatedAt: new Date("2026-11-02T00:00:00Z"),
+    };
+    const resolvedNewer = {
+      id: "resolved-newer",
+      status: "approved",
+      linkedIssuePriority: "low",
+      payload: {},
+      createdAt: new Date("2026-11-12T00:00:00Z"),
+      updatedAt: new Date("2026-11-12T00:00:00Z"),
+    };
+
+    expect(
+      sortApprovalsForList([resolvedOlder, pendingLow, resolvedNewer, pendingCritical]).map((entry) => entry.id),
+    ).toEqual(["pending-critical", "pending-low", "resolved-newer", "resolved-older"]);
+
+    expect(
+      sortApprovalsForList([resolvedOlder, resolvedNewer], "approved").map((entry) => entry.id),
+    ).toEqual(["resolved-newer", "resolved-older"]);
   });
 });

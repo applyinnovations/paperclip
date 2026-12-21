@@ -169,6 +169,36 @@ process.exit(result.status ?? 98);
       GH_CONFIG_DIR: configRoot, PATH: `${bin}:${process.env.PATH}`,
     } });
   }, 15_000); // broker-offline retries the transport twice per command before it falls back
+  it("falls back to the run's API URL (the callback bridge) when the broker URL can't be reached", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-bridge-fallback-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const bin = path.join(root, "managed");
+    await mkdir(bin);
+    await exec("git", ["init", root]);
+    await writeFile(path.join(bin, "git"), githubLauncherSource(), { mode: 0o700 });
+    const offline = createServer((_req, res) => { res.writeHead(500); res.end(); });
+    await new Promise<void>(resolve => offline.listen(0, "127.0.0.1", resolve));
+    const offlinePort = (offline.address() as { port: number }).port;
+    await new Promise<void>(resolve => offline.close(() => resolve()));
+    const seen: Array<{ url?: string; capability?: string | string[] }> = [];
+    const bridge = createServer((req, res) => {
+      seen.push({ url: req.url, capability: req.headers["x-paperclip-github-capability"] });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: "available", env: {
+        GIT_AUTHOR_NAME: "Bridge Bot", GIT_AUTHOR_EMAIL: "bridge@example.test",
+        GIT_COMMITTER_NAME: "Bridge Bot", GIT_COMMITTER_EMAIL: "bridge@example.test",
+      } }));
+    });
+    await new Promise<void>(resolve => bridge.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>(resolve => bridge.close(() => resolve())));
+    const bridgePort = (bridge.address() as { port: number }).port;
+    const env = { ...process.env, ...githubBrokerEnvironment({}, { url: `http://127.0.0.1:${offlinePort}`, token: "run-capability" }),
+      PAPERCLIP_API_URL: `http://127.0.0.1:${bridgePort}/api`, PATH: `${bin}:${process.env.PATH}` };
+    const result = await exec(path.join(bin, "git"), ["commit", "--allow-empty", "-m", "Through the bridge"], { cwd: root, env });
+    expect(result.stderr).not.toContain("broker_transport_unavailable");
+    expect(seen).toEqual([{ url: "/runtime-tools/github/credentials", capability: "run-capability" }]);
+    expect((await exec("git", ["-C", root, "log", "-1", "--format=%an <%ae>"])).stdout.trim()).toBe("Bridge Bot <bridge@example.test>");
+  });
 
   it("explains unavailable access while allowing local work without credentials", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-diagnostic-"));
@@ -225,6 +255,117 @@ process.exit(result.status ?? 98);
     status = "absent";
     expect(JSON.parse((await gh("repo", "create", "demo")).stdout)).toEqual({ args: ["repo", "create", "demo"], token: null });
   });
+  it("refuses branch updates through the GitHub API without calling GitHub, and lets other API use through", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-branch-updates-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const bin = path.join(root, "managed"), realBin = path.join(root, "real"), calls = path.join(root, "calls");
+    await mkdir(bin); await mkdir(realBin);
+    await writeFile(path.join(bin, "gh"), githubLauncherSource(), { mode: 0o700 });
+    await writeFile(path.join(realBin, "gh"), `#!${process.execPath}
+require("node:fs").appendFileSync(${JSON.stringify(calls)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+process.stdout.write(JSON.stringify({ token: process.env.GH_TOKEN ?? null }));
+`, { mode: 0o700 });
+    const file = async (name: string, contents: string) => { await writeFile(path.join(root, name), contents); return name; };
+    const queryFile = await file("update.graphql", "mutation($id: ID!) { updatePullRequestBranch(input: {pullRequestId: $id}) { clientMutationId } }");
+    const inputFile = await file("merge.json", JSON.stringify({ query: "\nmutation {\n  mergeBranch(input: {repositoryId: \"R\", base: \"main\", head: \"dev\"}) { clientMutationId }\n}" }));
+    const createHeadFile = await file("create-head.json", JSON.stringify({ query: "mutation($input: CreateRefInput!) { createRef(input: $input) { clientMutationId } }",
+      variables: { input: { repositoryId: "R", name: "refs/heads/feature", oid: "abc" } } }));
+    const createTagFile = await file("create-tag.json", JSON.stringify({ query: "mutation($input: CreateRefInput!) { createRef(input: $input) { clientMutationId } }",
+      variables: { input: { repositoryId: "R", name: "refs/tags/v1", oid: "abc" } } }));
+    const readQueryFile = await file("read.json", JSON.stringify({ query: "query { viewer { login } }" }));
+    const headRefFile = await file("head-ref.json", JSON.stringify({ ref: "refs/heads/feature", sha: "abc" }));
+    const tagRefFile = await file("tag-ref.json", JSON.stringify({ ref: "refs/tags/v1", sha: "abc" }));
+    let status = "available";
+    const server = createServer((_req, res) => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ status, env: { GH_TOKEN: "managed-token" } }));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const { port } = server.address() as { port: number };
+    const env = { ...process.env, ...githubBrokerEnvironment({}, { url: `http://127.0.0.1:${port}`, token: "run-capability" }),
+      PATH: `${bin}:${realBin}:${process.env.PATH}` };
+    const gh = (...args: string[]) => exec(path.join(bin, "gh"), args, { cwd: root, env });
+    const ghCalls = async () => (await readFile(calls, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).length;
+    const refused = [
+      ["pr", "update-branch", "12"],
+      ["pr", "update-branch", "12", "--rebase"],
+      ["pr", "-R", "octo/tools", "update-branch", "12"],
+      ["repo", "sync"],
+      ["repo", "sync", "octo/tools", "--branch", "main"],
+      ["api", "-X", "PUT", "repos/octo/tools/pulls/12/update-branch"],
+      ["api", "-X", "put", "repos/octo/tools/pulls/12/update-branch"],
+      ["api", "-XPUT", "/repos/octo/tools/pulls/12/update-branch"],
+      ["api", "--method=put", "https://api.github.com/repos/Octo/Tools/pulls/12/Update-Branch"],
+      ["api", "--method", "PUT", "/repos/{owner}/{repo}/pulls/12/update-branch?x=1"],
+      ["api", "repos/octo/tools/merges", "-f", "base=main", "-f", "head=dev"],
+      ["api", "-X", "POST", "/repos/octo/tools/merge-upstream", "-f", "branch=main"],
+      ["api", "repos/octo/tools/git/refs", "-f", "ref=refs/heads/feature", "-f", "sha=abc"],
+      ["api", "repos/octo/tools/git/refs", "--input", headRefFile],
+      ["api", "--method=PATCH", "repos/octo/tools/git/refs/heads/feature", "-f", "sha=abc"],
+      ["api", "-X", "patch", "https://api.github.com/repos/octo/tools/git/refs/heads/team/feature", "-F", "force=true"],
+      ["api", "-X", "PUT", "repos/octo/tools/contents/docs/readme.md", "-f", "message=x", "-f", "content=eA=="],
+      ["api", "repos/octo/tools/contents/docs/readme.md", "--method", "DELETE", "-f", "sha=abc"],
+      ["api", "graphql", "-f", "query=mutation { updatePullRequestBranch(input: {pullRequestId: \"P\"}) { clientMutationId } }"],
+      ["api", "graphql", "-F", `query=@${queryFile}`, "-f", "id=P"],
+      ["api", "graphql", "--input", inputFile],
+      ["api", "/graphql", "-f", "query=mutation { createCommitOnBranch(input: {}) { clientMutationId } }"],
+      ["api", "graphql", "-f", "query=mutation($id: ID!) { updateRef(input: {refId: $id, oid: \"abc\"}) { clientMutationId } }"],
+      ["api", "graphql", "-f", "query=mutation($u: [RefUpdate!]!) { updateRefs(input: {repositoryId: \"R\", refUpdates: $u}) { clientMutationId } }",
+        "-f", "u[][name]=refs/heads/feature"],
+      ["api", "graphql", "--input", createHeadFile],
+      ["api", "graphql", "-f", "query=mutation M($x: MergeBranchInput! = {base: \"main\"}) { merged: mergeBranch(input: $x) { clientMutationId } }"],
+      ["api", "graphql", "-f", "query=mutation { ...F } fragment F on Mutation { createCommitOnBranch(input: {}) { clientMutationId } }"],
+      ["api", "graphql", "-f", "query=mutation Create($name: String! = \"refs/heads/feature\") { createRef(input: {repositoryId: \"R\", name: $name, oid: \"abc\"}) { clientMutationId } }"],
+      ["api", "graphql", "-f", "query=mutation Create($in: CreateRefInput! = {repositoryId: \"R\", name: \"refs/heads/feature\", oid: \"abc\"}) { createRef(input: $in) { clientMutationId } }"],
+      ["api", "graphql", "-f", "query=mutation query { mergeBranch(input: {repositoryId: \"R\", base: \"main\", head: \"feature\"}) { clientMutationId } }"],
+      ["api", "graphql", "-f", "query=mutation subscription { mergeBranch(input: {repositoryId: \"R\", base: \"main\", head: \"feature\"}) { clientMutationId } }"],
+      ["api", "graphql", "-f", "query=mutation mutation { updatePullRequestBranch(input: {pullRequestId: \"P\"}) { clientMutationId } }"],
+    ];
+    for (const args of refused) {
+      const failure = await gh(...args).catch((error: { code?: number; stdout?: string; stderr?: string }) => error);
+      expect(failure, args.join(" ")).toMatchObject({ code: 1, stdout: "" });
+      expect(failure.stderr, args.join(" ")).toContain("branch updates through the GitHub API are not attributed to this run");
+      expect(failure.stderr).toContain("git merge origin/<base> or rebase, then git push");
+      expect(failure.stderr).not.toContain("managed-token");
+    }
+    expect(await ghCalls()).toBe(0);
+    const allowed = [
+      ["api", "-X", "DELETE", "repos/octo/tools/git/refs/heads/feature"],
+      ["api", "--method=delete", "/repos/octo/tools/git/refs/heads/feature"],
+      ["api", "repos/octo/tools/git/refs", "-f", "ref=refs/tags/v1", "-f", "sha=abc"],
+      ["api", "repos/octo/tools/git/refs", "--input", tagRefFile],
+      ["api", "-X", "PATCH", "repos/octo/tools/git/refs/tags/v1", "-f", "sha=abc"],
+      ["api", "repos/octo/tools/commits/abc/comments", "-f", "body=Looks good"],
+      ["api", "repos/octo/tools/pulls/12"],
+      ["api", "repos/octo/tools/contents/docs/readme.md"],
+      ["api", "repos/octo/tools/git/refs/heads/feature"],
+      ["api", "graphql", "-f", "query=query { viewer { login } }"],
+      ["api", "graphql", "--input", readQueryFile],
+      ["api", "graphql", "--input", createTagFile],
+      ["api", "graphql", "--input", "-"],
+      // Mutation names in strings, comments, aliases or variable values are reads, not calls.
+      ["api", "graphql", "-f", "query=query { repository(owner: \"octo\", name: \"tools\") { ref(qualifiedName: \"refs/heads/updateRef\") { name } } }"],
+      ["api", "graphql", "-f", "query=query { viewer { login } }", "-f", "branch=refs/heads/createCommitOnBranch"],
+      ["api", "graphql", "-f", "query=query mergeBranch { viewer { updateRef: login } } # mutation { updatePullRequestBranch }"],
+      ["api", "graphql", "-f", "query=mutation { addComment(input: {subjectId: \"S\", body: \"mergeBranch refs/heads/x\"}) { clientMutationId } }"],
+      // Operation names are names, not operation types; tag refs in variable defaults stay allowed.
+      ["api", "graphql", "-f", "query=query mutation { viewer { login } }"],
+      ["api", "graphql", "-f", "query=query Q($b: String = \"refs/heads/main\") { viewer { login } }"],
+      ["api", "graphql", "-f", "query=mutation Tag($name: String! = \"refs/tags/v1\") { createRef(input: {repositoryId: \"R\", name: $name, oid: \"abc\"}) { clientMutationId } }"],
+      ["pr", "merge", "12", "--squash"],
+      ["pr", "view", "12"],
+      ["pr", "update-branch", "--help"],
+    ];
+    for (const args of allowed) {
+      expect(JSON.parse((await gh(...args)).stdout), args.join(" ")).toEqual({ token: "managed-token" });
+    }
+    expect(await ghCalls()).toBe(allowed.length);
+    // Without a connection the launcher has no attribution to protect; gh runs unchanged.
+    status = "absent";
+    expect(JSON.parse((await gh("pr", "update-branch", "12")).stdout)).toEqual({ token: null });
+    expect(await ghCalls()).toBe(allowed.length + 1);
+  }, 60_000);
   it.each(["before-write", "partial-write"])("keeps Git and managed credentials available after a %s failure", async (failure) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-default-write-failure-"));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
@@ -533,6 +674,323 @@ it("captures the current task broker file once per invocation and never falls ba
   await rm(path.join(bin, "broker.json"));
   expect((await run()).stdout).toBe("anonymous");
   expect(captured).toEqual(["Bearer first-run", "Bearer next-run"]);
+});
+
+describe("managed push provenance reports", () => {
+  const before = "cd24b048da21e60a9fb6fdc45051c403fc2cd86e";
+  const after = "7d091de1de2e70c45b98967fdfca3dd3820bf4f2";
+  const other = "1111111111111111111111111111111111111111";
+  const secondBefore = "2222222222222222222222222222222222222222";
+  const secondAfter = "3333333333333333333333333333333333333333";
+  const hookBefore = "4444444444444444444444444444444444444444";
+  const hookAfter = "5555555555555555555555555555555555555555";
+  // Interleaved GIT_TRACE_PACKET + GIT_TRACE2_EVENT lines in git's append-file order.
+  // The receive-pack lines (local transports) must be ignored; tokens in URLs are redacted by git.
+  const defaultTrace = [
+    JSON.stringify({ event: "start", sid: "S0", argv: ["git", "push", "--force", "origin", "main", "rejected"] }),
+    JSON.stringify({ event: "child_start", sid: "S0", child_id: 0, child_class: "remote-https",
+      argv: ["git", "remote-https", "origin", "https://x-access-token:<REDACTED>@github.com/Acme/Widgets.git"] }),
+    `11:05:53.072437 pkt-line.c:85           packet:          git< ${before} refs/heads/main\\0report-status delete-refs side-band-64k`,
+    `11:05:53.072460 pkt-line.c:85           packet:          git< ${other} refs/heads/rejected`,
+    JSON.stringify({ event: "child_start", sid: "S0/S1/S2", child_id: 0, child_class: "?",
+      argv: ["git", "send-pack", "--stateless-rpc", "--helper-status", "--thin", "--no-progress",
+        "https://x-access-token:<REDACTED>@github.com/Acme/Widgets.git/", "--stdin"] }),
+    `11:05:53.072654 pkt-line.c:85           packet:          git> ${before} ${after} refs/heads/main\\0 report-status-v2 side-band-64k quiet`,
+    `11:05:53.072655 pkt-line.c:85           packet:          git> ${other} ${after} refs/heads/rejected`,
+    `11:05:53.072656 pkt-line.c:85           packet: receive-pack< ${other} ${before} refs/heads/forged`,
+    `11:05:53.072664 pkt-line.c:85           packet:          git> 0000`,
+    `11:05:53.091804 pkt-line.c:85           packet:     sideband< \\1000eunpack ok0017ok refs/heads/main0000`,
+    `11:05:53.091836 pkt-line.c:85           packet:          git< unpack ok`,
+    `11:05:53.091846 pkt-line.c:85           packet:          git< ok refs/heads/main`,
+    `11:05:53.091847 pkt-line.c:85           packet:          git< ng refs/heads/rejected protected branch hook declined`,
+    JSON.stringify({ event: "child_exit", sid: "S0/S1/S2", child_id: 0, code: 0 }),
+    JSON.stringify({ event: "child_exit", sid: "S0", child_id: 0, code: 0 }),
+  ].join("\n") + "\n";
+
+  async function fixture(options: { trace?: string; status?: number; brokerStatus?: number; brokerStatuses?: number[] } = {}) {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-push-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const bin = path.join(root, "managed"), real = path.join(root, "real"), seenEnv = path.join(root, "env.json");
+    await mkdir(bin); await mkdir(real);
+    await writeFile(path.join(bin, "git"), githubLauncherSource(), { mode: 0o700 });
+    await writeFile(path.join(real, "git"), `#!${process.execPath}
+const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(seenEnv)}, JSON.stringify({ packet: process.env.GIT_TRACE_PACKET || null, trace2: process.env.GIT_TRACE2_EVENT || null }));
+if (process.argv[2] === "push" && process.env.GIT_TRACE_PACKET) {
+  fs.appendFileSync(process.env.GIT_TRACE_PACKET, ${JSON.stringify(options.trace ?? defaultTrace)});
+}
+process.exit(${options.status ?? 0});
+`, { mode: 0o700 });
+    const reports: Array<{ headers: Record<string, unknown>; body: unknown }> = [];
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", chunk => { body += chunk; });
+      req.on("end", () => {
+        if (req.url === "/runtime-tools/github/push-attempts") {
+          reports.push({ headers: { capability: req.headers["x-paperclip-github-capability"] }, body: JSON.parse(body) });
+          res.writeHead(options.brokerStatuses?.[reports.length - 1] ?? options.brokerStatus ?? 200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ recorded: 1 }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ status: "available", env: { GH_TOKEN: "secret-installation-token" } }));
+      });
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const env = { ...process.env, ...githubBrokerEnvironment({}, { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, token: "run-capability" }),
+      GH_CONFIG_DIR: path.join(root, "config"), PAPERCLIP_GITHUB_PUSH_REPORT_BACKOFF_MS: "1", PAPERCLIP_API_URL: "", PATH: `${bin}${path.delimiter}${real}${path.delimiter}${process.env.PATH}` };
+    const run = (args: string[]) => exec(path.join(bin, "git"), args, { env, cwd: root });
+    const tracedWith = async () => JSON.parse(await readFile(seenEnv, "utf8")) as { packet: string | null; trace2: string | null };
+    return { run, reports, tracedWith, root };
+  }
+
+  it("reports exactly the ref updates the remote received, with the remote's per-ref result", async () => {
+    const { run, reports, tracedWith } = await fixture();
+    await run(["push", "--force", "origin", "main", "rejected"]);
+    expect(reports).toEqual([{ headers: { capability: "run-capability" }, body: {
+      repository: "acme/widgets", exitCode: 0, forced: true,
+      updates: [
+        { ref: "refs/heads/main", before, after, result: "ok" },
+        { ref: "refs/heads/rejected", before: other, after, result: "ng" },
+      ],
+    } }]);
+    // No URL, token or trace text leaves the launcher, and the private trace file is gone.
+    expect(JSON.stringify(reports)).not.toMatch(/secret|REDACTED|x-access-token|https:/);
+    const traced = await tracedWith();
+    expect(traced.packet).toMatch(/push-packets\.trace$/);
+    expect(traced.trace2).toBe(traced.packet);
+    await expect(readFile(traced.packet!, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("emits separate per-transport reports across multiple push URLs with the same ref, different SHAs, and mixed results", async () => {
+    const multiPushUrlTrace = [
+      JSON.stringify({ event: "start", sid: "S0", argv: ["git", "push", "origin", "main", "feature"] }),
+      // First pushurl: acme/first (main ok, feature ng)
+      JSON.stringify({ event: "child_start", sid: "S0", child_id: 0, child_class: "remote-https",
+        argv: ["git", "remote-https", "origin", "https://x-access-token:<REDACTED>@github.com/Acme/First.git"] }),
+      JSON.stringify({ event: "child_start", sid: "S0/S1/S2", child_id: 0, child_class: "?",
+        argv: ["git", "send-pack", "--stateless-rpc", "--helper-status", "--thin", "--no-progress",
+          "https://x-access-token:<REDACTED>@github.com/Acme/First.git/", "--stdin"] }),
+      `11:05:53.010001 pkt-line.c:85           packet:          git> ${before} ${after} refs/heads/main\\0 report-status-v2`,
+      `11:05:53.010002 pkt-line.c:85           packet:          git> ${other} ${after} refs/heads/feature`,
+      `11:05:53.020001 pkt-line.c:85           packet:          git< unpack ok`,
+      `11:05:53.020002 pkt-line.c:85           packet:          git< ok refs/heads/main`,
+      `11:05:53.020003 pkt-line.c:85           packet:          git< ng refs/heads/feature protected branch`,
+      JSON.stringify({ event: "child_exit", sid: "S0/S1/S2", child_id: 0, code: 1 }),
+      JSON.stringify({ event: "child_exit", sid: "S0", child_id: 0, code: 1 }),
+      // Second pushurl: acme/second (same ref names, different before/after SHAs, opposite ok/ng results)
+      JSON.stringify({ event: "child_start", sid: "S0", child_id: 1, child_class: "remote-https",
+        argv: ["git", "remote-https", "origin", "https://x-access-token:<REDACTED>@github.com/Acme/Second.git"] }),
+      JSON.stringify({ event: "child_start", sid: "S0/S3/S4", child_id: 0, child_class: "?",
+        argv: ["git", "send-pack", "--stateless-rpc", "--helper-status", "--thin", "--no-progress",
+          "https://x-access-token:<REDACTED>@github.com/Acme/Second.git/", "--stdin"] }),
+      `11:05:53.030001 pkt-line.c:85           packet:          git> ${secondBefore} ${secondAfter} refs/heads/main\\0 report-status-v2`,
+      `11:05:53.030002 pkt-line.c:85           packet:          git> ${hookBefore} ${hookAfter} refs/heads/feature`,
+      `11:05:53.040001 pkt-line.c:85           packet:          git< unpack ok`,
+      `11:05:53.040002 pkt-line.c:85           packet:          git< ng refs/heads/main pre-receive hook declined`,
+      `11:05:53.040003 pkt-line.c:85           packet:          git< ok refs/heads/feature`,
+      JSON.stringify({ event: "child_exit", sid: "S0/S3/S4", child_id: 0, code: 1 }),
+      JSON.stringify({ event: "child_exit", sid: "S0", child_id: 1, code: 1 }),
+    ].join("\n") + "\n";
+
+    const { run, reports } = await fixture({ trace: multiPushUrlTrace, status: 1 });
+    await expect(run(["push", "origin", "main", "feature"])).rejects.toMatchObject({ code: 1 });
+    expect(reports).toEqual([
+      {
+        headers: { capability: "run-capability" },
+        body: {
+          repository: "acme/first",
+          exitCode: 1,
+          forced: false,
+          updates: [
+            { ref: "refs/heads/main", before, after, result: "ok" },
+            { ref: "refs/heads/feature", before: other, after, result: "ng" },
+          ],
+        },
+      },
+      {
+        headers: { capability: "run-capability" },
+        body: {
+          repository: "acme/second",
+          exitCode: 1,
+          forced: false,
+          updates: [
+            { ref: "refs/heads/main", before: secondBefore, after: secondAfter, result: "ng" },
+            { ref: "refs/heads/feature", before: hookBefore, after: hookAfter, result: "ok" },
+          ],
+        },
+      },
+    ]);
+  });
+
+  it("keeps a pre-push hook's nested transports separate from the outer push and ignores non-GitHub transports", async () => {
+    const hookTrace = [
+      JSON.stringify({ event: "start", sid: "S0", argv: ["git", "push", "origin", "main"] }),
+      // Outer remote-https starts and pauses while pre-push hook runs
+      JSON.stringify({ event: "child_start", sid: "S0", child_id: 0, child_class: "remote-https",
+        argv: ["git", "remote-https", "origin", "https://x-access-token:<REDACTED>@github.com/Acme/First.git"] }),
+      JSON.stringify({ event: "child_start", sid: "S0", child_id: 1, child_class: "hook",
+        argv: [".git/hooks/pre-push", "origin", "https://github.com/Acme/First.git"] }),
+      // Hook first pushes to a local file:// bare repo (must never be attributed to acme/first)
+      JSON.stringify({ event: "child_start", sid: "S0/Sh1", child_id: 0, child_class: "transport/file",
+        argv: ["git-receive-pack '/tmp/local-backup.git'"] }),
+      `11:05:53.010001 pkt-line.c:85           packet:         push> ${other} ${secondAfter} refs/heads/main\\0 report-status-v2`,
+      `11:05:53.010002 pkt-line.c:85           packet:         push< ok refs/heads/main`,
+      JSON.stringify({ event: "child_exit", sid: "S0/Sh1", child_id: 0, code: 0 }),
+      // Hook next pushes to a non-GitHub HTTPS remote (must be ignored)
+      JSON.stringify({ event: "child_start", sid: "S0/Sh2", child_id: 0, child_class: "remote-https",
+        argv: ["git", "remote-https", "mirror", "https://gitlab.example.com/acme/mirror.git"] }),
+      JSON.stringify({ event: "child_start", sid: "S0/Sh2/Sa/Sb", child_id: 0, child_class: "?",
+        argv: ["git", "send-pack", "--stateless-rpc", "https://gitlab.example.com/acme/mirror.git/", "--stdin"] }),
+      `11:05:53.015001 pkt-line.c:85           packet:          git> ${secondBefore} ${secondAfter} refs/heads/main`,
+      `11:05:53.015002 pkt-line.c:85           packet:          git< ok refs/heads/main`,
+      JSON.stringify({ event: "child_exit", sid: "S0/Sh2/Sa/Sb", child_id: 0, code: 0 }),
+      JSON.stringify({ event: "child_exit", sid: "S0/Sh2", child_id: 0, code: 0 }),
+      // Hook also pushes to a separate GitHub repo acme/hook-target
+      JSON.stringify({ event: "child_start", sid: "S0/Sh3", child_id: 0, child_class: "remote-https",
+        argv: ["git", "remote-https", "hook-remote", "https://x-access-token:<REDACTED>@github.com/Acme/Hook-Target.git"] }),
+      JSON.stringify({ event: "child_start", sid: "S0/Sh3/Sa/Sb", child_id: 0, child_class: "?",
+        argv: ["git", "send-pack", "--stateless-rpc", "https://x-access-token:<REDACTED>@github.com/Acme/Hook-Target.git/", "--stdin"] }),
+      `11:05:53.020001 pkt-line.c:85           packet:          git> ${hookBefore} ${hookAfter} refs/heads/main`,
+      `11:05:53.020002 pkt-line.c:85           packet:          git< ok refs/heads/main`,
+      JSON.stringify({ event: "child_exit", sid: "S0/Sh3/Sa/Sb", child_id: 0, code: 0 }),
+      JSON.stringify({ event: "child_exit", sid: "S0/Sh3", child_id: 0, code: 0 }),
+      JSON.stringify({ event: "child_exit", sid: "S0", child_id: 1, code: 0 }),
+      // Outer acme/first now sends its own updates
+      JSON.stringify({ event: "child_start", sid: "S0/S1/S2", child_id: 0, child_class: "?",
+        argv: ["git", "send-pack", "--stateless-rpc", "https://x-access-token:<REDACTED>@github.com/Acme/First.git/", "--stdin"] }),
+      `11:05:53.030001 pkt-line.c:85           packet:          git> ${before} ${after} refs/heads/main`,
+      `11:05:53.030002 pkt-line.c:85           packet:          git< ok refs/heads/main`,
+      JSON.stringify({ event: "child_exit", sid: "S0/S1/S2", child_id: 0, code: 0 }),
+      JSON.stringify({ event: "child_exit", sid: "S0", child_id: 0, code: 0 }),
+    ].join("\n") + "\n";
+
+    const { run, reports } = await fixture({ trace: hookTrace });
+    await run(["push", "origin", "main"]);
+    expect(reports).toEqual([
+      {
+        headers: { capability: "run-capability" },
+        body: {
+          repository: "acme/hook-target",
+          exitCode: 0,
+          forced: false,
+          updates: [{ ref: "refs/heads/main", before: hookBefore, after: hookAfter, result: "ok" }],
+        },
+      },
+      {
+        headers: { capability: "run-capability" },
+        body: {
+          repository: "acme/first",
+          exitCode: 0,
+          forced: false,
+          updates: [{ ref: "refs/heads/main", before, after, result: "ok" }],
+        },
+      },
+    ]);
+  });
+
+  it("does not manufacture a repository match when transport correlation is missing or ambiguous", async () => {
+    // 1) Orphan packets with no active transport (packets arrive after child_exit)
+    const orphanTrace = [
+      JSON.stringify({ event: "child_start", sid: "S0", child_id: 0, child_class: "remote-https",
+        argv: ["git", "remote-https", "origin", "https://github.com/Acme/First.git"] }),
+      JSON.stringify({ event: "child_exit", sid: "S0", child_id: 0, code: 0 }),
+      `11:05:53.010001 pkt-line.c:85           packet:          git> ${before} ${after} refs/heads/main`,
+      `11:05:53.010002 pkt-line.c:85           packet:          git< ok refs/heads/main`,
+    ].join("\n") + "\n";
+    const orphan = await fixture({ trace: orphanTrace });
+    await orphan.run(["push", "origin", "main"]);
+    expect(orphan.reports).toEqual([]);
+
+    // 2) Two remote-https transports opened without closing the first: packets are ambiguous
+    const overlappingHelpersTrace = [
+      JSON.stringify({ event: "child_start", sid: "S0", child_id: 0, child_class: "remote-https",
+        argv: ["git", "remote-https", "origin", "https://github.com/Acme/First.git"] }),
+      JSON.stringify({ event: "child_start", sid: "S0", child_id: 1, child_class: "remote-https",
+        argv: ["git", "remote-https", "origin", "https://github.com/Acme/Second.git"] }),
+      `11:05:53.010001 pkt-line.c:85           packet:         push> ${before} ${after} refs/heads/main`,
+      `11:05:53.010002 pkt-line.c:85           packet:         push< ok refs/heads/main`,
+    ].join("\n") + "\n";
+    const overlappingHelpers = await fixture({ trace: overlappingHelpersTrace });
+    await overlappingHelpers.run(["push", "origin", "main"]);
+    expect(overlappingHelpers.reports).toEqual([]);
+
+    // 3) One clean transport finishes, then two concurrent send-pack transports overlap:
+    //    only the unambiguous transport is reported; overlapping transports fail closed.
+    const partialOverlapTrace = [
+      JSON.stringify({ event: "child_start", sid: "S0", child_id: 0, child_class: "remote-https",
+        argv: ["git", "remote-https", "origin", "https://github.com/Acme/Clean.git"] }),
+      JSON.stringify({ event: "child_start", sid: "S0/S1", child_id: 0, child_class: "?",
+        argv: ["git", "send-pack", "--stateless-rpc", "https://github.com/Acme/Clean.git/", "--stdin"] }),
+      `11:05:53.010001 pkt-line.c:85           packet:          git> ${before} ${after} refs/heads/main`,
+      `11:05:53.010002 pkt-line.c:85           packet:          git< ok refs/heads/main`,
+      JSON.stringify({ event: "child_exit", sid: "S0/S1", child_id: 0, code: 0 }),
+      JSON.stringify({ event: "child_exit", sid: "S0", child_id: 0, code: 0 }),
+      // Concurrent send-pack overlap for OverlapA and OverlapB
+      JSON.stringify({ event: "child_start", sid: "S0/S2", child_id: 0, child_class: "?",
+        argv: ["git", "send-pack", "--stateless-rpc", "https://github.com/Acme/OverlapA.git/", "--stdin"] }),
+      JSON.stringify({ event: "child_start", sid: "S0/S3", child_id: 0, child_class: "?",
+        argv: ["git", "send-pack", "--stateless-rpc", "https://github.com/Acme/OverlapB.git/", "--stdin"] }),
+      `11:05:53.020001 pkt-line.c:85           packet:          git> ${secondBefore} ${secondAfter} refs/heads/main`,
+      `11:05:53.020002 pkt-line.c:85           packet:          git< ok refs/heads/main`,
+      JSON.stringify({ event: "child_exit", sid: "S0/S2", child_id: 0, code: 0 }),
+      JSON.stringify({ event: "child_exit", sid: "S0/S3", child_id: 0, code: 0 }),
+    ].join("\n") + "\n";
+    const partialOverlap = await fixture({ trace: partialOverlapTrace });
+    await partialOverlap.run(["push", "origin", "main"]);
+    expect(partialOverlap.reports).toEqual([{
+      headers: { capability: "run-capability" },
+      body: {
+        repository: "acme/clean",
+        exitCode: 0,
+        forced: false,
+        updates: [{ ref: "refs/heads/main", before, after, result: "ok" }],
+      },
+    }]);
+  });
+
+  it("reports nothing for a push that sent no ref update, and never traces other commands", async () => {
+    const noopTrace = [
+      JSON.stringify({ event: "child_start", sid: "S0", child_id: 0, child_class: "remote-https",
+        argv: ["git", "remote-https", "origin", "https://github.com/Acme/Widgets.git"] }),
+      `11:05:53.072437 pkt-line.c:85           packet:          git< ${before} refs/heads/main`,
+      JSON.stringify({ event: "child_exit", sid: "S0", child_id: 0, code: 0 }),
+    ].join("\n") + "\n";
+    const noop = await fixture({ trace: noopTrace });
+    await noop.run(["push", "origin", "main"]);
+    expect(noop.reports).toEqual([]);
+    const fetch = await fixture();
+    await fetch.run(["fetch", "origin"]);
+    expect(await fetch.tracedWith()).toEqual({ packet: null, trace2: null });
+    expect(fetch.reports).toEqual([]);
+  });
+
+  it("keeps the push's exit status when the push fails or the report is rejected", async () => {
+    const failed = await fixture({ status: 1 });
+    await expect(failed.run(["push", "origin", "main"])).rejects.toMatchObject({ code: 1 });
+    expect(failed.reports).toHaveLength(1);
+    expect((failed.reports[0]!.body as { exitCode: number }).exitCode).toBe(1);
+    const rejected = await fixture({ brokerStatus: 403 });
+    const result = await rejected.run(["push", "origin", "main"]);
+    expect(result.stderr).toContain("push provenance not recorded (rejected_403)");
+    expect(rejected.reports).toHaveLength(1);
+  });
+
+  it("retries the report with backoff while the control plane is unhealthy, so a short outage loses nothing (APP-3026)", async () => {
+    const recovering = await fixture({ brokerStatuses: [500, 503, 429] });
+    const result = await recovering.run(["push", "origin", "main"]);
+    expect(recovering.reports).toHaveLength(4);
+    expect(new Set(recovering.reports.map((report) => JSON.stringify(report.body))).size).toBe(1);
+    expect(result.stderr).toContain("GitHub push provenance report failed (rejected_500); retrying in");
+    expect(result.stderr).not.toContain("not recorded");
+
+    const down = await fixture({ brokerStatus: 500 });
+    const gaveUp = await down.run(["push", "origin", "main"]);
+    // One first try and six backoff rounds (about a minute at the default unit), then the push still succeeds.
+    expect(down.reports).toHaveLength(7);
+    expect(gaveUp.stderr).toContain("push provenance not recorded (rejected_500)");
+  });
 });
 
 // A control-plane restart stops the task's broker while its provider keeps

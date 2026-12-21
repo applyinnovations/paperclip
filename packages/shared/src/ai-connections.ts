@@ -220,6 +220,12 @@ export interface AiManagedConnectionSummary {
   unavailableReason?: string;
   usageProbeSupported?: boolean;
   usePaidCredits?: boolean;
+  /**
+   * Set while a run on this connection has reported an exhausted provider
+   * allowance. Agents on it wait for `resetAt` or use another company
+   * connection for the same provider.
+   */
+  usageLimit?: { resetAt: string; resetReported: boolean };
 }
 /** Safe provider account details for one authorized saved credential. */
 export interface AiConnectionAccountIdentity {

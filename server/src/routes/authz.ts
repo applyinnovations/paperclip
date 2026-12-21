@@ -1,3 +1,4 @@
+import { describeDownload } from "../middleware/download-context.js";
 import type { Request, Response } from "express";
 import type { SecretBindingTargetType } from "@paperclipai/shared";
 import { forbidden, HttpError, unauthorized } from "../errors.js";
@@ -344,6 +345,7 @@ export async function getAccessibleResource<T extends { companyId: string } & Da
   notFoundBody: Record<string, unknown> = { error: notFoundMessage },
 ): Promise<T | null> {
   const resolved = await resource;
+  if (resolved) describeDownload(res, { companyId: resolved.companyId });
   // Say why, rather than that the task is missing. Lists leave it out by the same rule.
   if (resolved && hasCompanyAccess(req, resolved.companyId) && isSkillTestTaskHiddenFrom(req.actor, resolved)) assertNotSupportSession(req.actor);
   if (!resolved || !hasCompanyAccess(req, resolved.companyId) || !dashboardConversationReadable(req.actor, resolved)) {

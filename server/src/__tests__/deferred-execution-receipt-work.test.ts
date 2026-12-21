@@ -124,6 +124,19 @@ describe("deferred receipt durable dispatch", () => {
       }, { timeout: 10_000 });
       expect((await ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.id)))[0])
         .toMatchObject({ status: "deferred_issue_execution", runId: null });
+      // Something already reconsidered the saved wake by id while cleanup held
+      // it. The release must still deliver it at once, not after that scan's
+      // reconstruction interval.
+      await ctx.db.transaction(async tx => {
+        await notifyDeferredExecutionWork(tx, { companyId: f.companyId });
+        await notifyDeferredWakesForIssue(tx, { companyId: f.companyId, issueId: f.issue.id });
+      });
+      await waitForReal(async () => {
+        await Promise.allSettled([...passes]);
+        expect(ctx.coordinator.nextWakeAt()).toBeNull(); expect(idleWorkSnapshot().active).toBe(0);
+      }, { timeout: 10_000 });
+      expect((await ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.id)))[0])
+        .toMatchObject({ status: "deferred_issue_execution", runId: null });
       await environmentService(ctx.db).releaseLease(lease.id, "retained", { cleanupStatus: "success" });
     }
     await waitForReal(async () => {

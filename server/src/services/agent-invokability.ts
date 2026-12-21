@@ -10,17 +10,24 @@ export type AgentOrgRow = Pick<
   "id" | "companyId" | "name" | "reportsTo" | "status"
 >;
 
-export type AgentInvokabilityBlockReason =
-  | "missing"
-  | "paused"
-  | "terminated"
-  | "pending_approval"
-  | "unknown_status"
-  | "manager_missing"
-  | "manager_company_mismatch"
-  | "manager_terminated"
-  | "reporting_cycle"
-  | "reporting_chain_too_deep";
+export const AGENT_INVOKABILITY_BLOCK_REASONS = [
+  "missing",
+  "paused",
+  "terminated",
+  "pending_approval",
+  "unknown_status",
+  "manager_missing",
+  "manager_company_mismatch",
+  "manager_terminated",
+  "reporting_cycle",
+  "reporting_chain_too_deep",
+] as const;
+
+export type AgentInvokabilityBlockReason = (typeof AGENT_INVOKABILITY_BLOCK_REASONS)[number];
+
+export function isAgentInvokabilityBlockReason(value: unknown): value is AgentInvokabilityBlockReason {
+  return typeof value === "string" && (AGENT_INVOKABILITY_BLOCK_REASONS as readonly string[]).includes(value);
+}
 
 export type AgentInvokability =
   | { invokable: true }

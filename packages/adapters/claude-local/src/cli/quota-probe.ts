@@ -3,7 +3,6 @@
 import {
   captureClaudeCliUsageText,
   fetchClaudeCliQuota,
-  fetchClaudeQuota,
   getQuotaWindows,
   parseClaudeCliUsageText,
   readClaudeAuthStatus,
@@ -46,26 +45,11 @@ async function main() {
   };
 
   if (!args.cliOnly) {
-    if (!token) {
-      result.oauth = {
-        ok: false,
-        error: "No Claude OAuth access token found in local credentials files.",
-        windows: [],
-      };
-    } else {
-      try {
-        result.oauth = {
-          ok: true,
-          windows: await fetchClaudeQuota(token),
-        };
-      } catch (error) {
-        result.oauth = {
-          ok: false,
-          error: stringifyError(error),
-          windows: [],
-        };
-      }
-    }
+    result.oauth = {
+      ok: false,
+      error: "Anthropic OAuth usage HTTP probing is disabled; usage is collected passively from agent runs.",
+      windows: [],
+    };
   }
 
   if (!args.oauthOnly) {

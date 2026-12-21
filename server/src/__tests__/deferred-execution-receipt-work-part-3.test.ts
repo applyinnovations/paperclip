@@ -34,6 +34,11 @@ describe("deferred receipt durable dispatch (part 3)", () => {
     const settings = instanceSettingsService(ctx.db), original = await settings.getExperimental();
     await settings.updateExperimental({ enableAgentChat: true });
     try {
+      // This case steps the fake clock through 61 s of idle deadlines (the
+      // refused input's 30 s grace, then a 31 s reconstruction interval) rather
+      // than waiting them out. Start 30 s behind the database clock so the run
+      // afterwards still sits well inside its 60 s database-clock lease.
+      vi.setSystemTime(Date.now() - 30_000);
       const f = await fixture();
       await ctx.db.update(issues).set({ status: "in_review", conversationAgentId: f.agent.id,
         conversationUserId: f.actorId, conversationState: "waiting" }).where(eq(issues.id, f.issue.id));
@@ -50,12 +55,17 @@ describe("deferred receipt durable dispatch (part 3)", () => {
       await ctx.db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agent.id));
       await ctx.heartbeat.registerDeferredReceiptWork(ctx.coordinator, () => !ctx.drain).ready;
       await ctx.heartbeat.registerRunDispatchWork(ctx.coordinator, () => !ctx.drain).ready;
+      // The paused agent refuses the saved input, which re-arms its 30 s
+      // queued-comment grace: step to each armed deadline.
       await waitForReal(async () => {
-        await Promise.allSettled([...passes]);
+        await Promise.allSettled([...passes]); await immediate();
+        const next = ctx.coordinator.nextWakeAt();
+        if (next !== null) await vi.advanceTimersByTimeAsync(Math.max(1, next - Date.now() + 1));
         expect(ctx.coordinator.nextWakeAt()).toBeNull(); expect(idleWorkSnapshot().active).toBe(0);
       }, { timeout: 40_000 });
       const idleStatements = statements.length;
-      await new Promise(resolve => setTimeout(resolve, 31_000));
+      await vi.advanceTimersByTimeAsync(31_000);
+      await Promise.allSettled([...passes]); await immediate();
       expect(statements).toHaveLength(idleStatements);
       const read = async () => (await ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)))[0];
       expect(await read()).toMatchObject({ status: "deferred_issue_execution", runId: null });

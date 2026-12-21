@@ -6,7 +6,11 @@ import { inspectPluginWorkspaceForFinalization, isPluginWorkspaceFinalizationErr
 import { resolvePluginWorkspaceFinalization, type WorkspaceWorkers } from "../plugin-workspaces.js";
 import { restoreNativeWorkspaceBestEffort } from "./native-workspace-best-effort.js";
 import { nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
-import { withNativeWorkspaceFinalizationOwnership, type NativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
+import {
+  isWorkspaceFinalizationHoldDeadlineError,
+  withNativeWorkspaceFinalizationOwnership,
+  type NativeWorkspaceFinalizationOwnership,
+} from "./native-workspace-finalization-ownership.js";
 import { settleSupersededNativeWorkspaceFinalizations } from "./native-workspace-finalization-supersession.js";
 import { logger } from "../../middleware/logger.js";
 import fs from "node:fs/promises";
@@ -54,6 +58,21 @@ function workspaceSyncFailure(
   };
 }
 
+export function holdDeadlineWorkspaceFinalizationFailure() {
+  return {
+    kind: "failed" as const,
+    operation: {
+      stderrExcerpt: "workspace_lock_lease_lost:hold_deadline",
+      metadata: {
+        workspaceSync: {
+          code: "workspace_sync_out_failed",
+          cause: "workspace_lock_lease_lost:hold_deadline",
+        },
+      },
+    },
+  };
+}
+
 /**
  * Resume the real workspace-finalization action for a result-bearing native
  * run. Durable sandbox-backed runs export and merge the remote workspace;
@@ -65,6 +84,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
   runId: string;
   environmentRuntime?: EnvironmentRuntimeService;
   pluginWorkerManager?: WorkspaceWorkers;
+  maxHoldMs?: number;
 }) {
   const bound = await input.db.select({
     companyId: heartbeatRuns.companyId,
@@ -105,9 +125,12 @@ export async function attemptNativeWorkspaceFinalization(input: {
       logger.warn({ runId: input.runId, error }, "Superseded workspace finalization could not be settled");
     }
   };
-  const owned = await withNativeWorkspaceFinalizationOwnership({
-    db: input.db, companyId: bound.companyId, runId: input.runId,
-  }, async (ownership) => {
+  let owned;
+  try {
+    owned = await withNativeWorkspaceFinalizationOwnership({
+      db: input.db, companyId: bound.companyId, runId: input.runId,
+      ...(input.maxHoldMs !== undefined ? { maxHoldMs: input.maxHoldMs } : {}),
+    }, async (ownership) => {
   // A sweep can be admitted before the live owner publishes a permanent
   // failure or retry delay, then acquire ownership after that owner releases.
   // Recheck admission inside the lock before any copyback or operation receipt.
@@ -232,7 +255,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
         try {
           const saved = await saveRemoteWorkspace({
             db: input.db, workspace, runId: input.runId, lease, target,
-            assertOwned: ownership.assertHeld,
+            signal: ownership.signal, assertOwned: ownership.assertHeld,
           });
           await ownership.assertHeld();
           return { status: "succeeded", exitCode: 0,
@@ -303,7 +326,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
             runId: input.runId,
             assertOwnership: ownership.assertHeld,
             restore: () => resumeNativeWorkspaceSync({
-              db: input.db, runId: input.runId, target, assertOwnership: ownership.assertHeld,
+              db: input.db, runId: input.runId, target, signal: ownership.signal, assertOwnership: ownership.assertHeld,
               onPhase: measureWorkspaceSyncPhase,
             }),
           });
@@ -405,7 +428,13 @@ export async function attemptNativeWorkspaceFinalization(input: {
   });
   await settleSuperseded(ownership, operation);
   return { kind: "completed", operation } as const;
-  });
+    });
+  } catch (error) {
+    if (isWorkspaceFinalizationHoldDeadlineError(error)) {
+      return holdDeadlineWorkspaceFinalizationFailure();
+    }
+    throw error;
+  }
   return owned.acquired ? owned.value : { kind: "waiting", reason: owned.reason } as const;
 }
 

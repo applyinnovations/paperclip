@@ -182,6 +182,7 @@ const {
     registerProviderLimitResumeWork: vi.fn((_coordinator: unknown, _canRun: () => boolean, _prepareChatRetry?: () => unknown) => ({ ready: Promise.resolve() })),
     registerRunDispatchWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve(),
       retries: { reconciliationSnapshot: () => ({ revision: "startup-retries:1", reconciled: true }), stop: vi.fn(async () => {}) } })),
+    registerConcurrencyScheduleWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve() })),
     registerScheduledRetryCancellationWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve() })),
     registerStoppedInstructionCollectionWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve() })),
     registerRetainedNativeSessionCleanupWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve(), stop: vi.fn() })),
@@ -437,6 +438,17 @@ vi.mock("../services/native-runtime/native-safe-replacement.js", () => ({
 vi.mock("../config.js", () => ({
   loadConfig: loadConfigMock,
   loadCloudBootstrapConfig: cloudRuntimeStartupMocks.bootstrap,
+}));
+
+// These tests observe scheduler intervals. The independent audit timer has
+// its own fake-clock coverage in download-audit.test.ts.
+const auditHeartbeat = vi.hoisted(() => {
+  const stop = vi.fn();
+  return { start: vi.fn(() => stop), stop };
+});
+vi.mock("../middleware/download-audit.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../middleware/download-audit.js")>(),
+  startDownloadAuditHeartbeat: auditHeartbeat.start,
 }));
 
 vi.mock("../middleware/logger.js", () => ({
@@ -820,6 +832,15 @@ describe("startServer feedback export wiring", () => {
       release?.();
       vi.unstubAllEnvs();
     }
+  });
+
+  it("owns one audit heartbeat until the HTTP server closes", async () => {
+    await startServer();
+    await settleStartupHousekeeping();
+    expect(auditHeartbeat.start).toHaveBeenCalledTimes(1);
+    expect(auditHeartbeat.stop).not.toHaveBeenCalled();
+    fakeServer.close();
+    expect(auditHeartbeat.stop).toHaveBeenCalledTimes(1);
   });
 
   it("does not create telemetry or the app when saved Cloud configuration fails", async () => {

@@ -336,7 +336,7 @@ it("uses sparse native transfer end-to-end, including replay and unsupported-run
   await recovered.cleanupWorkspaceSnapshot();
 }, 30000);
 
-async function exportFailureFixture(failure: "low_disk" | "full_root" | "full_special" | "digest" | "path" | "symlink") {
+async function exportFailureFixture(failure: "none" | "low_disk" | "full_root" | "full_special" | "digest" | "path" | "symlink") {
   const { prepareSandboxManagedRuntime } = await import("./sandbox-managed-runtime.js");
   const { DatabaseSync } = await import("node:sqlite");
   const f = await fixture();
@@ -408,6 +408,29 @@ async function exportFailureFixture(failure: "low_disk" | "full_root" | "full_sp
   await fs.unlink(path.join(remote, "deleted"));
   return { ...f, remote, outside, prepared, prepare, metrics, counts };
 }
+
+it.each([false, true])("filters regenerable directories inbound and during sparse restore (all=%s)", async all => {
+  const f = await exportFailureFixture("none");
+  await f.prepared.cleanupWorkspaceSnapshot();
+  await fs.rm(f.remote, { recursive: true });
+  const names = ["provider-assets", "target", "storybook-static", "dist-runtime", "ui-dist", "__pycache__",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", ".vite", ".nuxt", ".parcel-cache", ".svelte-kit", ".pnpm-store"];
+  for (const name of names) {
+    await fs.mkdir(path.join(f.root, name));
+    await fs.writeFile(path.join(f.root, name, "in"), "host");
+  }
+  const runtime = await f.prepare(all ? { workspaceFileMode: "all" } : {});
+  for (const name of names) {
+    expect(await fs.readdir(path.join(f.remote, name)).catch(() => [])).toEqual(all ? ["in"] : []);
+    await fs.mkdir(path.join(f.remote, "nested", name), { recursive: true });
+    await fs.writeFile(path.join(f.remote, "nested", name, "out"), "x");
+  }
+  await runtime.restoreWorkspace();
+  expect(f.metrics).toMatchObject([{ mode: "sparse", payloadBytes: all ? names.length : 0 }]);
+  for (const name of names) {
+    expect(await fs.readdir(path.join(f.root, "nested", name)).catch(() => [])).toEqual(all ? ["out"] : []);
+  }
+});
 
 it.each([false, true])("falls back once to a full tiny export below the sparse disk reserve (recovery=%s)", async recovery => {
   const f = await exportFailureFixture("low_disk");

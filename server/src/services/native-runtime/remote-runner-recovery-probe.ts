@@ -30,6 +30,7 @@ export function remoteRunnerPluginStall(cap = Number.POSITIVE_INFINITY): RemoteR
 export async function readRemoteRunnerRecoveryProbe(input: {
   runner: CommandManagedRuntimeRunner;
   request: Parameters<CommandManagedRuntimeRunner["execute"]>[0];
+  longPoll?: { args: string[]; timeoutMs: number };
   stage: RemoteRunnerRecoveryDiagnostic["stage"];
   deadline: number;
   readOnly: boolean;
@@ -47,9 +48,12 @@ export async function readRemoteRunnerRecoveryProbe(input: {
     const remaining = deadline() - Date.now();
     if (!Number.isFinite(remaining) || remaining <= 0) break;
     try {
+      // A short retry must still be able to prove liveness before the deadline.
+      const poll = input.longPoll && remaining >= input.longPoll.timeoutMs ? input.longPoll : undefined;
       const result = await input.runner.execute({
         ...input.request,
         timeoutMs: Math.min(attemptCapMs, remaining),
+        ...poll,
       });
       if (!result.timedOut) return result;
       lastError = new RemoteRunnerRecoveryError({ stage: input.stage, reason: "probe_timeout" });

@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { agents, approvals, heartbeatRuns } from "@paperclipai/db";
 import type { SidebarBadges } from "@paperclipai/shared";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
+import { listPendingExecutionStageApprovalIssueIds } from "./execution-stage-approvals.js";
 import { getHeartbeatRunReadDecisions } from "./heartbeat-run-privacy.js";
 
 const ACTIONABLE_APPROVAL_STATUSES = ["pending", "revision_requested"];
@@ -114,22 +115,31 @@ export function sidebarBadgeService(db: Db) {
         dismissals?: ReadonlyMap<string, number>;
         joinRequests?: Array<{ id: string; updatedAt: Date | string | null; createdAt: Date | string }>;
         unreadTouchedIssues?: number;
+        /** Unread Mine issues; those already counted in `approvals` are dropped. */
+        unreadIssueIds?: readonly string[];
         approvalReadCondition?: SQL<boolean>;
+        issueReadCondition?: SQL<boolean>;
         actor?: AuthorizationActor;
         verifiedCompanyScopeReadId?: string;
+        recordTiming?: (phase: "approvals" | "runs", duration: number) => void;
         promises?: {
           dismissals?: Promise<ReadonlyMap<string, number>>;
           joinRequests?: Promise<Array<{ id: string; updatedAt: Date | string | null; createdAt: Date | string }>>;
           unreadTouchedIssues?: Promise<number>;
+          unreadIssueIds?: Promise<readonly string[] | undefined>;
           approvalReadCondition?: Promise<SQL<boolean>>;
+          issueReadCondition?: Promise<SQL<boolean> | undefined>;
         };
       },
     ): Promise<SidebarBadges> => {
       const dismissalsPromise = extra?.promises?.dismissals ?? Promise.resolve(extra?.dismissals ?? new Map<string, number>());
       const approvalReadConditionPromise = extra?.promises?.approvalReadCondition ?? Promise.resolve(extra?.approvalReadCondition);
+      const issueReadConditionPromise = extra?.promises?.issueReadCondition ?? Promise.resolve(extra?.issueReadCondition);
       const joinRequestsInputPromise = extra?.promises?.joinRequests ?? Promise.resolve(extra?.joinRequests ?? []);
       const unreadTouchedIssuesPromise = extra?.promises?.unreadTouchedIssues ?? Promise.resolve(extra?.unreadTouchedIssues ?? 0);
+      const unreadIssueIdsPromise = extra?.promises?.unreadIssueIds ?? Promise.resolve(extra?.unreadIssueIds);
 
+      const approvalsStart = performance.now();
       const approvalRowsPromise = approvalReadConditionPromise.then((approvalReadCondition) =>
         db
           .select({ id: approvals.id, updatedAt: approvals.updatedAt })
@@ -142,20 +152,29 @@ export function sidebarBadgeService(db: Db) {
             ),
           ),
       );
+      // Pending execution-stage reviews are approvals too (app-1796).
+      const executionStageApprovalIssueIdsPromise = Promise.all([issueReadConditionPromise, dismissalsPromise])
+        .then(([readCondition, dismissals]) => listPendingExecutionStageApprovalIssueIds(db, companyId, { readCondition, dismissals }));
+      const approvalsPromise = Promise.all([approvalRowsPromise, executionStageApprovalIssueIdsPromise]).then((result) => {
+        extra?.recordTiming?.("approvals", performance.now() - approvalsStart);
+        return result;
+      });
 
+      const runsStart = performance.now();
       const candidatesPromise = loadFailureCandidates(db, companyId, extra?.currentUserId);
 
-      const [approvalRows, candidates, dismissals, joinRequestRows, unreadTouchedIssues] = await Promise.all([
-        approvalRowsPromise,
+      const [[approvalRows, executionStageApprovalIssueIds], candidates, dismissals, joinRequestRows, unreadTouchedIssueCount, unreadIssueIdsInput] = await Promise.all([
+        approvalsPromise,
         candidatesPromise,
         dismissalsPromise,
         joinRequestsInputPromise,
         unreadTouchedIssuesPromise,
+        unreadIssueIdsPromise,
       ]);
 
       const actionableApprovals = approvalRows.filter(
         (row) => !isSidebarBadgeItemDismissed(dismissals, `approval:${row.id}`, row.updatedAt),
-      ).length;
+      ).length + executionStageApprovalIssueIds.length;
 
       const failures = candidates.filter(
         (row) => !isSidebarBadgeItemDismissed(dismissals, `run:${row.id}`, row.createdAt),
@@ -176,14 +195,21 @@ export function sidebarBadgeService(db: Db) {
               )
             ).filter(Boolean).length
             : failures.length;
+      extra?.recordTiming?.("runs", performance.now() - runsStart);
 
       const joinRequests = countUndismissedSidebarJoinRequests(joinRequestRows, dismissals);
+
+      // A pending approval is one inbox item, not also an unread issue.
+      const approvalIssueIds = new Set(executionStageApprovalIssueIds);
+      const unreadIssueIds = unreadIssueIdsInput?.filter((id) => !approvalIssueIds.has(id)).sort();
+      const unreadTouchedIssues = unreadIssueIds?.length ?? unreadTouchedIssueCount;
 
       return {
         inbox: actionableApprovals + failedRuns + joinRequests + unreadTouchedIssues,
         approvals: actionableApprovals,
         failedRuns,
         joinRequests,
+        ...(unreadIssueIds ? { unreadIssueIds } : {}),
       };
     },
   };

@@ -2,15 +2,17 @@ import { randomUUID } from "node:crypto";
 import { contextCompactionService } from "../context-compaction.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
 import type { Db } from "@paperclipai/db";
-import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
+import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, chatActions, chatCompletionDeliveries, chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals, chatMessageLinks, chatPublications, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns, toolApplications, toolConnections } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createFreshIssueRunStore, createPostgresWakeQueueAdapter, createWakeAdmissionWriter } from "../../modules/wake-queue/adapters/postgres.js";
 import { createReleaseIssueExecution } from "../../modules/wake-queue/application/use-cases.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./run-admission.js";
 import { createHeartbeatQueue, DEFERRED_WAKE_CONTEXT_KEY, notifyOtherAgentsQueuedOnSettledIssue, shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake, type HeartbeatQueueDependencies } from "./queue.js";
+import { AgentRunSlotsFull, assertAgentRunSlotFree } from "./run-slot-admission.js";
+import { withNativeWorkspaceFinalizationOwnership } from "../native-runtime/native-workspace-finalization-ownership.js";
 import { createWakeQueue } from "../../modules/wake-queue/index.js";
 import { enrichWakeContextSnapshot, mergeCoalescedContextSnapshot } from "./run-preparation.js";
 import { withQueuedCommentIdsInWakePayload, withQueuedCommentIdsInRunContext } from "../issue-queued-comment-queue.js";
@@ -19,9 +21,12 @@ import { chatCompletionDeliveryService, recordChatCompletion, recordChatHandoff 
 import { createDurableChatWakeupRequest } from "../durable-chat-wakeup.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { createHeartbeatRunControl } from "./run-control.js";
+import { logger } from "../../middleware/logger.js";
 import { callbacks as runControlCallbacks } from "./__tests__/run-control-fixtures.js";
 
 import { createHeartbeatQueueTestDependencies as callbacks } from "../../__tests__/helpers/heartbeat-queue.js";
+import { listIssueDependencyReadinessMap } from "../issues.js";
+import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE, readChatControlRecoveryStop } from "../chat-control-recovery-stop.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
 
 function guardedDatabase() {
@@ -134,8 +139,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     db = createDb(external ?? database!.connectionString, { maxConnections: 4 });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterAll(async () => {
-    await db?.$client.end();
-    await database?.cleanup();
+    await closeTestDatabase(db, database);
   });
   beforeEach(async () => {
     await db.execute(sql`truncate table companies restart identity cascade`);
@@ -1540,6 +1544,40 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.setRunStatusFromLive).not.toHaveBeenCalled();
   });
 
+  it("still executes runs claimed earlier when a later claim hits a transient DB error", async () => {
+    const { company, agent: baseAgent, run } = await fixture("queued");
+    // Issue-less runs keep getAgent out of the post-commit execution-lock stamp,
+    // so the only lookup after the first run commits is the second claim's.
+    const [first] = await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user", contextSnapshot: {} })
+      .where(eq(heartbeatRuns.id, run.id)).returning();
+    const [agent] = await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 2 } } })
+      .where(eq(agents.id, baseAgent.id)).returning();
+    const [second] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, status: "queued",
+      invocationSource: "on_demand", responsibleUserId: "queue-test-user", createdAt: new Date(first.createdAt.getTime() + 1000), contextSnapshot: {} }).returning();
+    // Drizzle wraps the driver error, so the SQLSTATE is only on `cause.code`.
+    const serializationFailure = Object.assign(new Error("Failed query: update heartbeat_runs"), {
+      cause: Object.assign(new Error("could not serialize access due to concurrent update"), { code: "40001" }),
+    });
+    const deps = callbacks(db);
+    // Fail only once the first run is claimed, i.e. while claiming the second.
+    deps.getAgent.mockImplementation(async () => {
+      const [row] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, first.id));
+      if (row?.status === "running") throw serializationFailure;
+      return agent;
+    });
+    const logged = vi.spyOn(logger, "error");
+    try {
+      await expect(createHeartbeatQueue(db, deps).startNextQueuedRunForAgent(agent.id)).rejects.toBe(serializationFailure);
+      expect(logged).toHaveBeenCalledWith(expect.objectContaining({ runId: second.id, causeCode: "40001" }), expect.any(String));
+    } finally {
+      logged.mockRestore();
+    }
+    expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(first.id);
+    const rows = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
+      .where(inArray(heartbeatRuns.id, [first.id, second.id]));
+    expect(Object.fromEntries(rows.map(row => [row.id, row.status]))).toEqual({ [first.id]: "running", [second.id]: "queued" });
+  });
+
   it("admits the same queued input after the external connection is repaired", async () => {
     const { run, agent } = await fixture("queued");
     await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user" }).where(eq(heartbeatRuns.id, run.id));
@@ -1611,6 +1649,46 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.executeRun).not.toHaveBeenCalled();
   });
 
+  it.each(["wakeup_claimed", "execution_lock_stamp"] as const)("dispatches a run whose claim committed when the %s step then fails", async (step) => {
+    const { run, agent, issue } = await fixture("queued");
+    await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user" }).where(eq(heartbeatRuns.id, run.id));
+    // Drizzle wraps the driver error, so the SQLSTATE is only on `cause.code`.
+    const serializationFailure = Object.assign(new Error("Failed query: update"), {
+      cause: Object.assign(new Error("could not serialize access due to concurrent update"), { code: "40001" }),
+    });
+    const deps = callbacks(db);
+    const runIsRunning = async () =>
+      (await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]?.status === "running";
+    if (step === "wakeup_claimed") {
+      deps.getAgent.mockResolvedValue(agent);
+      deps.setWakeupStatus.mockImplementation(async (_id, status) => {
+        if (status === "claimed") throw serializationFailure;
+      });
+    } else {
+      // The claim reads the agent before it commits; only the lookup for the
+      // post-commit execution-lock stamp sees the run already running.
+      deps.getAgent.mockImplementation(async () => {
+        if (await runIsRunning()) throw serializationFailure;
+        return agent;
+      });
+    }
+    const logged = vi.spyOn(logger, "error");
+    try {
+      expect(await createHeartbeatQueue(db, deps).startNextQueuedRunForAgent(agent.id))
+        .toEqual([expect.objectContaining({ id: run.id, status: "running" })]);
+      expect(logged).toHaveBeenCalledWith(
+        expect.objectContaining({ step, runId: run.id, agentId: agent.id, causeCode: "40001" }),
+        expect.any(String),
+      );
+    } finally {
+      logged.mockRestore();
+    }
+    expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(run.id);
+    expect(await runIsRunning()).toBe(true);
+    // The issue lock bound in the claim transaction still names the run that executes.
+    expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0].executionRunId).toBe(run.id);
+  });
+
   it("rechecks the connection hold when Stop races the queue scan", async () => {
     const { run, agent } = await fixture("queued");
     const deps = { ...callbacks(db), canStartNewExternalBotWork: vi.fn(async () => false) };
@@ -1665,6 +1743,656 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(cancelled, { suppressImmediateRecovery: true });
     expect(deps.treeControlSvc.getActivePauseHoldGate).not.toHaveBeenCalled();
     expect(deps.executeRun).not.toHaveBeenCalled();
+  });
+
+  it("releases the agent concurrency slot when a running run enters operator_required recovery while fencing the held issue", async () => {
+    const { company, agent: baseAgent, issue: heldIssue, run: heldRun } = await fixture("running");
+    const [agent] = await db.update(agents).set({
+      adapterType: "paperclip_runner",
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+    }).where(eq(agents.id, baseAgent.id)).returning();
+
+    const abandonedOwner = {
+      token: randomUUID(),
+      hostname: "other-k8s-pod",
+      pid: 4242,
+      processStartedAt: new Date(Date.now() - 60_000).toISOString(),
+    };
+    await db.update(heartbeatRuns).set({
+      runtimeMode: "native",
+      nativeIssueId: heldIssue.id,
+      issueId: heldIssue.id,
+      runnerProfileJson: { nativeWorkspaceFinalizationOwner: abandonedOwner },
+    }).where(eq(heartbeatRuns.id, heldRun.id));
+    await db.update(issues).set({
+      executionRunId: heldRun.id,
+      checkoutRunId: heldRun.id,
+    }).where(eq(issues.id, heldIssue.id));
+
+    // Queue a duplicate run on the held issue and an unrelated run on a second issue.
+    const [duplicateWake] = await db.insert(agentWakeupRequests).values({
+      companyId: company.id, agentId: agent.id, source: "assignment", reason: "issue_commented", status: "queued",
+    }).returning();
+    const [duplicateHeldRun] = await db.insert(heartbeatRuns).values({
+      companyId: company.id, agentId: agent.id, status: "queued", invocationSource: "assignment",
+      wakeupRequestId: duplicateWake.id, responsibleUserId: "queue-test-user",
+      issueId: heldIssue.id, contextSnapshot: { issueId: heldIssue.id, wakeReason: "issue_commented" },
+      createdAt: new Date(Date.now() - 2_000),
+    }).returning();
+
+    const [unrelatedIssue] = await db.insert(issues).values({
+      companyId: company.id, title: "Unrelated queued issue", status: "todo", assigneeAgentId: agent.id,
+    }).returning();
+    const [unrelatedWake] = await db.insert(agentWakeupRequests).values({
+      companyId: company.id, agentId: agent.id, source: "assignment", reason: "issue_assigned", status: "queued",
+    }).returning();
+    const [unrelatedRun] = await db.insert(heartbeatRuns).values({
+      companyId: company.id, agentId: agent.id, status: "queued", invocationSource: "assignment",
+      wakeupRequestId: unrelatedWake.id, responsibleUserId: "queue-test-user",
+      issueId: unrelatedIssue.id, contextSnapshot: { issueId: unrelatedIssue.id, wakeReason: "issue_assigned" },
+      createdAt: new Date(Date.now() - 1_000),
+    }).returning();
+
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(agent);
+    const queue = createHeartbeatQueue(db, deps);
+
+    // Before entering operator_required recovery, the single concurrency slot is full.
+    expect(await queue.countRunningRunsForAgent(agent.id)).toBe(1);
+    await expect(assertAgentRunSlotFree(db, unrelatedRun)).rejects.toBeInstanceOf(AgentRunSlotsFull);
+    expect(await queue.startNextQueuedRunForAgent(agent.id)).toEqual([]);
+
+    // Entering operator_required emits queuedRunDispatch and frees the agent slot immediately.
+    let dispatchNotifications = 0;
+    const stop = subscribeDeliveryWork(db, DELIVERY_QUEUES.queuedRunDispatch, () => {
+      dispatchNotifications += 1;
+    });
+    try {
+      expect(await withNativeWorkspaceFinalizationOwnership(
+        { db, companyId: company.id, runId: heldRun.id },
+        async () => "unexpected",
+      )).toEqual({ acquired: false, reason: "owner_unverified" });
+      await vi.waitFor(() => expect(dispatchNotifications).toBeGreaterThanOrEqual(1));
+    } finally {
+      stop();
+    }
+
+    expect(await queue.countRunningRunsForAgent(agent.id)).toBe(0);
+    await expect(assertAgentRunSlotFree(db, unrelatedRun)).resolves.toBeUndefined();
+
+    // Unrelated queued work claims and starts; the held issue stays fenced against duplicate runs.
+    const claimed = await queue.startNextQueuedRunForAgent(agent.id);
+    expect(claimed.map(run => run.id)).toEqual([unrelatedRun.id]);
+    expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(unrelatedRun.id);
+
+    const [reloadedHeldRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, heldRun.id));
+    const [reloadedDuplicateRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, duplicateHeldRun.id));
+    const [reloadedUnrelatedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, unrelatedRun.id));
+    const [reloadedHeldIssue] = await db.select().from(issues).where(eq(issues.id, heldIssue.id));
+    const activeActions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, heldIssue.id));
+
+    expect(reloadedHeldRun.status).toBe("running");
+    expect(reloadedDuplicateRun.status).toBe("queued");
+    expect(reloadedUnrelatedRun.status).toBe("running");
+    expect(reloadedHeldIssue.executionRunId).toBe(heldRun.id);
+    expect(reloadedHeldIssue.checkoutRunId).toBe(heldRun.id);
+    expect(activeActions).toEqual([
+      expect.objectContaining({
+        cause: "native_workspace_finalization_owner_unverified",
+        status: "active",
+        resolvedAt: null,
+        evidence: expect.objectContaining({
+          runId: heldRun.id,
+          workspaceOwnerRecovery: { state: "operator_required" },
+        }),
+      }),
+    ]);
+
+    // Even if the unrelated run finishes, the held issue itself still blocks a duplicate run.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, unrelatedRun.id));
+    expect(await queue.startNextQueuedRunForAgent(agent.id)).toEqual([]);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, duplicateHeldRun.id)))[0].status).toBe("queued");
+  });
+
+  it("short-circuits chat-control recovery stop on non-chat issues with >64 consecutive continuations so claimQueuedRun claims cleanly", async () => {
+    const [company] = await db.insert(companies).values({ name: "Non-chat depth scope", issuePrefix: "NC" }).returning();
+    const [agent] = await db.insert(agents).values({
+      companyId: company.id, name: "Verifier", status: "idle", adapterType: "process",
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+    }).returning();
+    const [issue] = await db.insert(issues).values({
+      companyId: company.id, title: "Long-lived non-chat verification issue", status: "in_progress", assigneeAgentId: agent.id,
+    }).returning();
+
+    const baseTime = Date.now() - 120_000;
+    const totalRuns = 70;
+    let previousRunId: string | null = null;
+    let tipRun!: typeof heartbeatRuns.$inferSelect;
+    for (let i = 0; i < totalRuns; i++) {
+      const isTip = i === totalRuns - 1;
+      const runId = randomUUID();
+      const wakeId = randomUUID();
+      const at = new Date(baseTime + i * 1_000);
+      await db.insert(agentWakeupRequests).values({
+        id: wakeId,
+        companyId: company.id,
+        agentId: agent.id,
+        source: "automation",
+        triggerDetail: "system",
+        reason: "issue_continuation_needed",
+        requestedByActorType: "system",
+        requestedByActorId: null,
+        status: isTip ? "queued" : "completed",
+        runId,
+        payload: { issueId: issue.id },
+        createdAt: at,
+        requestedAt: at,
+      });
+      const [insertedRun] = await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId: company.id,
+        agentId: agent.id,
+        invocationSource: "automation",
+        triggerDetail: "system",
+        status: isTip ? "queued" : "succeeded",
+        wakeupRequestId: wakeId,
+        retryOfRunId: isTip ? null : previousRunId,
+        responsibleUserId: "queue-test-user",
+        issueId: issue.id,
+        contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: "issue_continuation_needed" },
+        createdAt: at,
+        ...(isTip ? {} : { finishedAt: at }),
+      }).returning();
+      previousRunId = runId;
+      if (isTip) tipRun = insertedRun!;
+    }
+
+    expect(
+      await readChatControlRecoveryStop(db, {
+        companyId: company.id,
+        issueId: issue.id,
+        agentId: agent.id,
+        sourceRunId: tipRun.id,
+      }),
+    ).toEqual({ kind: "clear" });
+
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(agent);
+    const queue = createHeartbeatQueue(db, deps);
+    const claimed = await queue.claimQueuedRun(tipRun);
+    expect(claimed).toMatchObject({ id: tipRun.id, status: "running" });
+  });
+
+  it("still stops chat-linked issues with a committed conversation close and logs a structured warning when an unresolved chat-linked claim is deferred", async () => {
+    const [company] = await db.insert(companies).values({ name: "Chat close scope", issuePrefix: "CC" }).returning();
+    const [agent] = await db.insert(agents).values({
+      companyId: company.id, name: "Chat Agent", status: "idle", adapterType: "process",
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+    }).returning();
+    const [issue] = await db.insert(issues).values({
+      companyId: company.id, title: "Chat-linked issue", status: "in_progress", assigneeAgentId: agent.id,
+    }).returning();
+
+    const applicationId = randomUUID();
+    const connectionId = randomUUID();
+    const endpointId = randomUUID();
+    const principalId = randomUUID();
+    const sourceDeliveryId = randomUUID();
+    const controlDeliveryId = randomUUID();
+    const sourceCommentId = randomUUID();
+    const publicationId = randomUUID();
+    const sourceWakeId = randomUUID();
+    const sourceRunId = randomUUID();
+    const sourceAt = new Date("2026-03-19T00:00:00.000Z");
+    const closedAt = new Date("2026-03-19T00:06:00.000Z");
+
+    await db.insert(toolApplications).values({
+      id: applicationId,
+      companyId: company.id,
+      applicationKey: `chat:slack:${endpointId}`,
+      name: `Slack ${endpointId}`,
+      type: "chat",
+      status: "active",
+    });
+    await db.insert(toolConnections).values({
+      id: connectionId,
+      companyId: company.id,
+      applicationId,
+      name: "Slack channel",
+      uid: `chat-slack-${endpointId}`,
+      connectionPurpose: "channel",
+      transport: "chat_sdk",
+      status: "active",
+      enabled: true,
+    });
+    await db.insert(chatEndpoints).values({
+      id: endpointId,
+      companyId: company.id,
+      connectionId,
+      provider: "slack",
+      publicId: randomUUID(),
+      assignedAgentId: agent.id,
+      status: "active",
+    });
+    const [conversation] = await db.insert(chatConversations).values({
+      companyId: company.id,
+      endpointId,
+      issueId: issue.id,
+      externalConversationId: `slack-conversation-${issue.id}`,
+      externalThreadId: `slack:CCHATWAIT:${randomUUID()}`,
+      externalLabel: "Slack thread",
+      state: "completed",
+    }).returning();
+    await db.insert(chatExternalPrincipals).values({
+      id: principalId,
+      companyId: company.id,
+      provider: "slack",
+      providerAccountId: "test-workspace",
+      externalId: randomUUID(),
+    });
+    await db.insert(issueComments).values({
+      id: sourceCommentId,
+      companyId: company.id,
+      issueId: issue.id,
+      authorUserId: "responsible-user",
+      body: "Start work from chat.",
+      createdAt: sourceAt,
+      updatedAt: sourceAt,
+    });
+    await db.insert(chatDeliveries).values([
+      {
+        id: sourceDeliveryId,
+        companyId: company.id,
+        endpointId,
+        conversationId: conversation!.id,
+        principalId,
+        providerEventId: "source-event",
+        deduplicationKey: "source-event",
+        eventKind: "message",
+        normalizedEvent: {
+          provider: "slack",
+          message: { id: "source-event", text: "Start work from chat." },
+        },
+        state: "processed",
+        receivedAt: sourceAt,
+        processedAt: sourceAt,
+        createdAt: sourceAt,
+        updatedAt: sourceAt,
+      },
+      {
+        id: controlDeliveryId,
+        companyId: company.id,
+        endpointId,
+        conversationId: conversation!.id,
+        principalId,
+        providerEventId: "control-event",
+        deduplicationKey: "control-event",
+        eventKind: "message",
+        normalizedEvent: {
+          providerEventId: "control-event",
+          kind: "message",
+          conversation: {
+            externalConversationId: conversation!.externalConversationId,
+            externalThreadId: conversation!.externalThreadId,
+          },
+          message: { providerMessageId: "control-event", text: "/close" },
+        },
+        state: "processed",
+        receivedAt: closedAt,
+        processedAt: closedAt,
+        createdAt: closedAt,
+        updatedAt: closedAt,
+      },
+    ]);
+    await db.insert(agentWakeupRequests).values({
+      id: sourceWakeId,
+      companyId: company.id,
+      agentId: agent.id,
+      source: "assignment",
+      triggerDetail: "system",
+      reason: "chat_message",
+      status: "claimed",
+      runId: sourceRunId,
+      payload: { issueId: issue.id, commentId: sourceCommentId },
+      requestedByActorType: "user",
+      requestedByActorId: "responsible-user",
+      createdAt: sourceAt,
+      requestedAt: sourceAt,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: sourceRunId,
+      companyId: company.id,
+      agentId: agent.id,
+      invocationSource: "assignment",
+      triggerDetail: "system",
+      status: "succeeded",
+      wakeupRequestId: sourceWakeId,
+      issueId: issue.id,
+      contextSnapshot: { issueId: issue.id, taskId: issue.id, source: "chat:slack", commentId: sourceCommentId },
+      createdAt: sourceAt,
+      finishedAt: sourceAt,
+    });
+    await db.insert(chatActions).values([
+      {
+        id: sourceWakeId,
+        companyId: company.id,
+        endpointId,
+        conversationId: conversation!.id,
+        deliveryId: sourceDeliveryId,
+        principalId,
+        kind: "inbound_wakeup",
+        providerActionId: `inbound_wakeup:${sourceDeliveryId}`,
+        status: "processed",
+        payload: {
+          version: 1,
+          issueId: issue.id,
+          agentId: agent.id,
+          commentId: sourceCommentId,
+          sessionGeneration: 1,
+          requestedByActorType: "user",
+          requestedByActorId: "responsible-user",
+        },
+        createdAt: sourceAt,
+        updatedAt: sourceAt,
+      },
+      {
+        companyId: company.id,
+        endpointId,
+        conversationId: conversation!.id,
+        principalId,
+        kind: "task_control_authorization",
+        providerActionId: `task-control-authorization:${publicationId}`,
+        status: "processed",
+        payload: { publicationId },
+        result: { code: "task_control_authorized_and_sent" },
+        createdAt: closedAt,
+        updatedAt: closedAt,
+      },
+    ]);
+    await db.insert(chatPublications).values({
+      id: publicationId,
+      companyId: company.id,
+      endpointId,
+      conversationId: conversation!.id,
+      issueId: issue.id,
+      idempotencyKey: `control:close:${controlDeliveryId}`,
+      payload: { text: "Conversation closed." },
+      state: "published",
+      providerMessageId: "confirmed-close-receipt",
+      attempts: 1,
+      publishedAt: closedAt,
+      createdAt: closedAt,
+      updatedAt: closedAt,
+    });
+    await db.insert(chatMessageLinks).values([
+      {
+        companyId: company.id,
+        endpointId,
+        conversationId: conversation!.id,
+        deliveryId: sourceDeliveryId,
+        commentId: sourceCommentId,
+        providerMessageId: "source-event",
+        direction: "inbound",
+        createdAt: sourceAt,
+      },
+      {
+        companyId: company.id,
+        endpointId,
+        conversationId: conversation!.id,
+        publicationId,
+        providerMessageId: "confirmed-close-receipt",
+        direction: "outbound",
+        createdAt: closedAt,
+      },
+    ]);
+
+    expect(
+      await readChatControlRecoveryStop(db, {
+        companyId: company.id,
+        issueId: issue.id,
+        agentId: agent.id,
+        sourceRunId,
+      }),
+    ).toEqual({
+      kind: "stopped",
+      conversationId: conversation!.id,
+      publicationId,
+      sourceRunId,
+    });
+
+    // Unresolved chat-linked claim stays queued (non-terminal) and emits a structured warning log.
+    const unresolvedWakeId = randomUUID();
+    const unresolvedRunId = randomUUID();
+    await db.insert(agentWakeupRequests).values({
+      id: unresolvedWakeId,
+      companyId: company.id,
+      agentId: agent.id,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_continuation_needed",
+      requestedByActorType: "system",
+      requestedByActorId: null,
+      status: "queued",
+      runId: unresolvedRunId,
+      payload: { issueId: issue.id },
+    });
+    const [unresolvedRun] = await db.insert(heartbeatRuns).values({
+      id: unresolvedRunId,
+      companyId: company.id,
+      agentId: agent.id,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      status: "queued",
+      wakeupRequestId: unresolvedWakeId,
+      retryOfRunId: unresolvedRunId,
+      responsibleUserId: "queue-test-user",
+      issueId: issue.id,
+      contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: "issue_continuation_needed" },
+    }).returning();
+
+    const warnSpy = vi.spyOn(logger, "warn");
+    try {
+      const deps = callbacks(db);
+      deps.getAgent.mockResolvedValue(agent);
+      const queue = createHeartbeatQueue(db, deps);
+      expect(await queue.claimQueuedRun(unresolvedRun!)).toBeNull();
+      expect(
+        (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, unresolvedRunId)))[0],
+      ).toMatchObject({ status: "queued", startedAt: null });
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          runId: unresolvedRunId,
+          agentId: agent.id,
+          companyId: company.id,
+          issueId: issue.id,
+          reason: CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
+        }),
+        expect.stringContaining("chat-control recovery proof is unresolved"),
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  async function twoSlotQueueFixture() {
+    const [company] = await db.insert(companies).values({ name: "Unblocker Queue", issuePrefix: "UQ" }).returning();
+    const [agent] = await db.insert(agents).values({
+      companyId: company.id,
+      name: "Engineer",
+      role: "engineer",
+      status: "running",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 2 } },
+    }).returning();
+    const runningRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
+    for (let slot = 0; slot < 2; slot += 1) {
+      const [slotIssue] = await db.insert(issues).values({
+        companyId: company.id,
+        title: `Active slot ${slot}`,
+        status: "in_progress",
+        priority: "high",
+        assigneeAgentId: agent.id,
+      }).returning();
+      const [slotRun] = await db.insert(heartbeatRuns).values({
+        companyId: company.id,
+        agentId: agent.id,
+        status: "running",
+        invocationSource: "assignment",
+        responsibleUserId: "queue-test-user",
+        issueId: slotIssue.id,
+        startedAt: new Date(Date.now() - (60 - slot) * 60_000),
+        createdAt: new Date(Date.now() - (60 - slot) * 60_000),
+        contextSnapshot: { issueId: slotIssue.id, wakeReason: "issue_assigned" },
+      }).returning();
+      runningRuns.push(slotRun);
+    }
+    const queueIssueRun = async (input: {
+      title: string;
+      status?: "todo" | "in_progress" | "blocked";
+      priority?: "critical" | "high" | "medium" | "low";
+      createdMsAgo: number;
+    }) => {
+      const [issue] = await db.insert(issues).values({
+        companyId: company.id,
+        title: input.title,
+        status: input.status ?? "todo",
+        priority: input.priority ?? "high",
+        assigneeAgentId: agent.id,
+      }).returning();
+      const [wake] = await db.insert(agentWakeupRequests).values({
+        companyId: company.id,
+        agentId: agent.id,
+        source: "assignment",
+        reason: "issue_assigned",
+        status: "queued",
+      }).returning();
+      const [run] = await db.insert(heartbeatRuns).values({
+        companyId: company.id,
+        agentId: agent.id,
+        status: "queued",
+        invocationSource: "assignment",
+        wakeupRequestId: wake.id,
+        responsibleUserId: "queue-test-user",
+        issueId: issue.id,
+        createdAt: new Date(Date.now() - input.createdMsAgo),
+        contextSnapshot: { issueId: issue.id, wakeReason: "issue_assigned" },
+      }).returning();
+      return { issue, run };
+    };
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(agent);
+    deps.issuesSvc.listDependencyReadiness.mockImplementation((companyId, issueIds) =>
+      listIssueDependencyReadinessMap(db, companyId, issueIds));
+    const queue = createHeartbeatQueue(db, deps);
+    const freeOneSlot = async () => {
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, runningRuns[0]!.id));
+    };
+    return { company, agent, deps, queue, queueIssueRun, freeOneSlot };
+  }
+
+  it("starts a newer unblocker ahead of an older normal run when one of two slots frees and records queuePriorityReason", async () => {
+    const f = await twoSlotQueueFixture();
+    const olderNormal = await f.queueIssueRun({ title: "Older in-progress normal task", status: "in_progress", priority: "high", createdMsAgo: 30_000 });
+    const newerUnblocker = await f.queueIssueRun({ title: "Newer unblocker task", status: "todo", priority: "high", createdMsAgo: 5_000 });
+    const [blockedDependent] = await db.insert(issues).values({
+      companyId: f.company.id,
+      title: "Waiting on unblocker",
+      status: "blocked",
+      priority: "medium",
+    }).returning();
+    await db.insert(issueRelations).values({
+      companyId: f.company.id,
+      issueId: newerUnblocker.issue.id,
+      relatedIssueId: blockedDependent.id,
+      type: "blocks",
+    });
+
+    // Both slots are still busy, so nothing starts yet.
+    expect(await f.queue.startNextQueuedRunForAgent(f.agent.id)).toEqual([]);
+
+    await f.freeOneSlot();
+    const infoSpy = vi.spyOn(logger, "info");
+    try {
+      const claimed = await f.queue.startNextQueuedRunForAgent(f.agent.id);
+      expect(claimed.map(run => run.id)).toEqual([newerUnblocker.run.id]);
+      expect(claimed[0]!.contextSnapshot).toMatchObject({ queuePriorityReason: "unblocker" });
+      expect(infoSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          runId: newerUnblocker.run.id,
+          issueId: newerUnblocker.issue.id,
+          queuePriorityReason: "unblocker",
+        }),
+        expect.stringContaining("unblocker"),
+      );
+    } finally {
+      infoSpy.mockRestore();
+    }
+
+    expect(f.deps.executeRun).toHaveBeenCalledExactlyOnceWith(newerUnblocker.run.id);
+    const [persistedUnblocker] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, newerUnblocker.run.id));
+    expect(persistedUnblocker!.contextSnapshot).toMatchObject({ queuePriorityReason: "unblocker" });
+    const [persistedNormal] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, olderNormal.run.id));
+    expect(persistedNormal!.status).toBe("queued");
+  });
+
+  it("fills a freed slot with normal work when no unblocker is queued so no slot sits idle", async () => {
+    const f = await twoSlotQueueFixture();
+    const olderNormal = await f.queueIssueRun({ title: "Older normal task", status: "todo", priority: "medium", createdMsAgo: 20_000 });
+    const newerNormal = await f.queueIssueRun({ title: "Newer normal task", status: "todo", priority: "medium", createdMsAgo: 5_000 });
+
+    await f.freeOneSlot();
+    const claimed = await f.queue.startNextQueuedRunForAgent(f.agent.id);
+    expect(claimed.map(run => run.id)).toEqual([olderNormal.run.id]);
+    expect(claimed[0]!.contextSnapshot).not.toHaveProperty("queuePriorityReason");
+    expect(f.deps.executeRun).toHaveBeenCalledExactlyOnceWith(olderNormal.run.id);
+    const [stillQueued] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, newerNormal.run.id));
+    expect(stillQueued!.status).toBe("queued");
+  });
+
+  it("does not treat an issue whose only blocks targets are done or cancelled as an unblocker", async () => {
+    const f = await twoSlotQueueFixture();
+    const olderNormal = await f.queueIssueRun({ title: "Older normal task", status: "todo", priority: "high", createdMsAgo: 30_000 });
+    const closedLinksOnly = await f.queueIssueRun({ title: "Closed-links task", status: "todo", priority: "high", createdMsAgo: 5_000 });
+    const [doneDependent] = await db.insert(issues).values({
+      companyId: f.company.id, title: "Done dependent", status: "done", priority: "medium",
+    }).returning();
+    const [cancelledDependent] = await db.insert(issues).values({
+      companyId: f.company.id, title: "Cancelled dependent", status: "cancelled", priority: "medium",
+    }).returning();
+    await db.insert(issueRelations).values([
+      { companyId: f.company.id, issueId: closedLinksOnly.issue.id, relatedIssueId: doneDependent.id, type: "blocks" },
+      { companyId: f.company.id, issueId: closedLinksOnly.issue.id, relatedIssueId: cancelledDependent.id, type: "blocks" },
+    ]);
+
+    await f.freeOneSlot();
+    const claimed = await f.queue.startNextQueuedRunForAgent(f.agent.id);
+    expect(claimed.map(run => run.id)).toEqual([olderNormal.run.id]);
+    expect(claimed[0]!.contextSnapshot).not.toHaveProperty("queuePriorityReason");
+    const [stillQueued] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, closedLinksOnly.run.id));
+    expect(stillQueued!.status).toBe("queued");
+  });
+
+  it("keeps an unblocker whose own dependencies are unresolved behind ready normal work", async () => {
+    const f = await twoSlotQueueFixture();
+    const readyNormal = await f.queueIssueRun({ title: "Ready normal task", status: "todo", priority: "low", createdMsAgo: 5_000 });
+    const blockedUnblocker = await f.queueIssueRun({ title: "Blocked unblocker task", status: "blocked", priority: "critical", createdMsAgo: 30_000 });
+    const [upstreamBlocker] = await db.insert(issues).values({
+      companyId: f.company.id, title: "Upstream blocker", status: "in_progress", priority: "critical",
+    }).returning();
+    const [downstreamDependent] = await db.insert(issues).values({
+      companyId: f.company.id, title: "Downstream dependent", status: "blocked", priority: "high",
+    }).returning();
+    await db.insert(issueRelations).values([
+      { companyId: f.company.id, issueId: upstreamBlocker.id, relatedIssueId: blockedUnblocker.issue.id, type: "blocks" },
+      { companyId: f.company.id, issueId: blockedUnblocker.issue.id, relatedIssueId: downstreamDependent.id, type: "blocks" },
+    ]);
+
+    await f.freeOneSlot();
+    const claimed = await f.queue.startNextQueuedRunForAgent(f.agent.id);
+    expect(claimed.map(run => run.id)).toEqual([readyNormal.run.id]);
+    expect(f.deps.executeRun).toHaveBeenCalledExactlyOnceWith(readyNormal.run.id);
   });
 });
 

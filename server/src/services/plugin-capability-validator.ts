@@ -60,6 +60,8 @@ const OPERATION_CAPABILITIES: Record<string, readonly PluginCapability[]> = {
   "execution.workspaces.get": ["execution.workspaces.read"],
   "issues.list": ["issues.read"],
   "issues.get": ["issues.read"],
+  "issues.enterReviewStage": ["issues.update", "issues.wakeup"],
+  "issues.listExecutionDecisions": ["issues.read"],
   "issues.relations.get": ["issue.relations.read"],
   "issue.comments.list": ["issue.comments.read"],
   "issue.comments.get": ["issue.comments.read"],
@@ -104,6 +106,7 @@ const OPERATION_CAPABILITIES: Record<string, readonly PluginCapability[]> = {
   "issue.comments.create_human_attributed": ["issue.comments.create_human_attributed"],
   "issue.interactions.create": ["issue.interactions.create"],
   "issue.interactions.respond": ["issue.interactions.respond"],
+  "issue.attachments.create": ["issue.attachments.write"],
   "approvals.respond": ["approvals.respond"],
   "approvals.decide": ["approvals.respond"],
   "activity.log": ["activity.log.write"],
@@ -131,6 +134,11 @@ const OPERATION_CAPABILITIES: Record<string, readonly PluginCapability[]> = {
   "webhooks.receive": ["webhooks.receive"],
   "http.request": ["http.outbound"],
   "secrets.resolve": ["secrets.read-ref"],
+  "githubApp.getInstallationToken": ["github.app.token"],
+  "githubApp.verifyWebhook": ["github.app.webhooks.verify"],
+  "githubApp.getApprovalsToken": ["github.approvals.token"],
+  "githubApp.recordPushEvidence": ["github.push-provenance.record"],
+  "githubApp.listBranchUpdates": ["github.push-provenance.read"],
 
   // Agent tools
   "agent.tools.register": ["agent.tools.register"],

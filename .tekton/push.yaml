@@ -1,0 +1,90 @@
+# On every push to xlab, ask xlab-containers to move its paperclip input to
+# this commit and rebuild the server and agent images. Flux deploys the result.
+# Holds only its own incoming-webhook key (xlab-containers-trigger-paperclip,
+# in tekton-buildkit; accepted only by xlab-containers main and readable only
+# by paperclip runs); never runs repository code.
+#
+# Rerun on an exact commit (deployments clusters/xlab/manifests/tekton/README.md
+# "Re-run a check"): push branch ci/image-rebuild-request/<ISSUE>/<sha>, where
+# <sha> is the full SHA the branch points at. The guard task fails the run
+# unless <sha> is xlab's head, and the request waits for it, so a ci/ branch
+# never uses the key for a commit that is not xlab's head.
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: image-rebuild-request-
+  annotations:
+    pipelinesascode.tekton.dev/on-cel-expression: >-
+      event == "push" && (target_branch == "xlab" ||
+      (target_branch.matches("^ci/image-rebuild-request/[A-Z][A-Z0-9]*-[0-9]+/[0-9a-f]{40}$") &&
+      target_branch.endsWith("/" + body.after)))
+    pipelinesascode.tekton.dev/target-namespace: tekton-buildkit
+    pipelinesascode.tekton.dev/max-keep-runs: "10"
+spec:
+  taskRunTemplate:
+    serviceAccountName: default
+    podTemplate:
+      automountServiceAccountToken: false
+  timeouts:
+    pipeline: 10m
+  params:
+    - name: repo_url
+      value: "{{ repo_url }}"
+    - name: revision
+      value: "{{ revision }}"
+  pipelineSpec:
+    params:
+      - name: repo_url
+        type: string
+      - name: revision
+        type: string
+    tasks:
+      # A ci/ branch can point at any commit: run only on xlab's head.
+      - name: guard
+        taskRef:
+          resolver: cluster
+          params:
+            - name: kind
+              value: task
+            - name: name
+              value: require-default-branch-head-v1
+            - name: namespace
+              value: tekton-pipelines
+        timeout: 5m
+        params:
+          - name: URL
+            value: "$(params.repo_url)"
+          - name: REVISION
+            value: "$(params.revision)"
+          - name: BRANCH
+            value: xlab
+      - name: request-image-build
+        runAfter: ["guard"]
+        taskSpec:
+          steps:
+            - name: trigger
+              image: docker.io/curlimages/curl:8.10.1@sha256:d9b4541e214bcd85196d6e92e2753ac6d0ea699f0af5741f8c6cccbfcf00ef4b
+              securityContext:
+                allowPrivilegeEscalation: false
+                runAsNonRoot: true
+                # curlimages/curl names its user (curl_user); runAsNonRoot needs a uid.
+                runAsUser: 100
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+              env:
+                - name: WEBHOOK_SECRET
+                  valueFrom:
+                    secretKeyRef:
+                      name: xlab-containers-trigger-paperclip
+                      key: secret
+                # xlab-containers PipelineRun that bumps only the paperclip input.
+                - name: TARGET_PIPELINERUN
+                  value: deps-update-paperclip-
+              script: |
+                #!/bin/sh
+                set -eu
+                curl -fsS -H "Content-Type: application/json" -X POST \
+                  http://pipelines-as-code-controller.pipelines-as-code.svc.cluster.local:8080/incoming \
+                  -d "{\"repository\":\"xlab-containers\",\"branch\":\"main\",\"pipelinerun\":\"${TARGET_PIPELINERUN}\",\"secret\":\"${WEBHOOK_SECRET}\"}"

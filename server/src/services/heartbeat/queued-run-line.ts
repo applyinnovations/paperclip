@@ -1,9 +1,10 @@
-import { and, asc, desc, eq, gte, isNotNull, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gte, isNotNull, notInArray, sql, type SQL } from "drizzle-orm";
 import { inUuidArray } from "../../database-id-filter.js";
-import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, agents, heartbeatRuns, issueRelations, issues, type Db } from "@paperclipai/db";
 import type { ExecutionAgentQueue } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
 import {
+  CROSS_PRIORITY_DISPATCH_SHARE,
   OLDEST_DISPATCH_SHARE,
   PERSON_WAKE_REASONS,
   RECOVERY_DISPATCH_SHARE,
@@ -15,6 +16,7 @@ import {
 } from "./queued-run-dispatch-order.js";
 import { isHeartbeatConcurrencyConfigurable, parseHeartbeatPolicy } from "./timer-policy.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS, cleanContinuationSourceRunId, listCleanContinuationSourceRunIds } from "./queued-run-provenance.js";
+import { runOccupiesConcurrencySlotSql } from "./run-slot-admission.js";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "../instance-settings.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
@@ -23,7 +25,7 @@ type Agent = typeof agents.$inferSelect;
 const RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PERSON_ORIGIN_CHAIN_DEPTH = 8;
 const PERSON_TREE_ANCESTOR_DEPTH = 32;
-const RECENT_START_LIMIT = Math.max(RECOVERY_DISPATCH_SHARE, OLDEST_DISPATCH_SHARE);
+const RECENT_START_LIMIT = Math.max(RECOVERY_DISPATCH_SHARE, OLDEST_DISPATCH_SHARE, CROSS_PRIORITY_DISPATCH_SHARE);
 
 export type QueuedRunDispatchRun = Pick<HeartbeatRun, "id" | "createdAt" | "wakeupRequestId" | "retryOfRunId" | "contextSnapshot">;
 
@@ -35,6 +37,8 @@ type RecentStartRow = {
   startedAt: Date | null;
   createdAt: Date;
   issueId: string | null;
+  retryOfRunId: string | null;
+  contextSnapshot: Record<string, unknown>;
 };
 
 type BatchRecentStartRawRow = {
@@ -44,6 +48,8 @@ type BatchRecentStartRawRow = {
   startedAt: Date | string | null;
   createdAt: Date | string;
   issueId: string | null;
+  retryOfRunId: string | null;
+  contextSnapshot: Record<string, unknown> | string | null;
 };
 
 function readNonEmptyString(value: unknown): string | null {
@@ -225,12 +231,61 @@ export async function listPersonTreeIssueIds(db: Db, companyId: string, issueIds
   return new Set([...result].map((row) => String(row.issue_id)));
 }
 
+/** The issues among `issueIds` that block another unfinished issue, so running them unblocks work (APP-3568). */
+export async function listUnblockerIssueIds(
+  db: Pick<Db, "selectDistinct">,
+  companyId: string,
+  issueIds: string[],
+): Promise<Set<string>> {
+  const ids = [...new Set(issueIds.filter(id => RUN_ID_PATTERN.test(id)))];
+  if (!ids.length) return new Set();
+  const rows = await db
+    .selectDistinct({ issueId: issueRelations.issueId })
+    .from(issueRelations)
+    .innerJoin(issues, eq(issueRelations.relatedIssueId, issues.id))
+    .where(and(
+      eq(issueRelations.companyId, companyId),
+      eq(issueRelations.type, "blocks"),
+      inUuidArray(issueRelations.issueId, ids),
+      eq(issues.companyId, companyId),
+      notInArray(issues.status, ["done", "cancelled"]),
+    ));
+  return new Set(rows.map(row => row.issueId));
+}
+
+/**
+ * Builds the dispatcher's view of each recent start: the person flags and
+ * whether it was a clean continuation, which does not use up system
+ * recovery's share.
+ */
+async function recentDispatchStarts(db: Db, companyId: string, startRows: RecentStartRow[]) {
+  if (!startRows.length) return new Map<string, RecentStartRow & { personOrigin: boolean; personWaiting: boolean; cleanContinuation: boolean }>();
+  const startedTaskIds = [...new Set(startRows.flatMap((row) => (row.issueId && RUN_ID_PATTERN.test(row.issueId) ? [row.issueId] : [])))];
+  const cleanStartSourceIds = [...new Set(startRows.flatMap((row) => cleanContinuationSourceRunId(row) ?? []))];
+  const [personStartIds, personTaskIds, cleanStartSources] = await Promise.all([
+    listPersonOriginSourceRunIds(db, companyId, startRows.map((row) => row.id)),
+    startedTaskIds.length ? listPersonTreeIssueIds(db, companyId, startedTaskIds) : Promise.resolve(new Set<string>()),
+    cleanStartSourceIds.length ? listCleanContinuationSourceRunIds(db, companyId, cleanStartSourceIds) : Promise.resolve(new Set<string>()),
+  ]);
+  const personStarts = new Set(personStartIds);
+  return new Map(startRows.map((row) => {
+    const cleanSourceRunId = cleanContinuationSourceRunId(row);
+    return [row.id, {
+      ...row,
+      personOrigin: personStarts.has(row.id),
+      personWaiting: personStarts.has(row.id) || Boolean(row.issueId && personTaskIds.has(row.issueId)),
+      cleanContinuation: Boolean(cleanSourceRunId && cleanStartSources.has(cleanSourceRunId)),
+    }];
+  }));
+}
+
 export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
   db: Db,
   input: {
     agent: Pick<Agent, "id" | "companyId">;
     queuedRuns: R[];
     dependencyReadiness: Map<string, { isDependencyReady: boolean }>;
+    unblockerIssueIds?: ReadonlySet<string>;
     issueById: Map<string, { status: string; priority: string | null; createdByUserId?: string | null }>;
     shareDeferred?: (runId: string) => boolean;
     now: Date;
@@ -266,6 +321,7 @@ export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
     personSourceRunIdList,
     personTreeIssueIds,
     cleanSources,
+    unblockerIssueIds,
   ] = await Promise.all([
     requestIds.length
       ? db.select({ id: agentWakeupRequests.id })
@@ -300,6 +356,12 @@ export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
     cleanSourceCandidates.length
       ? listCleanContinuationSourceRunIds(db, agent.companyId, cleanSourceCandidates)
       : Promise.resolve(new Set<string>()),
+    input.unblockerIssueIds
+      ? Promise.resolve(input.unblockerIssueIds)
+      : listUnblockerIssueIds(db, agent.companyId, queuedRuns.flatMap((run) => {
+        const issueId = issueIdOf(run);
+        return issueId ? [issueId] : [];
+      })),
   ]);
 
   const userRequestIds = new Set(userRequests.map((row) => row.id));
@@ -330,6 +392,7 @@ export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
       shareDeferred: input.shareDeferred?.(run.id) ?? false,
       personTask: Boolean(issue?.createdByUserId) || Boolean(issueId && personTreeIssueIds.has(issueId)),
       cleanContinuation: Boolean(cleanSourceRunId && cleanSources.has(cleanSourceRunId)),
+      isUnblocker: Boolean(issueId && unblockerIssueIds.has(issueId)),
     };
   });
 
@@ -341,6 +404,8 @@ export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
       startedAt: heartbeatRuns.startedAt,
       createdAt: heartbeatRuns.createdAt,
       issueId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'issueId'`,
+      retryOfRunId: heartbeatRuns.retryOfRunId,
+      contextSnapshot: queuedRunContextSnapshotSql(),
     })
       .from(heartbeatRuns)
       .where(and(
@@ -353,21 +418,12 @@ export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
       .limit(RECENT_START_LIMIT)
     : [];
 
-  const startedTaskIds = [...new Set(startRows.flatMap((row) => (row.issueId && RUN_ID_PATTERN.test(row.issueId) ? [row.issueId] : [])))];
-  const [personStartIds, personTaskIds] = startRows.length
-    ? await Promise.all([
-      listPersonOriginSourceRunIds(db, agent.companyId, startRows.map((row) => row.id)),
-      startedTaskIds.length ? listPersonTreeIssueIds(db, agent.companyId, startedTaskIds) : Promise.resolve(new Set<string>()),
-    ])
-    : [[], new Set<string>()];
-  const personStarts = new Set(personStartIds);
-  const recentStarts = startRows.map((row) => ({
-    ...row,
-    personOrigin: personStarts.has(row.id),
-    personWaiting: personStarts.has(row.id) || Boolean(row.issueId && personTaskIds.has(row.issueId)),
-  }));
-  const { startsSinceRecovery, startsSinceOldest } = dispatchCountersFromStarts(facts, recentStarts, now);
-  return { facts, dispatchInput: { now, startsSinceRecovery, startsSinceOldest }, personOriginChecked };
+  // A person's recovery restart is person work, so it does not use up system recovery's share;
+  // only a start people wait on uses up their oldest-run turn.
+  const startsById = await recentDispatchStarts(db, agent.companyId, startRows);
+  const recentStarts = startRows.map((row) => startsById.get(row.id)!);
+  const counters = dispatchCountersFromStarts(facts, recentStarts, now);
+  return { facts, dispatchInput: { now, ...counters }, personOriginChecked };
 }
 
 async function batchAgentQueuedRunLines(
@@ -445,6 +501,7 @@ async function batchAgentQueuedRunLines(
     personSourceRunIdList,
     personTreeIssueIds,
     cleanSources,
+    unblockerIssueIds,
   ] = await Promise.all([
     allIssueIds.length
       ? issuesSvc.listDependencyReadiness(companyId, allIssueIds)
@@ -490,6 +547,9 @@ async function batchAgentQueuedRunLines(
     allCleanSourceRunIds.length
       ? listCleanContinuationSourceRunIds(db, companyId, allCleanSourceRunIds)
       : Promise.resolve(new Set<string>()),
+    allIssueIds.length
+      ? listUnblockerIssueIds(db, companyId, allIssueIds)
+      : Promise.resolve(new Set<string>()),
   ]);
 
   const issueById = new Map(issueRows.map((row) => [row.id, row]));
@@ -524,6 +584,7 @@ async function batchAgentQueuedRunLines(
         shareDeferred: false,
         personTask: Boolean(issue?.createdByUserId) || Boolean(issueId && personTreeIssueIds.has(issueId)),
         cleanContinuation: Boolean(cleanSourceRunId && cleanSources.has(cleanSourceRunId)),
+        isUnblocker: Boolean(issueId && unblockerIssueIds.has(issueId)),
       };
     });
     factsByAgent.set(agent.id, facts);
@@ -542,10 +603,13 @@ async function batchAgentQueuedRunLines(
         hr.context_snapshot->>'wakeReason' as "wakeReason",
         hr.started_at as "startedAt",
         hr.created_at as "createdAt",
-        hr.context_snapshot->>'issueId' as "issueId"
+        hr.context_snapshot->>'issueId' as "issueId",
+        hr.retry_of_run_id as "retryOfRunId",
+        hr.order_context as "contextSnapshot"
       from unnest(${sql.param(reqAgentIds)}::uuid[], ${sql.param(reqSinces)}::text[]) as req(agent_id, since_iso)
       cross join lateral (
-        select id, context_snapshot, started_at, created_at
+        select id, context_snapshot, started_at, created_at, retry_of_run_id,
+          ${queuedRunContextSnapshotSql()} as order_context
         from ${heartbeatRuns}
         where company_id = ${companyId}
           and agent_id = req.agent_id
@@ -563,6 +627,8 @@ async function batchAgentQueuedRunLines(
         startedAt: raw.startedAt ? toDate(raw.startedAt) : null,
         createdAt: toDate(raw.createdAt),
         issueId: raw.issueId ?? null,
+        retryOfRunId: raw.retryOfRunId ? String(raw.retryOfRunId) : null,
+        contextSnapshot: parseObject(typeof raw.contextSnapshot === "string" ? JSON.parse(raw.contextSnapshot) : raw.contextSnapshot),
       };
       allStartRows.push(row);
       const agentId = String(raw.agentId);
@@ -572,29 +638,16 @@ async function batchAgentQueuedRunLines(
     }
   }
 
-  const allStartedTaskIds = [...new Set(
-    allStartRows.flatMap((row) => (row.issueId && RUN_ID_PATTERN.test(row.issueId) ? [row.issueId] : [])),
-  )];
-  const [personStartIdList, personTaskIds] = allStartRows.length
-    ? await Promise.all([
-      listPersonOriginSourceRunIds(db, companyId, allStartRows.map((row) => row.id)),
-      allStartedTaskIds.length ? listPersonTreeIssueIds(db, companyId, allStartedTaskIds) : Promise.resolve(new Set<string>()),
-    ])
-    : [[], new Set<string>()];
-  const personStarts = new Set(personStartIdList);
+  const startsById = await recentDispatchStarts(db, companyId, allStartRows);
 
   for (const { agent } of multiRunAgents) {
     const facts = factsByAgent.get(agent.id) ?? [];
     const agentStarts = startRowsByAgent.get(agent.id) ?? [];
-    const recentStarts = agentStarts.map((row) => ({
-      ...row,
-      personOrigin: personStarts.has(row.id),
-      personWaiting: personStarts.has(row.id) || Boolean(row.issueId && personTaskIds.has(row.issueId)),
-    }));
-    const { startsSinceRecovery, startsSinceOldest } = dispatchCountersFromStarts(facts, recentStarts, now);
+    const recentStarts = agentStarts.map((row) => startsById.get(row.id)!);
+    const counters = dispatchCountersFromStarts(facts, recentStarts, now);
     lines.set(
       agent.id,
-      queuedRunDispatchLine(facts, { now, startsSinceRecovery, startsSinceOldest }).map((entry) => entry.id),
+      queuedRunDispatchLine(facts, { now, ...counters }).map((entry) => entry.id),
     );
   }
 
@@ -632,6 +685,7 @@ export async function agentQueueLinesForRuns(
           eq(heartbeatRuns.companyId, companyId),
           inUuidArray(heartbeatRuns.agentId, agentIds),
           sql`${heartbeatRuns.status} = 'running'`,
+          runOccupiesConcurrencySlotSql(),
         ))
         .groupBy(heartbeatRuns.agentId)
         .then((rows) => new Map(rows.map((row) => [row.agentId, Number(row.count)]))),

@@ -697,6 +697,96 @@ describe("controller-mediated propose_pull_request integration", () => {
     expect(publisher).not.toHaveBeenCalled();
   });
 
+  function availableGitHubApp(token: string) {
+    return {
+      resolve: vi.fn(async () => ({
+        status: "available" as const,
+        credential: {
+          token,
+          source: "github_app" as const,
+          secretName: null,
+          githubIdentity: { userId: "4242", login: "example-app[bot]" },
+          identitySource: "app" as const,
+        },
+        expiresAt: "2026-01-01T01:00:00.000Z",
+        appId: "1",
+        installationId: "2",
+      })),
+    };
+  }
+
+  async function setGitHubTokenProfile(agentId: string, profile: string) {
+    const [agent] = await db.select({ permissions: agents.permissions }).from(agents).where(eq(agents.id, agentId));
+    await db
+      .update(agents)
+      .set({ permissions: { ...(agent?.permissions as Record<string, unknown> | null), githubTokenProfile: profile } })
+      .where(eq(agents.id, agentId));
+  }
+
+  it.each(["read-only", "review", "not-a-profile"])(
+    "denies a low-trust %s-profile agent proposal credentials despite a write-capable PAT grant and a configured GitHub App",
+    async (profile) => {
+      const scenario = await seedLowTrustScenario();
+      await setGitHubTokenProfile(scenario.agentId, profile);
+      const githubApp = availableGitHubApp("ghs_should_not_be_minted");
+      const prevEnvToken = process.env.GITHUB_TOKEN;
+      process.env.GITHUB_TOKEN = "ghp_server_env_token_should_not_be_used";
+      try {
+        const result = await resolveGitHubPullRequestProposalCredentials(db, {
+          companyId: scenario.companyId,
+          agentId: scenario.agentId,
+          runId: scenario.runId,
+          projectId: scenario.projectId,
+          remoteUrl: "https://github.com/acme/widget.git",
+        }, { githubApp });
+        expect(result.status).toBe("unavailable");
+        expect(JSON.stringify(result)).not.toContain("test-token-A");
+        expect(JSON.stringify(result)).not.toContain("ghp_server_env_token_should_not_be_used");
+        expect(githubApp.resolve).not.toHaveBeenCalled();
+        expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
+        expect(vault.resolveSecretValue).not.toHaveBeenCalled();
+
+        await writeFile(path.join(scenario.workspace.dir, "src/index.ts"), "export const answer = 77;\n");
+        const publisher = vi.fn<DraftPullRequestPublisher>();
+        const authority = new PaperclipRunnerToolAuthority(db, {
+          companyId: scenario.companyId,
+          issueId: scenario.issueId,
+          runId: scenario.runId,
+          agentId: scenario.agentId,
+          workspaceRoot: scenario.workspace.dir,
+          executionTargetKind: "local",
+          publishDraftPullRequest: publisher,
+        });
+        await expect(
+          authority.execute({
+            callId: `call-restricted-${profile}`,
+            tool: PROPOSE_PULL_REQUEST,
+            arguments: { title: "Restricted profile", body: "Must not push", branchSlug: `restricted-${profile}` },
+          }),
+        ).rejects.toThrow();
+        expect(publisher).not.toHaveBeenCalled();
+      } finally {
+        if (prevEnvToken === undefined) delete process.env.GITHUB_TOKEN;
+        else process.env.GITHUB_TOKEN = prevEnvToken;
+      }
+    },
+  );
+
+  it("keeps proposal credentials for a low-trust write-profile agent with a PAT grant", async () => {
+    const scenario = await seedLowTrustScenario();
+    await setGitHubTokenProfile(scenario.agentId, "write");
+    const githubApp = availableGitHubApp("ghs_unused_app_token");
+    const result = await resolveGitHubPullRequestProposalCredentials(db, {
+      companyId: scenario.companyId,
+      agentId: scenario.agentId,
+      runId: scenario.runId,
+      projectId: scenario.projectId,
+      remoteUrl: "https://github.com/acme/widget.git",
+    }, { githubApp });
+    expect(result).toMatchObject({ status: "available", trustKind: "low_trust_review" });
+    expect(githubApp.resolve).not.toHaveBeenCalled();
+  });
+
   it("allows a follow-up low-trust run to complete using a Draft PR proposed by an earlier run on the same issue", async () => {
     const scenario = await seedLowTrustScenario();
     await writeFile(path.join(scenario.workspace.dir, "src/index.ts"), "export const answer = 77;\n");

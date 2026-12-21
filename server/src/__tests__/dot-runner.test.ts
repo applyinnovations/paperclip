@@ -1,6 +1,7 @@
 import { applyPendingMigrations } from "@paperclipai/db";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
+import { grantTaskAssignment } from "./helpers/task-assignment.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createGrokRoutineDispatcher } from "../services/grok-bot/dispatcher.js";
 import { grokRoutineService } from "../services/grok-bot/routine.js";
@@ -136,6 +137,7 @@ describe("durable Dot Runner integration", () => {
     await db.insert(companyMemberships).values({ companyId: company!.id, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" });
     await accessService(db).setPrincipalPermission(company!.id, "user", userId, "agents:create", true, userId);
     const [agent] = await db.insert(agents).values({ companyId: company!.id, name: provider === "grok_bot" ? "Grok Bot" : "Dot", adapterType: "paperclip_runner", status: "active", adapterConfig: { provider, allowUnmeteredProvider: true } }).returning();
+    await grantTaskAssignment(db, company!.id, agent!.id);
     const config = { origin: "https://paperclip.example", resource: "https://paperclip.example/mcp/runner" };
     const oauth = createPublicMcpOAuth(db, config);
     const client = await oauth.register({ client_name: "Dedicated Dot", redirect_uris: ["https://chatgpt.com/connector_platform/oauth/callback"] }, randomUUID());
@@ -1442,8 +1444,20 @@ describe("durable Dot Runner integration", () => {
         expect(observed.filter(event => event.eventType === "turn.started")).toHaveLength(0);
         expect(JSON.stringify(work)).not.toContain(root);
         expect((work.tools as Array<{ operationId: string }>).some(tool => tool.operationId === "register_deliverable")).toBe(provider === "openai_dot");
-        expect(await f.broker.operation(f.principal, assignment!.id, randomUUID(), "tool", { name: "write_document", arguments: {} })).toMatchObject({ status: "rejected" });
-        await f.broker.operation(f.principal, assignment!.id, randomUUID(), "accept", {});
+        // The broker can acknowledge a pending operation. Settle its original receipt
+        // before changing assignment state or issuing dependent tools.
+        const expectReceipt = async (requestId: string, status: "rejected" | "accepted") => {
+          await vi.waitFor(async () => {
+            expect(await f.broker.operationStatus(f.principal, assignment!.id, requestId), `Dot receipt ${requestId}`)
+              .toMatchObject({ status });
+          }, { timeout: 5000 });
+        };
+        const earlyWriteId = randomUUID();
+        await f.broker.operation(f.principal, assignment!.id, earlyWriteId, "tool", { name: "write_document", arguments: {} });
+        await expectReceipt(earlyWriteId, "rejected");
+        const acceptId = randomUUID();
+        await f.broker.operation(f.principal, assignment!.id, acceptId, "accept", {});
+        await expectReceipt(acceptId, "accepted");
         if (provider === "openai_dot") {
           const readId = randomUUID();
           await f.broker.operation(f.principal, assignment!.id, readId, "tool", { name: "read_current_wake_comments", arguments: {} });

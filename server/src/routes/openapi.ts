@@ -35,6 +35,7 @@ import type { DeploymentMode } from "@paperclipai/shared";
 import { unauthorized } from "../errors.js";
 import { subscriptionPriceSchema, mergeSubscriptionsSchema, CLOUD_TRIAL_INFERENCE_STATUSES, cloudTrialTelemetryEventSchema, migrateCloudTrialAgentsSchema, onboardingTelemetryEventSchema } from "@paperclipai/shared";
 import { z } from "zod";
+import { claudeOwnerReportSchema } from "../services/ai-owner-report.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import {
   gitHubRepositoryPageQuerySchema,
@@ -1427,6 +1428,7 @@ const RUNTIME_TOOLS_SECURITY: Array<Record<string, string[]>> = [
 
 const RUNTIME_TOOLS_OPERATIONS = new Set([
   "POST /runtime-tools/github/credentials",
+  "POST /runtime-tools/github/push-attempts",
   "GET /mcp/runtime-tools",
   "POST /mcp/runtime-tools",
   "POST /runtime-tools/connections/search",
@@ -1826,6 +1828,7 @@ function resolveOperationAuthLevel(
   // Agents may read their own commentary, or all of it with commentary:view; the routes enforce that.
   if (method.toUpperCase() === "GET" && path.startsWith("/api/companies/{companyId}/agent-commentary")) return "authenticated";
   if (key === "POST /api/mcp/project-tools" || key === "POST /api/companies/{companyId}/slack/tasks/{issueId}/tools") return "agent_run";
+  if (path === "/api/run-mcp/{name}" || path === "/api/run-mcp/{name}/probe") return "agent_run";
   if (RUNTIME_TOOLS_OPERATIONS.has(key)) return "runtime_tools";
   if (INSTANCE_ADMIN_OPERATIONS.has(key)) return "instance_admin";
   if (
@@ -4193,11 +4196,32 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "get",
+  path: "/api/agents/{id}/grants",
+  tags: ["agents"],
+  summary: "List an agent's explicit permission grants (board only)",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/agents/{id}/grants",
+  tags: ["agents"],
+  summary: "Replace an agent's explicit permission grants (board only)",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(updateMemberPermissionsSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
   method: "patch",
   path: "/api/agents/{id}/permission-grants",
   tags: ["agents"],
   summary: "Grant or revoke one explicit agent permission",
-  description: "User-only. Requires users:manage_permissions in the agent's company. Enables an unscoped grant or removes that permission key without replacing other grants. Does not reactivate inactive memberships or start agent work. Writes an activity record in the same transaction.",
+  description: "Board-only. Requires agents:create and users:manage_permissions in the agent's company, like PUT /api/agents/{id}/grants. Enables an unscoped grant or removes that permission key without replacing other grants. Enabling a key the agent already holds leaves that grant unchanged, so an existing scope is kept and never widened (the response then has scopeKept: true). Does not reactivate inactive memberships or start agent work. Runs under the agent's grant lock and records the before/after grants, plus agent.assignment_grants_removed when an active agent loses its last assignment grant, in the same transaction.",
   request: { params: z.object({ id: z.string().uuid() }), body: jsonBody(updateAgentPermissionGrantSchema) },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
@@ -4481,6 +4505,17 @@ registry.registerPath({
     404: r.notFound,
     409: r.conflict,
   },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/agents/{id}/lifecycle",
+  tags: ["agents"],
+  summary: "Read an agent's lifecycle state and last harness test",
+  description:
+    "Read-only lifecycle evidence for actors who can read the agent: `lifecycleState`, `lifecycleVersion`, `lifecycleError`, a projection of the current lifecycle `operation`, and `lastHarnessTest`, the secret-free summary of the last harness test lifecycle verification ran (check codes, levels and messages, the mapped failure code, the runner image ref and digest, the operation id and attempts). It never runs a test.",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
 registry.registerPath({
@@ -4850,6 +4885,8 @@ registry.registerPath({
       afterId: z.string().uuid().optional().describe("Cursor paging: return rows after this task UUID; requires sortField=id, sortDir=asc and no offset. Use X-Paperclip-Next-After-Id (call_api: pagination.nextAfterId)."),
       channel: z.string().max(140).optional().describe("Filter by channel UUID, exact path ('build/auth' or '#build/auth'), or subtree prefix ('build/' or 'build/*'). Inaccessible private channels are excluded."),
       kvLabel: z.union([z.string().max(256), z.array(z.string().max(256)).max(16)]).optional().describe("Filter by key-value label expression ('key', 'key=value', or 'key=v1|v2'). Repeat to combine with AND."),
+      includeBlockedBy: z.boolean().optional().describe("true or 1 adds each row's readable blockedBy summaries."),
+      includeExecutionPolicy: z.boolean().optional().describe("true or 1 returns each row's stored executionPolicy and executionState (review/approval stages) in every view; they are null or absent otherwise. Read-only: it grants no decision authority."),
     }).passthrough(),
   },
   responses: {
@@ -12099,6 +12136,11 @@ for (const route of [
   ["post", "/api/issues/{id}/documents/{key}/lock", "Lock an issue document"],
   [
     "post",
+    "/api/issues/{id}/execution-decisions/{decisionId}/reviewed-sha",
+    "Attest the reviewed commit of your own approved stage decision",
+  ],
+  [
+    "post",
     "/api/issues/{id}/documents/{key}/unlock",
     "Unlock an issue document",
   ],
@@ -12537,6 +12579,24 @@ for (const route of [
   });
 }
 
+for (const method of ["post", "get", "delete"] as const) {
+  registerCurrentRoute({
+    method,
+    path: "/api/run-mcp/{name}",
+    tags: ["projects"],
+    summary: "Operator-configured MCP server (PAPERCLIP_RUN_MCP_SERVERS_FILE) for an allowed agent run, proxied with the server's own credential",
+    responses: { 200: r.ok(), 202: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+  });
+}
+
+registerCurrentRoute({
+  method: "get",
+  path: "/api/run-mcp/{name}/probe",
+  tags: ["projects"],
+  summary: "Check, before a run starts its CLI, that an operator-configured run MCP server is reachable for this run with an available upstream credential; does not contact the upstream server",
+  responses: { 204: r.noContent, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 503: { description: "Upstream credential unavailable", content: { "application/json": { schema: ErrorSchema } } } },
+});
+
 // --- Connection intents ------------------------------------------------------
 
 registerCurrentRoute({
@@ -12564,6 +12624,31 @@ registerCurrentRoute({
     401: r.unauthorized,
     403: r.forbidden,
     409: r.conflict,
+  },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/runtime-tools/github/push-attempts",
+  tags: ["connection-intents"],
+  summary:
+    "Record the ref updates the active run's managed git push sent, using a run capability with github_credentials scope",
+  body: z.object({
+    repository: z.string(),
+    exitCode: z.number().int().nullable().optional(),
+    forced: z.boolean().optional(),
+    updates: z.array(z.object({
+      ref: z.string(),
+      before: z.string(),
+      after: z.string(),
+      result: z.enum(["ok", "ng", "unknown"]),
+    })).min(1).max(100),
+  }),
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    422: r.unprocessable,
   },
 });
 
@@ -12734,11 +12819,32 @@ registerCurrentRoute({
   "x-paperclip-transport": "rest",
   "x-paperclip-connection-management": "connections:read",
   method: "get",
+  path: "/api/companies/{companyId}/ai-connections/usage",
+  tags: ["ai-connections"],
+  summary: "List usage windows for accessible AI accounts",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
   path: "/api/companies/{companyId}/ai-connections/{connectionId}/usage",
   tags: ["ai-connections"],
   summary: "Probe the selected AI account’s provider usage limits on demand",
   query: z.object({ grantId: z.string().uuid().optional() }),
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/companies/{companyId}/ai-connections/{connectionId}/claude-status-line",
+  tags: ["ai-connections"],
+  summary: "Record an owner-reported Claude Code window for display only",
+  body: claudeOwnerReportSchema,
+  responses: { 204: r.noContent, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
 });
 
 registerCurrentRoute({

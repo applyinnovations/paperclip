@@ -13,6 +13,7 @@ import {
   CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
   aiRuntimeConnectionBindingSchema,
   isAgentUsingCloudTrialInference,
+  type AgentHarnessTestRunner,
 } from "@paperclipai/shared";
 import { HttpError } from "../errors.js";
 import { isForbiddenConfigEnvKey, parseObject } from "@paperclipai/adapter-utils/server-utils";
@@ -41,6 +42,15 @@ import type { LifecycleAgent } from "../modules/agent-lifecycle/index.js";
 import { resolveDecisionSigningSecret } from "./decision-signing.js";
 import { sandboxBinding } from "./environment-probe.js";
 import { serverVersion } from "../version.js";
+import { harnessFailureCheckCodes } from "./harness-failure-check-codes.js";
+import {
+  harnessRunnerImageIdentity,
+  harnessTestFailureCode,
+  recordLastHarnessTest,
+  summarizeHarnessTest,
+} from "./agent-harness-test-summary.js";
+
+export { harnessRunnerImageIdentity } from "./agent-harness-test-summary.js";
 
 /**
  * Digest of what a passed harness test proves: the agent's fully resolved
@@ -83,7 +93,7 @@ export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
       : has("_hello_probe_timed_out") || has("_hello_probe_timeout") ? "harness_probe_timed_out"
       : has("_hello_probe_unexpected_output") ? "harness_probe_unexpected_output"
       : "harness_test_failed";
-    throw Object.assign(new Error("The harness test failed"), { code });
+    throw Object.assign(new Error("The harness test failed"), { code, ...harnessFailureCheckCodes(result) });
   }
 }
 
@@ -123,6 +133,8 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     if (binding || usesCloudTrial) config = { ...config, env: stripAiAuthBindings(config.env) };
     config = (await secrets.resolveAdapterConfigForRuntime(agent.companyId, config, context, { adapterType: agent.adapterType })).config;
     let runner: Record<string, unknown> | null = providerApi ? { kind: "provider_api" } : { kind: "local", version: serverVersion };
+    // What the test ran in, as the last-test summary reports it; the digest's runner may be null.
+    let testedRunner: AgentHarnessTestRunner = { kind: providerApi ? "provider_api" : "local", environmentId: null, image: null, imageDigest: null };
     const environmentId = providerApi ? null : await tests.resolveAdapterTestEnvironmentId(agent.companyId, agent.defaultEnvironmentId, agent.adapterType, agent.adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "copilot");
     if (environmentId) {
       await tests.assertAdapterTestEnvironmentForCompany(agent.companyId, environmentId, agent.adapterType);
@@ -133,9 +145,11 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
         // name may be re-pointed without the allocation pinning it, so it never counts.
         const immutable = image && "image" in image;
         runner = immutable ? { kind: "sandbox", environmentId, ...image } : null;
+        testedRunner = { kind: "sandbox", environmentId, ...harnessRunnerImageIdentity(immutable ? image.image : null) };
       } else if (environment && managedSandboxRequired(await instanceSettingsService(db).getExperimental())) {
         // The test runs in the managed sandbox instead, whose image is not named here.
         runner = null;
+        testedRunner = { kind: "managed_sandbox", environmentId, image: null, imageDigest: null };
       }
       // Run admission refuses these agents before any lease, so verification must too.
       const preconfiguredHome = agent.adapterType === "paperclip_runner" && config.homeMode === "preconfigured";
@@ -231,8 +245,17 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     let status: "released" | "failed" = "failed";
     // A holder, so the account the probe callback records survives control-flow narrowing.
     const probed: { account: { connectionId: string; grantId: string } | null } = { account: null };
+    const operation = agent.lifecycleOperation;
+    const recordLastTest = (result: Pick<AdapterEnvironmentTestResult, "status" | "checks" | "testedAt">, failureCode: string | null) =>
+      recordLastHarnessTest(db, agent.id, snapshot.lifecycleVersion, summarizeHarnessTest(result, {
+        failureCode, runner: testedRunner, lifecycleOperationId: operation?.id ?? null,
+        lifecycleVersion: snapshot.lifecycleVersion, attempts: operation?.attempts ?? null,
+      }));
     try {
-      if (target.fallbackChecks.length) throw Object.assign(new Error("The test environment is unavailable"), { code: "test_environment_unavailable" });
+      if (target.fallbackChecks.length) {
+        await recordLastTest({ status: "fail", checks: target.fallbackChecks, testedAt: new Date().toISOString() }, "test_environment_unavailable");
+        throw Object.assign(new Error("The test environment is unavailable"), { code: "test_environment_unavailable" });
+      }
       const input = { companyId: agent.companyId, adapterType: agent.adapterType,
         config: await permittedWorkingFolderConfig(config, { companyId: agent.companyId, agentId: agent.id }),
         executionTarget: target.executionTarget, environmentName: target.environmentName };
@@ -243,6 +266,8 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
           return tests.testManagedEnvironment(agent.adapterType, { ...input, config: managed.config }, binding!, managed, agent.id);
         })
         : await withRemoteCommandAdapter(agent.adapterType, () => requireServerAdapter(agent.adapterType).testEnvironment(input));
+      // Kept for verifiers on pass and on fail, before the result decides the step.
+      await recordLastTest(result, harnessTestFailureCode(result, assertHarnessTestPassed));
       assertHarnessTestPassed(result);
       status = "released";
       // A passing subscription probe can save the credential it refreshed, which

@@ -5,6 +5,7 @@ import { isCloudManagedInstance } from "./cloud-instance.js";
 import { pluginManifestJson } from "./bundled-plugin-package.js";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { assertDistributionManifestCapabilities, readDistributionPluginCatalog, type DistributionPlugin } from "./distribution-plugin-catalog.js";
+import { reportBundledPluginCapabilityApproval, reportBundledPluginUpgradePending } from "./bundled-plugin-upgrade-pending.js";
 
 /**
  * Bundled plugin auto-provisioning.
@@ -125,6 +126,24 @@ export function resolveManagedBundledPluginKeys(
   env: Record<string, string | undefined> = process.env,
 ): readonly string[] | null {
   return keys ?? (isCloudManagedInstance(env) ? [] : null);
+}
+
+/**
+ * Env var with which a self-hosted operator selects the bundled plugins to
+ * ensure at boot: a comma-separated list of catalog keys, built-in or from
+ * the image's distribution catalog. It replaces the default list, so name
+ * `kubernetes` too when it is wanted. Unknown keys refuse startup, like a
+ * managed `plugins.autoInstall`. A managed config takes precedence.
+ */
+export const SELF_HOSTED_AUTO_INSTALL_ENV_VAR = "PAPERCLIP_PLUGIN_AUTO_INSTALL";
+
+/** The operator's self-hosted key list, or null when the env var is unset. */
+export function resolveSelfHostedAutoInstallKeys(
+  env: Record<string, string | undefined>,
+): string[] | null {
+  const raw = env[SELF_HOSTED_AUTO_INSTALL_ENV_VAR];
+  if (raw === undefined || raw.trim() === "") return null;
+  return [...new Set(raw.split(",").map((key) => key.trim()).filter((key) => key.length > 0))];
 }
 
 export function resolveBundledCatalogRoot(
@@ -340,7 +359,11 @@ async function reconcileBundledPluginManifest(
       },
       "reconciled bundled plugin manifest to the shipped bundle version",
     );
-    return requiresApproval ? "upgrade_pending" : "ok";
+    if (requiresApproval) {
+      reportBundledPluginCapabilityApproval(deps.logger, install.pluginKey, bundleManifest, existing.manifestJson);
+      return "upgrade_pending";
+    }
+    return "ok";
   } catch (err) {
     deps.logger.error(
       { err, pluginKey: install.pluginKey },
@@ -504,7 +527,17 @@ export async function ensureBundledPlugins(
           opts.preservePackagePath,
           opts.autoApproveDistributionCapabilities,
         );
-        if (reconciledStatus === "upgrade_pending" || reconciledStatus === "failed") continue;
+        if (reconciledStatus === "failed") continue;
+        const recoverPendingDistributionPlugin = Boolean(
+          opts.autoApproveDistributionCapabilities &&
+          opts.recoverUpgradePendingDistributionPlugins &&
+          install.distribution &&
+          existing.status === "upgrade_pending",
+        );
+        if (reconciledStatus === "upgrade_pending" || (existing.status === "upgrade_pending" && !recoverPendingDistributionPlugin)) {
+          reportBundledPluginUpgradePending(deps.logger, { pluginId: existing.id, pluginKey: install.pluginKey, previousStatus: existing.status });
+          continue;
+        }
         if (existing.status === "error") {
           await reenableErroredBundledPlugin(existing, install, deps);
           continue;

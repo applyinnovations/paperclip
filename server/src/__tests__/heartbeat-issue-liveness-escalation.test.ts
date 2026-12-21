@@ -23,6 +23,7 @@ import {
   issueThreadInteractions,
   issueTreeHoldMembers,
   issueTreeHolds,
+  issueWorkProducts,
   issues,
   projects,
   projectWorkspaces,
@@ -679,6 +680,168 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     expect(await db.select().from(issueComments)).toHaveLength(1);
     expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
     expect(await db.select().from(activityLog).where(eq(activityLog.action, "issue.review_path_recovery_exhausted"))).toHaveLength(1);
+  });
+
+  describe("review-path repair settlement", () => {
+    const stageId = randomUUID();
+
+    async function seedRepair(opts: {
+      runStatus: string;
+      errorCode?: string;
+      context?: Record<string, unknown>;
+      approvedPolicy?: boolean;
+      pullRequest?: { status: string; reviewState?: string; metadata?: Record<string, unknown> };
+    }) {
+      const companyId = randomUUID();
+      const reviewerId = randomUUID();
+      const executorId = randomUUID();
+      const issueId = randomUUID();
+      await db.insert(companies).values({ id: companyId, name: "Review Co", issuePrefix: `R${companyId.slice(0, 6)}` });
+      await db.insert(agents).values([
+        { id: reviewerId, companyId, name: "Code Reviewer", role: "engineer", adapterType: "codex_local" },
+        { id: executorId, companyId, name: "Engineer", role: "engineer", adapterType: "codex_local" },
+      ]);
+      await db.insert(issues).values({
+        id: issueId, companyId, title: "Repair review path", status: "in_review", assigneeAgentId: reviewerId,
+        ...(opts.approvedPolicy ? {
+          executionPolicy: { mode: "normal", commentRequired: true, stages: [{
+            id: stageId, type: "review", approvalsNeeded: 1, participants: [{ id: randomUUID(), type: "agent", agentId: reviewerId, userId: null }],
+          }] },
+          executionState: {
+            status: "completed", currentStageId: null, currentStageIndex: null, currentStageType: null, currentParticipant: null,
+            returnAssignee: { type: "agent", agentId: executorId, userId: null }, completedStageIds: [stageId],
+            lastDecisionId: null, lastDecisionOutcome: "approved",
+          },
+        } : {}),
+      });
+      if (opts.pullRequest) {
+        await db.insert(issueWorkProducts).values({
+          companyId, issueId, type: "pull_request", provider: "github", title: "PR", url: "https://github.com/acme/app/pull/7",
+          status: opts.pullRequest.status, reviewState: opts.pullRequest.reviewState ?? "none",
+          metadata: { repo: "acme/app", number: 7, ...opts.pullRequest.metadata },
+        });
+      }
+      const [run] = await db.insert(heartbeatRuns).values({
+        companyId, agentId: reviewerId, issueId, status: opts.runStatus, errorCode: opts.errorCode ?? null,
+        finishedAt: new Date(), createdAt: new Date(Date.now() - 60_000),
+        contextSnapshot: { issueId, wakeReason: "issue_review_path_lost", reviewPathRecoveryAttempt: 1, reviewPathConsumedRef: "card-1", ...opts.context },
+      }).returning();
+      return { companyId, reviewerId, executorId, issueId, run: run! };
+    }
+
+    // Mirrors the heartbeat queue: one wake row plus its queued run, under the
+    // same review-path idempotency index.
+    function recordingWakeup(companyId: string, opts?: { refuse?: boolean }) {
+      return vi.fn(async (agentId: string, wake: {
+        reason: string; idempotencyKey?: string | null; payload: Record<string, unknown>; contextSnapshot: Record<string, unknown>;
+      }) => {
+        if (opts?.refuse) return null;
+        const [request] = await db.insert(agentWakeupRequests).values({
+          companyId, agentId, source: "automation", triggerDetail: "system", reason: wake.reason, status: "queued",
+          idempotencyKey: wake.idempotencyKey ?? null, payload: wake.payload,
+        }).returning();
+        const [queued] = await db.insert(heartbeatRuns).values({
+          companyId, agentId, issueId: String(wake.payload.issueId), status: "queued", wakeupRequestId: request!.id,
+          contextSnapshot: wake.contextSnapshot,
+        }).returning();
+        await db.update(agentWakeupRequests).set({ runId: queued!.id }).where(eq(agentWakeupRequests.id, request!.id));
+        return queued!;
+      });
+    }
+
+    it.each([
+      ["failed", "adapter_failed"],
+      ["failed", "setup_failed"],
+      ["cancelled", "cancelled"],
+    ] as const)("re-queues a %s (%s) repair instead of spending the recovery attempt", async (runStatus, errorCode) => {
+      const seeded = await seedRepair({ runStatus, errorCode });
+      const wakeup = recordingWakeup(seeded.companyId);
+      const result = await escalateExhaustedIssueReviewPathRecovery(db, { run: seeded.run, issueId: seeded.issueId, enqueueWakeup: wakeup });
+      expect(result).toMatchObject({ kind: "transient_retry_queued", attempt: 1, runId: expect.any(String) });
+      expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
+      expect(await db.select().from(issueComments)).toHaveLength(0);
+      expect((await db.select().from(issues).where(eq(issues.id, seeded.issueId)))[0]).toMatchObject({ status: "in_review", assigneeAgentId: seeded.reviewerId });
+      const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, seeded.companyId));
+      expect(wake).toMatchObject({
+        agentId: seeded.reviewerId, reason: "issue_review_path_lost",
+        idempotencyKey: expect.stringMatching(/^issue_review_path_lost:.+:transient:1$/),
+        payload: expect.objectContaining({ reviewPathRecoveryAttempt: 1, reviewPathTransientRetryCount: 1, transientFailureRunId: seeded.run.id }),
+      });
+      expect(await db.select().from(activityLog).where(eq(activityLog.action, "issue.review_path_recovery_transient_retry_queued"))).toHaveLength(1);
+      // A replayed finalization of the same run sees the queued repair and does nothing.
+      expect(await escalateExhaustedIssueReviewPathRecovery(db, { run: seeded.run, issueId: seeded.issueId, enqueueWakeup: wakeup })).toBeNull();
+      expect(wakeup).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      ["a repair that completed without a path", { runStatus: "succeeded" }, 0],
+      ["after the transient retries are spent", { runStatus: "failed", errorCode: "adapter_failed", context: { reviewPathTransientRetryCount: 3 } }, 3],
+      ["a failure another attempt cannot fix", { runStatus: "failed", errorCode: "operator_interrupted" }, 0],
+    ] as const)("escalates %s", async (_label, opts, transientRetryCount) => {
+      const seeded = await seedRepair({ ...opts, context: "context" in opts ? { ...opts.context } : undefined });
+      const wakeup = recordingWakeup(seeded.companyId);
+      const result = await escalateExhaustedIssueReviewPathRecovery(db, { run: seeded.run, issueId: seeded.issueId, enqueueWakeup: wakeup });
+      expect(result).toMatchObject({ kind: "escalated" });
+      expect(wakeup).not.toHaveBeenCalled();
+      const [action] = await db.select().from(issueRecoveryActions);
+      expect(action).toMatchObject({
+        kind: "missing_disposition", ownerType: "board", cause: "issue_review_path_lost",
+        evidence: expect.objectContaining({ correctiveRunStatus: opts.runStatus, transientRetryCount }),
+      });
+      expect((await db.select().from(issues).where(eq(issues.id, seeded.issueId)))[0]?.status).toBe("blocked");
+    });
+
+    it("escalates when the transient retry wake is refused", async () => {
+      const seeded = await seedRepair({ runStatus: "failed", errorCode: "adapter_failed" });
+      const wakeup = recordingWakeup(seeded.companyId, { refuse: true });
+      const result = await escalateExhaustedIssueReviewPathRecovery(db, { run: seeded.run, issueId: seeded.issueId, enqueueWakeup: wakeup });
+      expect(result).toMatchObject({ kind: "escalated" });
+      expect(wakeup).toHaveBeenCalledOnce();
+      expect(await db.select().from(issueRecoveryActions)).toHaveLength(1);
+      expect(await db.select().from(activityLog).where(eq(activityLog.action, "issue.review_path_recovery_transient_retry_queued"))).toHaveLength(0);
+    });
+
+    it("completes the task instead of escalating when the linked PR is already merged", async () => {
+      const seeded = await seedRepair({ runStatus: "succeeded", pullRequest: { status: "merged", metadata: { state: "merged" } } });
+      const wakeup = recordingWakeup(seeded.companyId);
+      const result = await escalateExhaustedIssueReviewPathRecovery(db, { run: seeded.run, issueId: seeded.issueId, enqueueWakeup: wakeup });
+      expect(result).toEqual({ kind: "reconciled", outcome: "pr_merged", status: "done" });
+      expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
+      expect((await db.select().from(issues).where(eq(issues.id, seeded.issueId)))[0]?.status).toBe("done");
+      const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, seeded.issueId));
+      expect(comments).toEqual([expect.objectContaining({ authorType: "system", body: expect.stringContaining("already merged") })]);
+      expect(await db.select().from(activityLog).where(eq(activityLog.action, "issue.review_path_reconciled_pr_merged")))
+        .toEqual([expect.objectContaining({ entityId: seeded.issueId, runId: seeded.run.id })]);
+      expect(wakeup).not.toHaveBeenCalled();
+    });
+
+    it("hands an approved, mergeable open PR back to its executor instead of stranding the reviewer", async () => {
+      const seeded = await seedRepair({
+        runStatus: "succeeded", approvedPolicy: true,
+        pullRequest: { status: "active", metadata: { state: "open", mergeable: true, mergeableState: "clean", approval: "SUCCESS" } },
+      });
+      const wakeup = recordingWakeup(seeded.companyId);
+      const result = await escalateExhaustedIssueReviewPathRecovery(db, { run: seeded.run, issueId: seeded.issueId, enqueueWakeup: wakeup });
+      expect(result).toEqual({ kind: "reconciled", outcome: "pr_approved", status: "in_progress" });
+      expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
+      expect((await db.select().from(issues).where(eq(issues.id, seeded.issueId)))[0]).toMatchObject({
+        status: "in_progress", assigneeAgentId: seeded.executorId,
+      });
+      expect(await db.select().from(activityLog).where(eq(activityLog.action, "issue.review_path_reconciled_pr_approved"))).toHaveLength(1);
+      expect(wakeup).toHaveBeenCalledWith(seeded.executorId, expect.objectContaining({ reason: "issue_assigned" }));
+    });
+
+    it.each([
+      ["conflicts", { approvedPolicy: true, pullRequest: { status: "active", metadata: { state: "open", mergeable: false, mergeableState: "dirty" } } }],
+      ["an unapproved review", { pullRequest: { status: "active", metadata: { state: "open", mergeable: true } } }],
+      ["requested changes", { approvedPolicy: true, pullRequest: { status: "changes_requested", reviewState: "changes_requested", metadata: { state: "open" } } }],
+    ] as const)("still escalates when the open PR has %s", async (_label, opts) => {
+      const seeded = await seedRepair({ runStatus: "succeeded", ...opts, pullRequest: { ...opts.pullRequest, metadata: { ...opts.pullRequest.metadata } } });
+      const result = await escalateExhaustedIssueReviewPathRecovery(db, { run: seeded.run, issueId: seeded.issueId, enqueueWakeup: recordingWakeup(seeded.companyId) });
+      expect(result).toMatchObject({ kind: "escalated" });
+      expect((await db.select().from(issues).where(eq(issues.id, seeded.issueId)))[0]).toMatchObject({ status: "blocked", assigneeAgentId: seeded.reviewerId });
+      expect(await db.select().from(activityLog).where(sql`${activityLog.action} like 'issue.review_path_reconciled%'`)).toHaveLength(0);
+    });
   });
 
   it.each(["restart", "transaction_failure", "due_monitor", "claimed_monitor", "expired_monitor", "exhausted_monitor", "disabled_monitor"] as const)("reconciles a committed review repair after %s with a one-connection pool", async (gap) => {

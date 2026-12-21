@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import * as hotRestart from "./hot-restart.js";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
@@ -35,6 +37,7 @@ import { FRESH_CONTINUATION_WINDOW_MS } from "./fresh-continuation-fallback.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { createSystemRecovery } from "./system-recovery-state.js";
 import { requestTaskRetry } from "./task-retry.js";
+import { PROVIDER_ARTIFACT_WAIT_RETRY_REASON } from "./provider-artifact-wait.js";
 import { terminalizeLegacyExecution } from "./legacy-execution-recovery.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
 import { taskAutomaticAttempts } from "./recovery/task-automatic-attempts.js";
@@ -290,6 +293,44 @@ suite("fresh-continuation fallback", () => {
     expect(await issue(f.issueId)).toMatchObject({ status: "blocked" });
   }, 60_000);
 
+  it.each([
+    { providerArtifact: { escalatedReason: "distinct_digests" } },
+    { providerArtifactReplayDenied: true },
+    { providerArtifactAutoRecovery: { attemptedDigest: "new-digest" } },
+    { providerSessionEstablished: true },
+  ])("keeps a protected artifact hold even if the error contains the legacy OpenCode marker (%j)", async evidence => {
+    const code = "runner_remote_provider_artifact_incompatible";
+    const f = await unfinishedRun({ runtime: "native", errorCode: code, holdCause: code,
+      error: `${code}: OpenCode executable is missing from the provider pack` });
+    const hold = await evidenceOf(f.actionId!);
+    await db.update(issueRecoveryActions).set({ evidence: { ...hold.evidence, ...evidence } })
+      .where(eq(issueRecoveryActions.id, hold.id));
+    await settleUnrecoverableExecutions(db);
+    await deliver();
+    expect(await evidenceOf(hold.id)).toMatchObject({ status: "active", evidence });
+    expect(await issue(f.issueId)).toMatchObject({ status: "blocked" });
+    expect(await successors(f.runId)).toHaveLength(0);
+  }, 60_000);
+
+  it.each([
+    { scheduledRetryReason: PROVIDER_ARTIFACT_WAIT_RETRY_REASON },
+    { resultJson: { providerArtifactFailure: { failureCheck: "executable" } } },
+    { contextSnapshot: { providerArtifactWait: { failedDigests: ["failed-pack"] } } },
+  ])("respects a recorded artifact wait on the run despite a legacy launch message (%j)", async marker => {
+    const code = "runner_remote_provider_artifact_incompatible";
+    const f = await unfinishedRun({ runtime: "native", errorCode: code, holdCause: code,
+      error: `${code}: OpenCode executable is missing from the provider pack` });
+    await db.update(heartbeatRuns).set({
+      ...marker,
+      contextSnapshot: { issueId: f.issueId, wakeReason: "issue_assigned", ...marker.contextSnapshot },
+    }).where(eq(heartbeatRuns.id, f.runId));
+    await settleUnrecoverableExecutions(db);
+    await deliver();
+    expect(await evidenceOf(f.actionId!)).toMatchObject({ status: "active" });
+    expect(await issue(f.issueId)).toMatchObject({ status: "blocked" });
+    expect(await successors(f.runId)).toHaveLength(0);
+  }, 60_000);
+
   // Staging: the person had already pressed Retry, and the automatic successor
   // could not carry that authorization forward. That is the system's failure,
   // not the person's: the task continues under its responsible user.
@@ -387,6 +428,9 @@ suite("fresh-continuation fallback", () => {
     const weekOld = await heldBacklog("native_restart_recovery_blocked", 3 * 24 * HOUR);
     const monthOld = await heldBacklog("native_session_interrupted", 28 * 24 * HOUR);
     const providerFailure = await heldBacklog("runner_remote_provider_artifact_incompatible", 2 * HOUR);
+    // A failed recovery run also has a previousRunId. That must not restart a permanent pack failure.
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: providerFailure.issueId, previousRunId: randomUUID() } })
+      .where(eq(heartbeatRuns.id, providerFailure.runId));
     const adapterFailure = await heldBacklog("adapter_failed", 2 * HOUR);
     const untouched = [weekOld, monthOld, providerFailure, adapterFailure];
     const before = await Promise.all(untouched.map(f => evidenceOf(f.actionId!)));
@@ -906,6 +950,15 @@ suite("fresh-continuation fallback", () => {
 
   // The recorded process identity (host, PID space, start time) of this process.
   const liveIdentity = async () => {
+    // A non-root Nix shell provides getconf on PATH only. Supply the actual
+    // clock rate to the Linux reader and still read each PID from /proc.
+    if (process.platform === "linux" && !existsSync("/usr/bin/getconf") && !existsSync("/bin/getconf")) {
+      const clockTicksPerSecond = Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" }));
+      const read = hotRestart.readProcessStartedAt;
+      const probe = vi.spyOn(hotRestart, "readProcessStartedAt").mockImplementation(pid =>
+        read(pid, { linuxProcessStart: { clockTicksPerSecond } }));
+      onTestFinished(() => { probe.mockRestore(); });
+    }
     const startedAt = await observedProcessStartedAt(process.pid);
     if (startedAt === null) throw new Error("This host cannot report this process's start time");
     return { processPid: process.pid, processHostHash: currentProcessSpaceHash(), processStartedAt: new Date(startedAt) };

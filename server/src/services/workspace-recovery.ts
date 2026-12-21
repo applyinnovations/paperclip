@@ -27,7 +27,7 @@ import { persistActivity, publishActivity } from "./activity-log.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 import { TRANSIENT_WORKSPACE_PREPARATION_CODES } from "./failed-preparation-retry.js";
 import { hasVerifiedWorkspaceRepair, readWorkspaceRecovery, type WorkspaceRecovery } from "./workspace-recovery-receipt.js";
-import { withNativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
+import { type NativeWorkspaceFinalizationOwnership, withNativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { readNativeWorkspaceSyncReference, readNativeWorkspaceSyncLocalCwd, resumeNativeWorkspaceSync } from "./native-runtime/native-workspace-sync.js";
 import { classifyNativeWorkspaceFailure, workspaceSaveRestCause } from "./native-runtime/native-workspace-failure.js";
 
@@ -230,7 +230,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
   }
   if (!initial || initial.state === "complete" ||
       (initial.nextAttemptAt !== null && initial.nextAttemptAt > Date.now())) return;
-  const runAttempt = async (ownership: { token: string; assertHeld(): Promise<void> }) => {
+  const runAttempt = async (ownership: NativeWorkspaceFinalizationOwnership) => {
     let current = await loadSystemRecovery(db, input);
     if (!current) return;
     if (current.state === "exhausted") {
@@ -378,7 +378,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             ));
             if (!workspace) throw workspaceSourceBindingFailure("workspace_reference_mismatch");
             const save = () => saveRemoteWorkspace({ db, workspace, runId: input.runId,
-              lease: cleanupLease as EnvironmentLease, target, assertOwned: ownership.assertHeld });
+              lease: cleanupLease as EnvironmentLease, target, signal: ownership.signal, assertOwned: ownership.assertHeld });
             let saved: Awaited<ReturnType<typeof save>>;
             try { saved = await save(); }
             catch (error) {
@@ -429,7 +429,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
               } }).returning({ id: workspaceOperations.id }))[0]!;
             operationId = operation.id;
           } else if (reference) {
-            const copied = await resumeNativeWorkspaceSync({ db, runId: input.runId, target, assertOwnership: ownership.assertHeld });
+            const copied = await resumeNativeWorkspaceSync({ db, runId: input.runId, target, signal: ownership.signal, assertOwnership: ownership.assertHeld });
             if (!copied) throw new SystemRecoveryFailure("snapshot_verification_failed", "service_required");
             const after = await inspectWorkspaceRecoverySource(db, input);
             const finalized = after.sources.find(item => item.lease.id === lease.id)?.reference;

@@ -60,6 +60,7 @@ import { visibleIssueCondition } from "./issue-visibility.js";
 import { parseTaskSearch, runWithTaskSearchContextProbe, taskSearchCtes, taskSearchFieldMatch, taskSearchScore } from "./task-search.js";
 import { listIssueStatusBlockerAttention } from "./issue-status-presentation.js";
 import { sqlPositiveIntLiteral } from "../database-id-filter.js";
+import { runTaskSearchStatement } from "./task-search-jit.js";
 
 export const COMPANY_SEARCH_BRANCH_FETCH_LIMIT = COMPANY_SEARCH_MAX_OFFSET + COMPANY_SEARCH_MAX_LIMIT + 1;
 
@@ -599,12 +600,17 @@ export function companySearchService(db: Db) {
           GROUP BY 2
         `);
 
-        const resultRows = await runWithTaskSearchContextProbe(db, companyId, taskSearch, scope !== "issues", (execDb, contextProbe) =>
-          execDb.execute(sql`
+        const resultRows = await runWithTaskSearchContextProbe(db, companyId, taskSearch, scope !== "issues", (execDb, contextProbe) => {
+          const statement = (executor: Pick<Db, "execute">) => executor.execute(sql`
             ${taskSearchCtes(companyId, taskSearch, scope !== "issues", and(...issueFilters), options?.issueReadCondition, { includeDisplayStatus: true, includeFieldMatchFlags: false, contextProbe })}
             ${sql.join(branches, sql` UNION ALL `)}
-          `) as unknown as Promise<Array<SearchAggregateRow & Omit<IssueSearchRow, "commentSnippet" | "commentId" | "documentSnippet" | "documentTitle" | "documentKey">>>,
-        );
+          `) as unknown as Promise<Array<SearchAggregateRow & Omit<IssueSearchRow, "commentSnippet" | "commentId" | "documentSnippet" | "documentTitle" | "documentKey">>>;
+          // JIT off for the search statement (app-2256): inside the probe's own
+          // transaction directly, otherwise in a transaction of its own.
+          return execDb === db
+            ? runTaskSearchStatement(db, true, statement)
+            : execDb.execute(sql`SET LOCAL jit = off`).then(() => statement(execDb));
+        });
 
         const aggregates: IssueAggregates = {
           typeCounts: { issue: 0, comment: 0, document: 0 },

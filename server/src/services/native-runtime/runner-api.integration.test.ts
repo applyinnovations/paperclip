@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
+import { grantTaskAssignment } from "../../__tests__/helpers/task-assignment.js";
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, writeFile, symlink, mkdir, open } from "node:fs/promises";
+import { chmod, writeFile, symlink, mkdir, mkdtemp, open } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { and, eq, isNotNull } from "drizzle-orm";
 import { agents, agentApiKeys, agentWakeupRequests, activityLog, assets, authUsers, issueAttachments, companyLogos, toolRuntimeMetricCounters, documents, heartbeatRuns, issues, projects, routineDocuments, routineRevisions, routines, runnerApiResponseReservations, companySkills, companySkillVersions, companySkillTestRuns, companyMemberships, principalPermissionGrants, budgetPolicies, companies } from "@paperclipai/db";
@@ -196,7 +197,9 @@ describe("runner API against real HTTP routes", () => {
 
   it.skipIf(!process.env.PAPERCLIP_REQUIRE_RUNNER_API_INTEGRATION && !existsSync(defaultCapabilityRunnerdBinary())).each(["current", "legacy_http"])("runs runnerd → PRP → authority → actual authenticated HTTP (%s receipt)", async (receiptFormat) => {
     const fixture = await server.fixture();
-    const provider = join(server.root, `scripted-api-provider-${receiptFormat}.mjs`);
+    // Each retry creates a new run identity. Its durable state must start empty.
+    const root = await mkdtemp(join(server.root, "runner-"));
+    const provider = join(root, "scripted-api-provider.mjs");
     await writeFile(provider, `#!${process.execPath}
 import { createInterface } from 'node:readline';
 const send = value => process.stdout.write(JSON.stringify(value)+'\\n');
@@ -243,15 +246,18 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
     await chmod(provider, 0o700);
     const bundle = createRunnerdCodexTransport({
       runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: provider, codexArgs: [],
-      stateDirectory: join(server.root, `scripted-runner-${receiptFormat}`), lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
+      stateDirectory: join(root, "state"), lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
       prpIdentity: { runnerInstanceId: "api-test", environmentLeaseId: "api-test-lease", runId: fixture.runId, normalizedSessionId: "api-test-session", turnId: "api-test-turn", itemId: "api-test-item" },
       controlPlaneRegistration: prp => registerRunnerPrpAuthority({ companyId: fixture.companyId, runId: fixture.runId, authority: prp }),
     });
     const results: any[] = [];
+    let idleTimeout: ReturnType<typeof setTimeout> | undefined;
     bundle.transport.setServerRequestHandler(async request => {
       const params = request.params as any;
       const result = await fixture.authority.execute({ tool: params.tool, arguments: params.arguments, callId: params.callId });
       results.push(result);
+      // Bound stalls between results. The test timeout still bounds the full exchange.
+      idleTimeout?.refresh();
       // Match production's dynamicToolResponse: an extra test-only envelope
       // hides collisions between API response fields and PRP tool identity.
       const { apiOperationId, ...receipt } = result as Record<string, unknown>;
@@ -266,13 +272,22 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
       expect(dynamicTools.find(tool => tool.name === "search_api")?.description).toContain("1 to 10");
       await bundle.transport.request("thread/start", { cwd: fixture.workspace, dynamicTools });
       await bundle.transport.request("turn/start", { input: [{ type: "text", text: "Find the project" }] });
-      let timeout: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([
-          (async () => { for await (const notification of bundle.transport.notifications()) if (notification.method === "turn/completed") return; })(),
-          new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error("Native provider did not continue after the API tool result")), 10_000); }),
+          (async () => {
+            for await (const notification of bundle.transport.notifications()) {
+              if (notification.method === "turn/completed") return;
+            }
+            throw new Error("Runner notification stream ended before turn completion");
+          })(),
+          new Promise<never>((_, reject) => {
+            idleTimeout = setTimeout(() => reject(new Error("Native provider stopped making progress during the API calls")), 10_000);
+          }),
         ]);
-      } finally { clearTimeout(timeout); }
+      } finally {
+        clearTimeout(idleTimeout);
+        idleTimeout = undefined;
+      }
       expect(results).toHaveLength(4);
       expect(results[2]).toMatchObject({ status: 200, apiOperationId: "GET /api/companies/{companyId}/projects", data: [{ id: fixture.projectId, name: "Aurora" }] });
       expect(results[3]).toMatchObject({ ok: false, status: 404 });
@@ -1732,6 +1747,7 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
 
   it("creates child tasks after seeding and preserves company numbering", async () => {
     const fixture = await server.fixture();
+    await grantTaskAssignment(server.db, fixture.companyId, fixture.agentId);
     await expect(fixture.authority.execute({ tool: "create_task", callId: "child", arguments: { title: "Verify release notes", description: "Check before shipping.", assigneeActorId: null, idempotencyKey: "child" } })).resolves.toBeDefined();
     const children = (await fixture.snapshot()).issues.filter(issue => issue.parentId === fixture.issueId);
     expect(children).toHaveLength(1);

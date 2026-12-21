@@ -78,6 +78,7 @@ import type {
   PluginHealthDiagnostics,
   PluginConfigValidationResult,
   PluginWebhookInput,
+  PluginWebhookResult,
 } from "./define-plugin.js";
 import type {
   PluginContext,
@@ -705,6 +706,42 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
         },
       },
 
+      githubApp: {
+        async getInstallationToken(options = {}) {
+          return callHost("githubApp.getInstallationToken", {
+            ...(options.companyId ? { companyId: options.companyId } : {}),
+          });
+        },
+        async verifyWebhook(input) {
+          return callHost("githubApp.verifyWebhook", {
+            headers: input.headers,
+            rawBody: input.rawBody,
+          });
+        },
+        async getApprovalsToken(options) {
+          return callHost("githubApp.getApprovalsToken", {
+            repository: options.repository,
+            ...(options.companyId ? { companyId: options.companyId } : {}),
+          });
+        },
+        async recordPushEvidence(input) {
+          return callHost("githubApp.recordPushEvidence", {
+            headers: input.headers,
+            rawBody: input.rawBody,
+          });
+        },
+        async listBranchUpdates(options) {
+          return callHost("githubApp.listBranchUpdates", {
+            repository: options.repository,
+            ref: options.ref,
+            ...(options.afterSha !== undefined ? { afterSha: options.afterSha } : {}),
+            ...(options.cursor !== undefined ? { cursor: options.cursor } : {}),
+            ...(options.limit !== undefined ? { limit: options.limit } : {}),
+            ...(options.companyId ? { companyId: options.companyId } : {}),
+          });
+        },
+      },
+
       environmentTasks: {
         async reportStartupStage(input): Promise<void> {
           await callHost("environmentTasks.reportStartupStage", { taskId: input.taskId, stage: input.stage });
@@ -1005,6 +1042,13 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
           return callHost("issues.listComments", { issueId, companyId });
         },
 
+        async enterReviewStage(input) {
+          return callHost("issues.enterReviewStage", input);
+        },
+        async listExecutionDecisions(issueId: string, companyId: string) {
+          return callHost("issues.listExecutionDecisions", { issueId, companyId });
+        },
+
         async createComment(
           issueId: string,
           body: string,
@@ -1147,6 +1191,17 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
             attachmentId,
             companyId,
             maxBytes: options?.maxBytes ?? null,
+          });
+        },
+
+        async createAttachment(issueId: string, input: import("./types.js").PluginIssueAttachmentCreateInput, companyId: string) {
+          return callHost("issues.createAttachment", {
+            issueId,
+            companyId,
+            filename: input.filename,
+            contentType: input.contentType,
+            contentBase64: input.contentBase64,
+            issueCommentId: input.issueCommentId ?? null,
           });
         },
 
@@ -2148,14 +2203,14 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     await handler(params.job);
   }
 
-  async function handleWebhook(params: PluginWebhookInput): Promise<void> {
+  async function handleWebhook(params: PluginWebhookInput): Promise<PluginWebhookResult | void> {
     if (!plugin.definition.onWebhook) {
       throw Object.assign(
         new Error("handleWebhook is not implemented by this plugin"),
         { code: PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED },
       );
     }
-    await plugin.definition.onWebhook(params);
+    return await plugin.definition.onWebhook(params);
   }
 
   async function handleApiRequest(params: PluginApiRequestInput): Promise<unknown> {

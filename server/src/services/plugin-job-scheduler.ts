@@ -53,6 +53,8 @@ function postgresErrorCode(err: unknown): string | undefined {
   if (typeof record.cause?.code === "string") return record.cause.code;
   return undefined;
 }
+import { withDeadline, PluginJobSchedulerDeadlineError, setActivePluginJobScheduler } from "./plugin-job-scheduler-deadlines.js";
+export { PluginJobSchedulerDeadlineError, activePluginJobSchedulerDiagnostics } from "./plugin-job-scheduler-deadlines.js";
 
 type Job = typeof pluginJobs.$inferSelect;
 type Trigger = "schedule" | "manual" | "retry";
@@ -83,6 +85,13 @@ export interface PluginJobSchedulerOptions {
   tickIntervalMs?: number;
   jobTimeoutMs?: number;
   settlementTimeoutMs?: number;
+  /**
+   * Age after which an unresolved (`pending`/`queued`/`running`) `plugin_job_runs`
+   * row not owned by this scheduler instance is treated as orphaned (e.g. left
+   * behind by a crashed or restarted server process) and marked `failed`.
+   * Defaults to `jobTimeoutMs + settlementTimeoutMs + 60_000`.
+   */
+  staleRunTimeoutMs?: number;
   maxConcurrentJobs?: number;
   /** Optional singleton leader guard gating new scheduled job dispatches. */
   leaderGuard?: PluginJobSchedulerLeaderGuard;
@@ -90,14 +99,34 @@ export interface PluginJobSchedulerOptions {
   leaderScope?: SingletonLeaderScope;
   /** Optional process role (`"all" | "web" | "worker"`). `"web"` skips new scheduled dispatches. */
   processRole?: PaperclipProcessRole;
+  /**
+   * Longest one scheduler tick may take before it is abandoned. A tick that
+   * never settles (for example a database call on a connection that stopped
+   * answering) would otherwise hold the plugin-schedules delivery queue, so no
+   * plugin job ever runs again until the process restarts. Default: 2 minutes.
+   */
+  tickTimeoutMs?: number;
 }
 export interface TriggerJobResult { runId: string; jobId: string }
+export interface SchedulerJobDiagnostics {
+  jobId: string;
+  pluginId: string;
+  jobKey: string;
+  lastStartedAt: string | null;
+  lastFinishedAt: string | null;
+  lastSucceededAt: string | null;
+}
 export interface SchedulerDiagnostics {
   running: boolean;
   activeJobCount: number;
   activeJobIds: string[];
   tickCount: number;
   lastTickAt: string | null;
+  lastTickCompletedAt: string | null;
+  tickFailureCount: number;
+  tickTimeoutCount: number;
+  /** Jobs this process has started since it booted. */
+  jobs: SchedulerJobDiagnostics[];
 }
 export interface PluginJobScheduler {
   start(coordinator: Coordinator): Promise<void>;
@@ -121,7 +150,13 @@ function nextCron(schedule: string, now: Date): Date | null {
 
 export function createPluginJobScheduler(options: PluginJobSchedulerOptions): PluginJobScheduler {
   const { db, jobStore, workerManager, tickIntervalMs = 30_000,
-    jobTimeoutMs = 5 * 60_000, settlementTimeoutMs = 30_000, maxConcurrentJobs = 10 } = options;
+    jobTimeoutMs = 5 * 60_000, settlementTimeoutMs = 30_000, maxConcurrentJobs = 10,
+    tickTimeoutMs = 2 * 60_000 } = options;
+  const staleRunTimeoutMs = options.staleRunTimeoutMs ?? (jobTimeoutMs + settlementTimeoutMs + 60_000);
+  // statement_timeout bounds server-side work only. A connection that stops
+  // answering leaves the client waiting forever, so every wait that holds a
+  // job reservation also has a client-side deadline.
+  const databaseWaitMs = settlementTimeoutMs + 15_000;
   const log = logger.child({ service: "plugin-job-scheduler" });
   let dispatchGuard: PluginJobDispatchGuard | null =
     options.leaderGuard || options.processRole
@@ -137,12 +172,42 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
   const subscriptions = new Map<string, () => void>();
   const unregistered = new Set<string>();
   let worker: ReturnType<typeof registerDeadlineWork> | undefined;
+  let staleTimer: ReturnType<typeof setTimeout> | undefined;
   let running = false;
   let next: number | null = null;
   let tickCount = 0;
   let lastTickAt: Date | null = null;
+  let lastTickCompletedAt: Date | null = null;
+  let tickFailureCount = 0;
+  let tickTimeoutCount = 0;
   let ticking: Promise<void> | undefined;
+  // Each tick owns one generation. Only the current, unaborted generation may
+  // publish `next`, move the stale-run timer, reap or dispatch, so a timed-out
+  // refresh whose reads resolve late cannot overwrite a newer tick's state.
+  let tickGeneration = 0;
+  const jobHistory = new Map<string, { pluginId: string; jobKey: string; lastStartedAt: Date | null;
+    lastFinishedAt: Date | null; lastSucceededAt: Date | null }>();
   const canRun = () => running && options.isBackgroundWorkEnabled?.() !== false;
+
+  function clearStaleTimer() {
+    if (staleTimer !== undefined) {
+      clearTimeout(staleTimer);
+      staleTimer = undefined;
+    }
+  }
+
+  const MAX_INT32_MS = 2_147_483_647;
+
+  function scheduleStaleWake(atMs: number | null, nowMs: number) {
+    clearStaleTimer();
+    if (atMs === null || !canRun()) return;
+    const delayMs = Math.min(MAX_INT32_MS, Math.max(1, atMs - nowMs));
+    staleTimer = setTimeout(() => {
+      staleTimer = undefined;
+      if (canRun()) worker?.wake();
+    }, delayMs);
+    staleTimer.unref?.();
+  }
 
   function track<T>(promise: Promise<T>): Promise<T> {
     const tracked = trackIdleWork(promise);
@@ -154,25 +219,45 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
   async function settle(jobId: string) {
     const entry = pendingSettlements.get(jobId);
     if (!entry) return;
-    entry.running ??= entry.persist().finally(() => { entry.running = undefined; });
-    await entry.running;
+    if (!entry.running) {
+      const attempt: Promise<void> = entry.persist().finally(() => {
+        if (entry.running === attempt) entry.running = undefined;
+      });
+      entry.running = attempt;
+    }
+    const attempt = entry.running;
+    try {
+      await withDeadline(attempt, databaseWaitMs, "plugin job completion write");
+    } catch (err) {
+      // Release a hung write so the next refresh retries it in a new
+      // transaction instead of joining the one that will never finish.
+      if (err instanceof PluginJobSchedulerDeadlineError && entry.running === attempt) entry.running = undefined;
+      throw err;
+    }
     if (pendingSettlements.get(jobId) === entry) pendingSettlements.delete(jobId);
   }
 
   async function execute(job: Job, runId: string, trigger: Trigger) {
     const startedAt = Date.now();
+    const history = jobHistory.get(job.id) ?? { pluginId: job.pluginId, jobKey: job.jobKey,
+      lastStartedAt: null, lastFinishedAt: null, lastSucceededAt: null };
+    jobHistory.set(job.id, history);
+    history.lastStartedAt = new Date(startedAt);
     let error: string | undefined;
     try {
-      await jobStore.markRunning(runId);
-      await workerManager.call(job.pluginId, "runJob", {
+      await withDeadline(jobStore.markRunning(runId), databaseWaitMs, "plugin job start write");
+      // The RPC has its own timeout; this deadline only guards the host side.
+      await withDeadline(workerManager.call(job.pluginId, "runJob", {
         job: { jobKey: job.jobKey, runId, trigger,
           scheduledAt: (trigger === "schedule" ? job.nextRunAt! : new Date()).toISOString() },
-      }, jobTimeoutMs);
+      }, jobTimeoutMs), jobTimeoutMs + databaseWaitMs, `plugin job "${job.jobKey}"`);
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
-      log.error({ jobId: job.id, runId, err }, "plugin job failed");
+      log.error({ jobId: job.id, pluginId: job.pluginId, jobKey: job.jobKey, runId, err }, "plugin job failed");
     }
     const finishedAt = new Date();
+    history.lastFinishedAt = finishedAt;
+    if (error === undefined) history.lastSucceededAt = finishedAt;
     pendingSettlements.set(job.id, { persist: () => db.transaction(async tx => {
       await tx.execute(sql`select set_config('statement_timeout', ${String(settlementTimeoutMs)}, true)`);
       const store = pluginJobStore(tx);
@@ -201,7 +286,7 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     if (trigger === "schedule" && activeJobs.size >= maxConcurrentJobs) return null;
     activeJobs.add(job.id);
     try {
-      const run = await db.transaction(async tx => {
+      const run = await withDeadline(db.transaction(async tx => {
         const [current] = await tx.select().from(pluginJobs).where(eq(pluginJobs.id, job.id)).for("update");
         if (!current || current.status !== "active" || signal?.aborted || !canRun() || unregistered.has(job.pluginId)
           || !workerManager.isRunning(job.pluginId)) return null;
@@ -218,7 +303,9 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
           trigger,
           logs: [formatPluginJobOwnerTag(ownerStamp.bootId)],
         });
-      });
+      // If this write hangs, release the reservation. A run row it commits
+      // later has no executor and is reaped as stale.
+      }), databaseWaitMs, "plugin job dispatch");
       if (!run) {
         activeJobs.delete(job.id);
         worker?.wake();
@@ -233,12 +320,12 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
 
   async function recoverStrandedRuns(
     blocked: Set<string>,
-    signal?: AbortSignal,
-  ): Promise<number | null> {
+    owns: () => boolean = () => true,
+  ): Promise<{ failoverRecheckAt: number | null; staleAt: number | null }> {
     const foreignOutstandingJobIds = [...blocked].filter(
       jobId => !activeJobs.has(jobId) && !pendingSettlements.has(jobId),
     );
-    if (foreignOutstandingJobIds.length === 0) return null;
+    if (foreignOutstandingJobIds.length === 0) return { failoverRecheckAt: null, staleAt: null };
 
     const localBootId = currentControllerBootId();
     const failoverDelayMs = Math.min(
@@ -261,11 +348,16 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
       inArray(pluginJobRuns.status, ["pending", "queued", "running"]),
     ));
 
+    if (!owns()) return { failoverRecheckAt: null, staleAt: null };
     let failoverRecheckAt: number | null = null;
+    // Untagged runs (written before owner tagging) and this process's own orphans
+    // are aged on the app clock; the earliest staleness arms a one-shot wake.
+    let staleAt: number | null = null;
+    const nowMs = Date.now();
     const stillLiveJobIds = new Set<string>();
     let abortedRecovery = false;
     for (const run of staleRows) {
-      if (!canRun() || signal?.aborted) {
+      if (!canRun() || !owns()) {
         abortedRecovery = true;
         break;
       }
@@ -307,7 +399,9 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
           recheckAt = Date.now() + failoverDelayMs;
         }
       } else {
-        ownerDead = Number.isFinite(ageMs) && ageMs >= jobTimeoutMs + settlementTimeoutMs;
+        const runStaleAt = touchedAt.getTime() + staleRunTimeoutMs;
+        ownerDead = runStaleAt <= nowMs;
+        if (!ownerDead) staleAt = staleAt === null ? runStaleAt : Math.min(staleAt, runStaleAt);
       }
       if (!ownerDead) {
         stillLiveJobIds.add(run.jobId);
@@ -370,10 +464,11 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
         }
       }
     }
-    return failoverRecheckAt;
+    return { failoverRecheckAt, staleAt };
   }
 
-  async function refresh(signal?: AbortSignal) {
+  async function refresh(generation: number, signal: AbortSignal) {
+    const owns = () => generation === tickGeneration && !signal.aborted;
     // Always retry local in-memory completion settlements first, even if this
     // process has lost singleton leadership or switched roles: the new leader
     // does not hold this process's in-memory settlement closures, so blocking
@@ -382,30 +477,37 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     const settlementFailure = settlements.find(
       (result): result is PromiseRejectedResult => result.status === "rejected",
     );
+    if (!owns()) return;
 
     if (dispatchGuard?.processRole === "web") {
       next = null;
+      clearStaleTimer();
       if (settlementFailure) throw settlementFailure.reason;
       return;
     }
 
     const scanAndDispatch = async (): Promise<PromiseRejectedResult | undefined> => {
       const jobs = await db.select().from(pluginJobs).where(eq(pluginJobs.status, "active"));
+      if (!owns()) return undefined;
       const runnable = jobs.filter(job => !unregistered.has(job.pluginId) && workerManager.isRunning(job.pluginId)
         && !activeJobs.has(job.id) && !pendingSettlements.has(job.id) && job.schedule && !validateCron(job.schedule));
       const outstanding = runnable.length === 0 ? [] : await db.select({ jobId: pluginJobRuns.jobId })
         .from(pluginJobRuns).where(and(inArray(pluginJobRuns.jobId, runnable.map(job => job.id)),
           inArray(pluginJobRuns.status, ["pending", "queued", "running"])));
+      if (!owns()) return undefined;
       const blocked = new Set(outstanding.map(run => run.jobId));
       const now = new Date();
       // Recover stranded in-flight runs whose owning controller was stopped or
       // fenced before settlement. Only queries when foreign outstanding rows
       // exist for jobs not currently active in this process (zero cost when idle).
-      const failoverRecheckAt = await recoverStrandedRuns(blocked, signal);
+      const { failoverRecheckAt, staleAt } = await recoverStrandedRuns(blocked, owns);
+      if (!owns()) return undefined;
+      scheduleStaleWake(staleAt, Date.now());
       const dispatches: Promise<unknown>[] = [];
-      next = failoverRecheckAt;
+      // `next` is computed locally and published once, by the owning tick only.
+      let nextAt: number | null = failoverRecheckAt;
       for (const job of runnable) {
-        if (!canRun() || signal?.aborted) break;
+        if (!canRun() || !owns()) break;
         if (blocked.has(job.id) || activeJobs.has(job.id) || pendingSettlements.has(job.id)) continue;
         if (!job.nextRunAt) {
           const deadline = nextCron(job.schedule, now);
@@ -416,15 +518,17 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
               await pluginJobStore(tx).updateRunTimestamps(job.id, current.lastRunAt ?? new Date(0), deadline);
             }
           });
+          if (!owns()) break;
           job.nextRunAt = deadline;
         }
         const at = job.nextRunAt.getTime();
         if (at <= now.getTime() && activeJobs.size < maxConcurrentJobs) {
           dispatches.push(dispatch(job, "schedule", signal));
         } else if (activeJobs.size < maxConcurrentJobs) {
-          next = next === null ? at : Math.min(next, at);
+          nextAt = nextAt === null ? at : Math.min(nextAt, at);
         }
       }
+      if (owns()) next = nextAt;
       const results = await Promise.allSettled(dispatches);
       return results.find(
         (result): result is PromiseRejectedResult => result.status === "rejected",
@@ -445,7 +549,10 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
         // deadline so future scheduled ticks are never lost; genuine non-leader
         // states (`peer_is_leader`, `boot_stopped`, `boot_fenced`,
         // `role_ineligible`, `disarmed`) clear `next` so followers stay quiet.
-        next = guarded.reason === "lock_contended" ? Date.now() + tickIntervalMs : null;
+        if (owns()) {
+          next = guarded.reason === "lock_contended" ? Date.now() + tickIntervalMs : null;
+          if (guarded.reason !== "lock_contended") clearStaleTimer();
+        }
       } else {
         dispatchFailure = guarded.value;
       }
@@ -461,14 +568,30 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     if (!canRun()) return Promise.resolve();
     if (ticking) return ticking;
     tickCount++; lastTickAt = new Date();
-    ticking = refresh(signal).finally(() => { ticking = undefined; });
-    return ticking;
+    const generation = ++tickGeneration;
+    // An abandoned refresh must stop dispatching once a newer tick may run.
+    const attempt = new AbortController();
+    const refreshSignal = signal ? AbortSignal.any([signal, attempt.signal]) : attempt.signal;
+    const current: Promise<void> = withDeadline(refresh(generation, refreshSignal), tickTimeoutMs, "plugin job scheduler tick",
+      () => attempt.abort(new Error("Plugin job scheduler tick timed out")))
+      .then(() => { lastTickCompletedAt = new Date(); }, err => {
+        tickFailureCount++;
+        if (err instanceof PluginJobSchedulerDeadlineError) {
+          tickTimeoutCount++;
+          log.error({ err, tickTimeoutMs }, "plugin job scheduler tick timed out; abandoning it");
+        }
+        throw err;
+      })
+      .finally(() => { if (ticking === current) ticking = undefined; });
+    ticking = current;
+    return current;
   }
 
-  return {
+  const scheduler: PluginJobScheduler = {
     async start(coordinator) {
       if (worker) { await worker.ready; return; }
       running = true;
+      setActivePluginJobScheduler(scheduler);
       worker = registerDeadlineWork(coordinator, DELIVERY_QUEUES.pluginSchedules, {
         run: tick, next: async () => next, canRun, retryMs: tickIntervalMs,
         notificationCoalesceMs: tickIntervalMs,
@@ -477,6 +600,8 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     },
     async stop() {
       running = false;
+      setActivePluginJobScheduler(null, scheduler);
+      clearStaleTimer();
       for (const unsubscribe of subscriptions.values()) unsubscribe();
       subscriptions.clear();
       await Promise.allSettled([ticking]);
@@ -526,10 +651,11 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
         if (!job) throw new Error(`Job not found: ${jobId}`);
         if (job.status !== "active") throw new Error(`Job "${job.jobKey}" is not active (status: ${job.status})`);
         if (activeJobs.has(jobId) || pendingSettlements.has(jobId)) throw new Error(`Job "${job.jobKey}" is already running`);
-        const runs = await db.select({ id: pluginJobRuns.id }).from(pluginJobRuns).where(and(
-          eq(pluginJobRuns.jobId, jobId), inArray(pluginJobRuns.status, ["pending", "queued", "running"]),
-        )).limit(1);
-        if (runs.length) throw new Error(`Job "${job.jobKey}" already has a running execution`);
+        // Recover a stranded run (dead owner, or an orphan past staleRunTimeoutMs)
+        // so an operator's manual trigger can unstick the job.
+        const blocked = new Set([jobId]);
+        await recoverStrandedRuns(blocked);
+        if (blocked.has(jobId)) throw new Error(`Job "${job.jobKey}" already has a running execution`);
         if (unregistered.has(job.pluginId) || !workerManager.isRunning(job.pluginId)) throw new Error(`Worker for plugin "${job.pluginId}" is not running`);
         const result = await dispatch(job, trigger);
         if (!result) throw new Error(`Job "${job.jobKey}" is no longer available`);
@@ -541,6 +667,13 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
       dispatchGuard = guard;
     },
     diagnostics: () => ({ running, activeJobCount: activeJobs.size, activeJobIds: [...activeJobs], tickCount,
-      lastTickAt: lastTickAt?.toISOString() ?? null }),
+      lastTickAt: lastTickAt?.toISOString() ?? null,
+      lastTickCompletedAt: lastTickCompletedAt?.toISOString() ?? null,
+      tickFailureCount, tickTimeoutCount,
+      jobs: [...jobHistory].map(([jobId, h]) => ({ jobId, pluginId: h.pluginId, jobKey: h.jobKey,
+        lastStartedAt: h.lastStartedAt?.toISOString() ?? null,
+        lastFinishedAt: h.lastFinishedAt?.toISOString() ?? null,
+        lastSucceededAt: h.lastSucceededAt?.toISOString() ?? null })) }),
   };
+  return scheduler;
 }

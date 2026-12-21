@@ -61,7 +61,7 @@ describe("live sidecar pending request snapshots", () => {
       return { live: true };
     });
     const run = new Function('requireHost', 'readSidecarHostStatusWithin', 'sanitizeRuntimeStatus', 'acpxProviderSessionIdentity', 'inputs', 'permissions', `
-      const request={command:"session.snapshot"}, tools=new Map(), runId="run-1", turnId="turn-1", sequence=7;
+      const request={command:"session.snapshot",params:{}}, tools=new Map(), runId="run-1", turnId="turn-1", sequence=7;
       ${stripTypeScriptTypes(`async function readSnapshot() { ${source.slice(start, end)} }`)}
       return readSnapshot;
     `)(() => host, readStatus, (value: unknown) => value, () => ({ kind: 'acpx' }), inputs, permissions);
@@ -74,12 +74,29 @@ describe("live sidecar pending request snapshots", () => {
     expect(JSON.stringify(snapshot)).not.toContain('hidden');
   });
 
+  it("reads only quota for an explicit refresh and never forwards caller arguments", async () => {
+    const source = readFileSync(new URL("./acpx-runtime-sidecar.ts", import.meta.url), "utf8");
+    const start = source.indexOf('  if (request.command === "session.snapshot") {');
+    const end = source.indexOf('  if (request.command === "session.goal.get") {', start);
+    const readSubscriptionQuota = vi.fn(async () => ({ provider: "google", windows: [] }));
+    const run = new Function("host", "request", `
+      const requireHost = () => host, runId = "run", turnId = "turn";
+      const acpxProviderSessionIdentity = (identity) => identity;
+      ${stripTypeScriptTypes(`async function readSnapshot() { ${source.slice(start, end)} }`)}
+      return readSnapshot;
+    `)({ readSubscriptionQuota, identity: () => "session", binding: () => ({}) }, {
+      command: "session.snapshot", params: { readSubscriptionQuota: true, command: "prompt", home: "/untrusted" },
+    });
+    expect(await run()).toEqual({ identity: "session", runId: "run", turnId: "turn", subscriptionQuota: { provider: "google", windows: [] } });
+    expect(readSubscriptionQuota).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal));
+  });
+
   it("rejects the snapshot when its provider status cannot be verified", async () => {
     const source = readFileSync(new URL("./acpx-runtime-sidecar.ts", import.meta.url), "utf8");
     const start = source.indexOf('  if (request.command === "session.snapshot") {');
     const end = source.indexOf('  if (request.command === "session.goal.get") {', start);
     const run = new Function('requireHost', 'readSidecarHostStatusWithin', 'sanitizeRuntimeStatus', `
-      const request={command:"session.snapshot"};
+      const request={command:"session.snapshot",params:{}};
       ${stripTypeScriptTypes(`async function readSnapshot() { ${source.slice(start, end)} }`)}
       return readSnapshot;
     `)(() => ({}), async () => { throw new Error('provider process lost'); }, (value: unknown) => value);

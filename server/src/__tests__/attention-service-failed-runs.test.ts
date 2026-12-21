@@ -252,7 +252,7 @@ describeAttentionEmbeddedPostgres("attention service: failed runs", () => {
     expect(feed.items.filter((item) => item.sourceKind === "failed_run")).toEqual([]);
   });
 
-  it("hides a failed run only after a newer run of the same agent on the same issue or task", async () => {
+  it("hides failures after a same-agent retry or a successful handoff on the same task", async () => {
     const { companyId, workerId, reviewerId } = await seedCompany("ATK");
     const taskIssueId = await insertIssue({ companyId, identifier: "ATK-1", title: "Task-keyed", status: "in_progress" });
     const issueKeyedId = await insertIssue({ companyId, identifier: "ATK-2", title: "Issue-keyed", status: "in_progress" });
@@ -277,7 +277,7 @@ describeAttentionEmbeddedPostgres("attention service: failed runs", () => {
       run(unkeyedKeptFailureId, reviewerId, "failed", {}, failedAt),
       run(randomUUID(), workerId, "succeeded", { taskId: taskIssueId }, laterAt),
       run(randomUUID(), workerId, "succeeded", { wakeReason: "timer" }, laterAt),
-      run(randomUUID(), reviewerId, "succeeded", { issueId: issueKeyedId }, laterAt),
+      run(randomUUID(), reviewerId, "failed", { issueId: issueKeyedId }, laterAt),
       run(randomUUID(), reviewerId, "succeeded", { issueId: otherIssueId }, laterAt),
       run(randomUUID(), workerId, "succeeded", { issueId: otherIssueId }, laterAt),
       run(randomUUID(), workerId, "succeeded", { issueId: otherIssueId, taskId: issueKeyedId }, laterAt),
@@ -305,6 +305,12 @@ describeAttentionEmbeddedPostgres("attention service: failed runs", () => {
 
     expect(feed.items.filter((item) => item.sourceKind === "failed_run").map((item) => item.subject.id).sort())
       .toEqual([issueKeyedFailureId, unkeyedKeptFailureId].sort());
+
+    // APP-2069: a later successful run by another agent on the same issue supersedes the failure.
+    await db.insert(heartbeatRuns).values(run(randomUUID(), reviewerId, "succeeded", { issueId: issueKeyedId }, laterAt));
+    const afterHandoff = await attentionService(db).list(companyId, { userId: "board-user" });
+    expect(afterHandoff.items.filter(item => item.sourceKind === "failed_run").map(item => item.subject.id))
+      .toEqual([unkeyedKeptFailureId]);
   });
 
   it("keeps newer-run response size bounded despite unrelated retained history", async () => {

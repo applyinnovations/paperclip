@@ -727,7 +727,40 @@ describe("Codex app-server Codex driver", () => {
     });
     await session.startTurn({ message: { role: "user", text: "Continue" } });
     expect(transport.calls.find((call) => call.method === "turn/start")?.params).toMatchObject({ effort: "ultra" });
+    expect(transport.calls.find((call) => call.method === "turn/start")?.params).not.toHaveProperty("cyberAccessProgram");
     await session.close({ reason: "test complete" });
+  });
+
+  it("sends the selected cyberAccessProgram only with Codex turns", async () => {
+    const transport = new FakeCodexTransport();
+    const session = await makeDriver([transport], {
+      model: "gpt-6-sol",
+      reasoningEffort: "medium",
+      cyberAccessProgram: "daybreakBlue",
+    }).openSession({
+      runId: "run-cyber",
+      normalizedSessionId: "session-cyber",
+      workingDirectory: WORKSPACE,
+    });
+    await session.startTurn({ message: { role: "user", text: "Run security sweep" } });
+    expect(transport.calls.find((call) => call.method === "turn/start")?.params).toMatchObject({
+      effort: "medium",
+      cyberAccessProgram: "daybreakBlue",
+    });
+    await session.close({ reason: "test complete" });
+
+    const acpxTransport = new FakeCodexTransport();
+    const acpxSession = await makeDriver([acpxTransport], {
+      driverIdentity: { kind: "acpx_runtime", displayName: "ACPX", version: "test" },
+      cyberAccessProgram: "daybreakBlue",
+    }).openSession({
+      runId: "run-cyber-acpx",
+      normalizedSessionId: "session-cyber-acpx",
+      workingDirectory: WORKSPACE,
+    });
+    await acpxSession.startTurn({ message: { role: "user", text: "Work" } });
+    expect(acpxTransport.calls.find((call) => call.method === "turn/start")?.params).not.toHaveProperty("cyberAccessProgram");
+    await acpxSession.close({ reason: "test complete" });
   });
 
   it("uses negotiated ACP controls through the Codex transport facade", async () => {

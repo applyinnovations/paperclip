@@ -296,6 +296,44 @@ describe("buildPaperclipRunnerConfig", () => {
     });
   });
 
+  it("preserves Codex cyberAccessProgram when selected and omits empty default", () => {
+    expect(buildPaperclipRunnerConfig(makeValues({
+      adapterType: "paperclip_runner",
+      model: "gpt-6-sol",
+      adapterSchemaValues: {
+        provider: "codex",
+        codexPermissionMode: "never",
+        cyberAccessProgram: "daybreakBlue",
+      },
+    }))).toMatchObject({
+      provider: "codex",
+      model: "gpt-6-sol",
+      codexPermissionMode: "never",
+      cyberAccessProgram: "daybreakBlue",
+    });
+
+    const cleared = buildPaperclipRunnerConfig(makeValues({
+      adapterType: "paperclip_runner",
+      model: "gpt-6-sol",
+      adapterSchemaValues: {
+        provider: "codex",
+        codexPermissionMode: "never",
+        cyberAccessProgram: "",
+      },
+    }));
+    expect(cleared).not.toHaveProperty("cyberAccessProgram");
+
+    expect(() => buildPaperclipRunnerConfig(makeValues({
+      adapterType: "paperclip_runner",
+      model: "gpt-6-sol",
+      adapterSchemaValues: {
+        provider: "codex",
+        codexPermissionMode: "never",
+        cyberAccessProgram: "invalid-program",
+      },
+    }))).toThrow("cyberAccessProgram");
+  });
+
   it.each(["modelReasoningEffort", "reasoningEffort", "effort"])("keeps explicit Auto Claude effort cleared over saved %s", key => {
     const config = buildPaperclipRunnerConfig(makeValues({ thinkingEffort: "", adapterSchemaValues: { provider: "acpx", acpxAgent: "claude", [key]: "high" } }));
     for (const effortKey of ["modelReasoningEffort", "reasoningEffort", "effort"]) expect(config).not.toHaveProperty(effortKey);

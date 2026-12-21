@@ -141,6 +141,37 @@ describe("Paperclip Runner native provider configuration", () => {
       .toMatchObject({ provider: "codex", model: "gpt-6-astra", modelReasoningEffort: "high" });
   });
 
+  it("validates and projects Codex cyberAccessProgram while omitting unset values", () => {
+    for (const cyberAccessProgram of ["standard", "daybreakBlue", "daybreakRed"] as const) {
+      expect(resolvePaperclipRunnerNativeProviderInput({
+        backend: "codex_app_server",
+        adapterConfig: { provider: "codex", model: "gpt-6-sol", modelReasoningEffort: "medium", cyberAccessProgram },
+      })).toMatchObject({
+        provider: "codex",
+        model: "gpt-6-sol",
+        codexReasoningEffort: "medium",
+        codexCyberAccessProgram: cyberAccessProgram,
+      });
+    }
+    for (const empty of [undefined, null, ""]) {
+      expect(resolvePaperclipRunnerNativeProviderInput({
+        backend: "codex_app_server",
+        adapterConfig: { provider: "codex", model: "gpt-6-sol", cyberAccessProgram: empty },
+      })).not.toHaveProperty("codexCyberAccessProgram");
+    }
+    for (const invalid of ["daybreak", "daybreak_blue", true, 123]) {
+      expect(() => resolvePaperclipRunnerNativeProviderInput({
+        backend: "codex_app_server",
+        adapterConfig: { provider: "codex", model: "gpt-6-sol", cyberAccessProgram: invalid },
+      })).toThrow("cyberAccessProgram");
+    }
+    const base = { provider: "codex", model: "gpt-6-sol", codexPermissionMode: "never", cyberAccessProgram: "daybreakBlue" };
+    expect(projectPaperclipRunnerTaskConfig("codex_app_server", base, {}))
+      .toMatchObject({ cyberAccessProgram: "daybreakBlue" });
+    expect(projectPaperclipRunnerTaskConfig("codex_app_server", base, { cyberAccessProgram: "standard" }))
+      .toMatchObject({ cyberAccessProgram: "standard" });
+  });
+
   it.each([true, false])("carries Claude task effort while retaining provider and permissions (explicit agent: %s)", explicitAgent => {
     const base = { provider: "acpx", ...(explicitAgent ? { acpxAgent: "claude" } : {}), model: "claude-opus-5-5", modelReasoningEffort: "medium", acpxPermissionMode: "deny-all" };
     const projected = projectPaperclipRunnerTaskConfig("acpx_runtime", base, { effort: "xhigh", provider: "codex", acpxAgent: "pi", acpxPermissionMode: "approve-all" });

@@ -8,6 +8,7 @@ import {
   addAntigravityUsage as addUsage, jsonRecord as record, type Json,
 } from "./antigravity-acp-connection.js";
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
+import { createAntigravityQuotaReader } from "./antigravity-quota.js";
 import { retireAntigravityProcess } from "./antigravity-process.js";
 import { trackAntigravityProcessLineage, type ProcessTableRead } from "./antigravity-process-lineage.js";
 import { antigravityOutsideChange } from "./antigravity-swarm-paths.js";
@@ -369,6 +370,10 @@ export async function openAntigravitySwarmRuntime(
   let turns = 0;
   let active: { cancel(reason?: string): Promise<void>; result: Promise<AcpRuntimeTurnResult> } | null = null;
   let closed = false;
+  const quota = createAntigravityQuotaReader(
+    cliAccount === "matches" && options.launchEnvironment.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === "1" ? options.antigravityStateDirectory : undefined,
+    connection.exited,
+  );
 
   const runTurn = async (input: AcpxRuntimeTurnInput, events: EventQueue, started: () => void): Promise<AcpRuntimeTurnResult> => {
     // Stop is installed before the first await, so no later await can miss it.
@@ -619,6 +624,11 @@ export async function openAntigravitySwarmRuntime(
       // The record is stable per provider session key; the CLI session id is per run and never reloaded.
       return { mode: ANTIGRAVITY_SWARM_MODE, acpxRecordId: `antigravity-cli:${options.providerSessionKey}`, backendSessionId: sessionId, agentSessionId: sessionId };
     },
+    async readSubscriptionQuota(signal) {
+      if (closed || retirement || connection.lost) return null;
+      options.assertWorkspaceHeld?.();
+      return quota.read(signal);
+    },
     async getStatus(): Promise<AcpxModelStatus> {
       return { ...structuredClone(status), models: { currentModelId: model, availableModelIds: [model] } };
     },
@@ -658,6 +668,7 @@ export async function openAntigravitySwarmRuntime(
     },
     async close(): Promise<void> {
       closed = true;
+      await quota.close();
       const turn = active;
       if (turn) { await turn.cancel(); await Promise.race([turn.result, new Promise(resolve => setTimeout(resolve, dependencies.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS))]); }
       await retire();

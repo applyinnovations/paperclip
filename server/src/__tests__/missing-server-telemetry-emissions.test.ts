@@ -1051,6 +1051,11 @@ describeEmbeddedPostgres("missing server telemetry emissions", () => {
 
   it("returns finalizeNativeRun and projectCommittedRun without awaiting emitAgentTaskRun when leaving retryable_failure", async () => {
     const { companyId, agentId } = await seedBaseCompany();
+    // Telemetry stays pending until each race has settled, so a call that
+    // awaited it could never return: the deadline only has to catch that hang.
+    // It is not a latency budget. The database work alone takes about 250 ms
+    // on an idle machine and longer on a loaded test-full shard (APP-6839).
+    const NON_BLOCKING_DEADLINE_MS = 10_000;
     const now = new Date();
 
     // Case 1: projectCommittedRun transitioning failed/retryable_failure -> failed/committed must not await telemetry.
@@ -1133,7 +1138,7 @@ describeEmbeddedPostgres("missing server telemetry emissions", () => {
     try {
       const outcome = await Promise.race([
         projectCommittedRun({ db, run: projRun!, coordinator: projCoordinator! }).then(() => "returned" as const),
-        new Promise<"timed_out">((resolve) => setTimeout(() => resolve("timed_out"), 250)),
+        new Promise<"timed_out">((resolve) => setTimeout(() => resolve("timed_out"), NON_BLOCKING_DEADLINE_MS)),
       ]);
       expect(outcome).toBe("returned");
       expect(telemetryMocks.emitAgentTaskRun).toHaveBeenCalledTimes(1);
@@ -1261,7 +1266,7 @@ describeEmbeddedPostgres("missing server telemetry emissions", () => {
           skipNativeRecoveryNotices: true,
           skipExternalAgentSettlement: true,
         }).then(() => "returned" as const),
-        new Promise<"timed_out">((resolve) => setTimeout(() => resolve("timed_out"), 250)),
+        new Promise<"timed_out">((resolve) => setTimeout(() => resolve("timed_out"), NON_BLOCKING_DEADLINE_MS)),
       ]);
       expect(outcome).toBe("returned");
       expect(telemetryMocks.emitAgentTaskRun).toHaveBeenCalledTimes(1);

@@ -1,3 +1,4 @@
+import { describeDownload } from "../middleware/download-context.js";
 import { Router } from "express";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
@@ -14,7 +15,7 @@ import { redactUnauthorizedRecordActivityRows } from "../services/records/activi
 import { sanitizeRecord } from "../redaction.js";
 import { badRequest, forbidden } from "../errors.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
-import { logActivity } from "../services/activity-log.js";
+import { isReservedActivityAction, logActivity } from "../services/activity-log.js";
 import { issueContextUsage } from "../services/issue-context-usage.js";
 import { contextCompactionService } from "../services/context-compaction.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
@@ -393,6 +394,7 @@ export function activityRoutes(db: Db) {
 
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Content-Disposition", `attachment; filename="agent-audit-${companyId}.csv"`);
+    describeDownload(res, { objectCount: rows.length });
     res.send(auditRowsToCsv(rows));
   });
 
@@ -400,6 +402,9 @@ export function activityRoutes(db: Db) {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    if (isReservedActivityAction(req.body.action)) {
+      throw forbidden("This activity action is written only by Paperclip", { code: "reserved_activity_action" });
+    }
     const normalizedEntityType = typeof req.body.entityType === "string" ? req.body.entityType.trim().toLowerCase() : "";
     const normalizedAction = typeof req.body.action === "string" ? req.body.action.trim().toLowerCase() : "";
     if (normalizedEntityType === "plugin" || normalizedAction.startsWith("plugin.")) {

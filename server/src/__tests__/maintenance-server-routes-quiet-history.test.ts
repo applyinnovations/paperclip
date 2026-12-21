@@ -71,6 +71,6 @@ describeMaintenanceDatabase("assembled maintenance server production wiring (qui
         frames: { before: frames, real: realFrames, after: server.proxy.frames }, transport: { before: transport, real: realTransport, after: server.proxy.transport },
         boundary: "actual startServer, real elapsed 90s plus qualified child clock; pool connection housekeeping reported separately; no active provider/native work, Cloud enrollment, installed plugins, telemetry exporter, announcements or database backup; no host or database suspension claim",
       }, null, 2));
-    } finally { await server.stop(); await fixture.$client.end(); }
+    } finally { await server.stop(); await fixture.$client.end({ timeout: 1 }); }
   });
 });

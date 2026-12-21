@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { grantTaskAssignment } from "./task-assignment.js";
 import type { Express } from "express";
 import { eq } from "drizzle-orm";
 import request from "supertest";
@@ -76,6 +77,7 @@ export function registerTimelineReceiptBoundaryCases(f: Fixture) {
 
   it("projects actual public child creation receipts without admitting unsupported replay keys", async () => {
     const db = f.getDb(); const { companyId, userId, agentAId, agentBId } = await f.seedBase();
+    await grantTaskAssignment(db, companyId, agentAId);
     const parentId = randomUUID(), from = new Date(Date.now() - 1000);
     await db.update(agents).set({ status: "idle" }).where(eq(agents.companyId, companyId));
     await db.insert(issues).values({ id: parentId, companyId, title: "Parent", status: "backlog", assigneeAgentId: agentAId, createdByUserId: userId, createdAt: from });

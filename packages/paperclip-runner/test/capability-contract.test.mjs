@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { resolve } from "node:path";
@@ -6,6 +7,16 @@ import { decodeInventory } from "../scripts/lib/capability-inventory.mjs";
 import { validateRows } from "../scripts/generate-capability-contract.mjs";
 
 const phaseDirectory = resolve(import.meta.dirname, "../generated/capability");
+
+// Check the same source anchors and generated files as a clean runner build.
+for (const [script, ...args] of [
+  ["generate-capability-contract.mjs", "--check"],
+  ["check-capability-inventory.mjs"],
+]) {
+  test(`${script} agrees with the live sources`, () => {
+    execFileSync(process.execPath, [resolve(import.meta.dirname, "../scripts", script), ...args]);
+  });
+}
 
 async function readRows(file) {
   return JSON.parse(await readFile(resolve(phaseDirectory, file), "utf8")).rows;
@@ -18,10 +29,10 @@ test("generated Capability inventory has full source coverage", async () => {
     readRows("eval-traceability.yaml"),
   ]);
 
-  assert.equal(capabilities.length, 161);
+  assert.equal(capabilities.length, 163);
   assert.equal(capabilities.filter(row => row.sourceAnchor.startsWith("skills/paperclip/references/issue-documents.md#")).length, 3);
-  assert.equal(tools.length, 42);
-  assert.equal(evals.length, 106);
+  assert.equal(tools.length, 43);
+  assert.equal(evals.length, 103);
   assert.equal(new Set(evals.map((row) => row.group)).size, 16);
   for (const row of [...capabilities, ...tools, ...evals]) {
     assert.match(row.sourceAnchor, /\S/);

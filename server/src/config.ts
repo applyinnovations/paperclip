@@ -9,6 +9,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { config as loadDotenv } from "dotenv";
 import { resolvePaperclipEnvPath } from "./paths.js";
+import { readWorkspaceRetentionConfig } from "./workspace-retention-config.js";
 import { maybeRepairLegacyWorktreeConfigAndEnvFiles } from "./worktree-config.js";
 import { shouldLoadWorkingDirectoryEnv } from "./env-file-policy.js";
 import { applyEmptyWorktreeSigningSecrets } from "./dev-runner-worktree.js";
@@ -74,6 +75,11 @@ export interface Config extends StorageConfig {
   authPublicBaseUrl: string | undefined;
   chatWebhookPublicBaseUrl: string | undefined;
   authDisableSignUp: boolean;
+  /**
+   * OIDC-only sign-in: every email/password endpoint is refused and startup
+   * fails unless OIDC is configured and reachable. Environment-only, like OIDC.
+   */
+  authDisablePasswordLogin: boolean;
   databaseMode: DatabaseMode;
   databaseUrl: string | undefined;
   databaseMigrationUrl: string | undefined;
@@ -99,10 +105,21 @@ export interface Config extends StorageConfig {
   nativeHarnessBackupExpirationEnabled: boolean;
   nativeHarnessBackupExpirationDryRun: boolean;
   nativeHarnessBackupExpirationDays: number;
+  nativeCheckpointRetentionHours: number;
   nativeRunnerEvidenceRetentionDays: number;
+  /** Days after which finished runs' bulky payload columns are slimmed; 0 disables. */
+  heartbeatRunRetentionDays: number;
   nativeWorkspaceSyncRetentionEnabled: boolean;
   nativeWorkspaceSyncRetentionDryRun: boolean;
   nativeWorkspaceSyncRetentionDays: number;
+  /** Days after which eligible finished runs' non-essential `heartbeat_run_events` rows are pruned; 0 disables. */
+  runUsageReceiptRetentionEnabled: boolean;
+  runUsageReceiptRetentionDryRun: boolean;
+  runUsageReceiptRetentionTierADays: number;
+  runUsageReceiptRetentionTierBDays: number;
+  heartbeatRunEventRetentionDays: number;
+  /** Hours after which high-volume streaming/tool `heartbeat_run_events` rows are pruned early; 0 disables. */
+  heartbeatRunEventVerboseRetentionHours: number;
   gitRestorePointRetentionDays: number;
   gitRestorePointsEnabled: boolean;
   gitRestorePointTerminalDelayDays: number;
@@ -125,6 +142,17 @@ export interface Config extends StorageConfig {
   telemetryEnabled: boolean;
   announcementsEnabled: boolean;
   announcementsFeedUrl: string;
+}
+
+/**
+ * Security switches must not be silently ignored on a typo such as `ture` or
+ * `1`: accept only `true` or `false` (any case), unset or empty meaning false.
+ */
+export function parseStrictBooleanEnv(name: string, raw: string | undefined): boolean {
+  const value = raw?.trim().toLowerCase();
+  if (!value || value === "false") return false;
+  if (value === "true") return true;
+  throw new Error(`${name} must be "true" or "false".`);
 }
 
 let tailscaleAddressForProcess: { address: string | undefined } | undefined;
@@ -246,6 +274,10 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     disableSignUpFromEnv !== undefined
       ? disableSignUpFromEnv === "true"
       : (fileConfig?.auth?.disableSignUp ?? false);
+  const authDisablePasswordLogin = parseStrictBooleanEnv(
+    "PAPERCLIP_AUTH_DISABLE_PASSWORD_LOGIN",
+    process.env.PAPERCLIP_AUTH_DISABLE_PASSWORD_LOGIN,
+  );
   const allowedHostnamesFromEnvRaw = process.env.PAPERCLIP_ALLOWED_HOSTNAMES;
   const allowedHostnamesFromEnv = allowedHostnamesFromEnvRaw
     ? allowedHostnamesFromEnvRaw
@@ -299,23 +331,6 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
       fileDatabaseBackup?.dir ??
       resolveDefaultBackupDir(),
   );
-  // The terminal-workspace reaper waits this many days after an issue tree
-  // becomes terminal before it archives the workspace. A person can reopen the
-  // work inside this window. A value of 0 disables the cooldown and restores
-  // immediate reaping. A negative or non-numeric value falls back to the
-  // default. The day granularity obeys the PAPERCLIP_DB_BACKUP_RETENTION_DAYS
-  // precedent above. The default is 1 day: regenerable files are compacted
-  // after a few hours anyway, so a longer hold only keeps source checkouts of
-  // delivered work, and a recurring task produces one workspace per run.
-  const workspaceReaperCooldownDaysEnv =
-    process.env.PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS?.trim();
-  const workspaceReaperCooldownDaysRaw = Number(workspaceReaperCooldownDaysEnv);
-  const workspaceReaperCooldownDays =
-    workspaceReaperCooldownDaysEnv
-      && Number.isFinite(workspaceReaperCooldownDaysRaw)
-      && workspaceReaperCooldownDaysRaw >= 0
-      ? workspaceReaperCooldownDaysRaw
-      : 1;
   // The terminal-workspace reaper removes regenerable files (installed
   // dependencies, build output, tool caches) from a terminal workspace this
   // many hours after its issue tree becomes terminal. The worktree and every
@@ -348,12 +363,20 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
   const skillVersionRetentionKeepNewest = nonNegativeIntegerEnv("PAPERCLIP_SKILL_VERSION_RETENTION_KEEP", 0);
   const skillVersionRetentionGraceMinutes = nonNegativeIntegerEnv("PAPERCLIP_SKILL_VERSION_RETENTION_GRACE_MINUTES", 60);
   const nativeHarnessBackupExpirationDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_DAYS", 7));
+  const nativeCheckpointRetentionHours = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_NATIVE_CHECKPOINT_RETENTION_HOURS", 6));
   const nativeRunnerEvidenceRetentionDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_NATIVE_RUNNER_EVIDENCE_RETENTION_DAYS", 7));
+  // Finished runs keep their excerpts, rendered context and output copies
+  // only this many days; then heartbeat-run-retention slims them. 0 disables.
+  const heartbeatRunRetentionDays = nonNegativeIntegerEnv("PAPERCLIP_HEARTBEAT_RUN_RETENTION_DAYS", 7);
   const nativeWorkspaceSyncRetentionDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_NATIVE_WORKSPACE_SYNC_RETENTION_DAYS", 7));
-  const gitRestorePointRetentionDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_GIT_RESTORE_POINT_RETENTION_DAYS", 90));
-  const gitRestorePointTerminalDelayDays = nonNegativeIntegerEnv("PAPERCLIP_GIT_RESTORE_POINT_TERMINAL_DELAY_DAYS", 3);
-  const gitRestorePointIdleDays = nonNegativeIntegerEnv("PAPERCLIP_GIT_RESTORE_POINT_IDLE_DAYS", 7);
-  const taskDirectoryOrphanGraceDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_TASK_DIRECTORY_ORPHAN_GRACE_DAYS", 7));
+  // Finished runs keep non-essential `heartbeat_run_events` rows only this many
+  // days (and high-volume streaming/tool rows for the shorter verbose window);
+  // 0 disables event retention.
+  const runUsageReceiptRetentionTierADays = Math.max(3, nonNegativeIntegerEnv("PAPERCLIP_RUN_USAGE_RECEIPT_RETENTION_TIER_A_DAYS", 7));
+  const runUsageReceiptRetentionTierBDays = Math.max(30, runUsageReceiptRetentionTierADays,
+    nonNegativeIntegerEnv("PAPERCLIP_RUN_USAGE_RECEIPT_RETENTION_TIER_B_DAYS", 90));
+  const heartbeatRunEventRetentionDays = nonNegativeIntegerEnv("PAPERCLIP_HEARTBEAT_RUN_EVENT_RETENTION_DAYS", 2);
+  const heartbeatRunEventVerboseRetentionHours = nonNegativeIntegerEnv("PAPERCLIP_HEARTBEAT_RUN_EVENT_VERBOSE_RETENTION_HOURS", 12);
   const bindValidationErrors = validateConfiguredBindMode({
     deploymentMode,
     deploymentExposure,
@@ -388,6 +411,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
       process.env.PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL,
     ),
     authDisableSignUp,
+    authDisablePasswordLogin,
     databaseMode: fileDatabaseMode,
     databaseUrl: process.env.DATABASE_URL ?? fileDbUrl,
     databaseMigrationUrl: process.env.DATABASE_MIGRATION_URL,
@@ -399,14 +423,9 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     databaseBackupIntervalMinutes,
     databaseBackupRetentionDays,
     databaseBackupDir,
-    gitCacheExpirationEnabled: process.env.PAPERCLIP_GIT_CACHE_EXPIRATION_ENABLED === "true",
-    gitBaseExpirationEnabled: process.env.PAPERCLIP_GIT_BASE_EXPIRATION_ENABLED === "true",
-    gitCacheExpirationDryRun: process.env.PAPERCLIP_GIT_CACHE_EXPIRATION_DRY_RUN !== "false",
-    isolatedSourceRehomeEnabled: process.env.PAPERCLIP_ISOLATED_SOURCE_REHOME_ENABLED === "true",
-    isolatedSourceRehomeDryRun: process.env.PAPERCLIP_ISOLATED_SOURCE_REHOME_DRY_RUN === "true",
+    ...readWorkspaceRetentionConfig(process.env),
     nestedCloneMigrationEnabled: process.env.PAPERCLIP_NESTED_CLONE_MIGRATION_ENABLED === "true",
     nestedCloneMigrationDryRun: process.env.PAPERCLIP_NESTED_CLONE_MIGRATION_DRY_RUN === "true",
-    workspaceReaperCooldownDays,
     workspaceCompactionDelayHours,
     skillVersionRetentionEnabled: process.env.PAPERCLIP_SKILL_VERSION_RETENTION_ENABLED !== "false",
     skillVersionRetentionDryRun: process.env.PAPERCLIP_SKILL_VERSION_RETENTION_DRY_RUN === "true",
@@ -415,17 +434,18 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     nativeHarnessBackupExpirationEnabled: process.env.PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED !== "false",
     nativeHarnessBackupExpirationDryRun: process.env.PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_DRY_RUN === "true",
     nativeHarnessBackupExpirationDays,
+    nativeCheckpointRetentionHours,
     nativeRunnerEvidenceRetentionDays,
+    heartbeatRunRetentionDays,
     nativeWorkspaceSyncRetentionEnabled: process.env.PAPERCLIP_NATIVE_WORKSPACE_SYNC_RETENTION_ENABLED !== "false",
     nativeWorkspaceSyncRetentionDryRun: process.env.PAPERCLIP_NATIVE_WORKSPACE_SYNC_RETENTION_DRY_RUN === "true",
     nativeWorkspaceSyncRetentionDays,
-    gitRestorePointRetentionDays,
-    gitRestorePointsEnabled: process.env.PAPERCLIP_GIT_RESTORE_POINTS_ENABLED === "true",
-    gitRestorePointTerminalDelayDays,
-    gitRestorePointIdleDays,
-    taskDirectoryRetentionEnabled: process.env.PAPERCLIP_TASK_DIRECTORY_RETENTION_ENABLED === "true",
-    taskDirectoryRetentionDryRun: process.env.PAPERCLIP_TASK_DIRECTORY_RETENTION_DRY_RUN !== "false",
-    taskDirectoryOrphanGraceDays,
+    runUsageReceiptRetentionEnabled: process.env.PAPERCLIP_RUN_USAGE_RECEIPT_RETENTION_ENABLED !== "false",
+    runUsageReceiptRetentionDryRun: process.env.PAPERCLIP_RUN_USAGE_RECEIPT_RETENTION_DRY_RUN !== "false",
+    runUsageReceiptRetentionTierADays,
+    runUsageReceiptRetentionTierBDays,
+    heartbeatRunEventRetentionDays,
+    heartbeatRunEventVerboseRetentionHours,
     serveUi:
       process.env.SERVE_UI !== undefined
         ? process.env.SERVE_UI === "true"

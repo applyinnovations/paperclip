@@ -28,7 +28,34 @@ export type ExecutionPolicyBootstrapEnv = Record<string, string | undefined>;
 
 export interface ExecutionPolicyBootstrap {
   executionMode: Extract<InstanceExecutionMode, "kubernetes">;
+  /** Sandbox providers also allowed (`PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS`). */
+  allowedSandboxProviders: string[];
   kubernetesConfig: KubernetesEnvironmentConfigInput;
+}
+
+const SANDBOX_PROVIDER_KEY_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
+
+/**
+ * Parse `PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS`: a comma-separated
+ * list of sandbox provider keys (plugin driver keys) that agents may run on
+ * besides Kubernetes. Kubernetes is always allowed, so naming it is an error,
+ * as is any key that cannot be a driver key.
+ */
+function parseAllowedSandboxProviders(value: string | undefined): string[] {
+  const keys = [...new Set(parseList(value) ?? [])];
+  for (const key of keys) {
+    if (!SANDBOX_PROVIDER_KEY_PATTERN.test(key) || key.length > 100) {
+      throw new Error(
+        `PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS entries must be sandbox provider keys (got "${key}").`,
+      );
+    }
+    if (key === "kubernetes") {
+      throw new Error(
+        "PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS lists providers besides kubernetes; kubernetes is always allowed.",
+      );
+    }
+  }
+  return keys;
 }
 
 function parseBool(value: string | undefined): boolean | undefined {
@@ -52,6 +79,42 @@ function parsePositiveIntMs(value: string | undefined): number | undefined {
   return parsed;
 }
 
+const QUANTITY = /^[0-9]+(\.[0-9]+)?(m|k|M|G|T|Ki|Mi|Gi|Ti)?$/;
+
+/**
+ * `PAPERCLIP_K8S_DEFAULT_RESOURCES`: JSON `{"requests": {"cpu", "memory"},
+ * "limits": {"cpu", "memory"}}` with Kubernetes quantities, for each Sandbox
+ * pod. Unknown keys or malformed quantities throw, so a typo fails the boot
+ * instead of silently leaving the plugin's defaults in place.
+ */
+function parseDefaultResources(value: string | undefined): KubernetesEnvironmentConfigInput["defaultResources"] | undefined {
+  const raw = value?.trim();
+  if (!raw) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("PAPERCLIP_K8S_DEFAULT_RESOURCES must be JSON.");
+  }
+  const fail = (why: string): never => {
+    throw new Error(`PAPERCLIP_K8S_DEFAULT_RESOURCES ${why}.`);
+  };
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) fail("must be an object");
+  const out: NonNullable<KubernetesEnvironmentConfigInput["defaultResources"]> = {};
+  for (const [section, entries] of Object.entries(parsed as Record<string, unknown>)) {
+    if (section !== "requests" && section !== "limits") fail(`has an unknown key "${section}"`);
+    if (!entries || typeof entries !== "object" || Array.isArray(entries)) fail(`"${section}" must be an object`);
+    const quantities: { cpu?: string; memory?: string } = {};
+    for (const [resource, quantity] of Object.entries(entries as Record<string, unknown>)) {
+      if (resource !== "cpu" && resource !== "memory") fail(`"${section}" has an unknown resource "${resource}"`);
+      if (typeof quantity !== "string" || !QUANTITY.test(quantity)) fail(`"${section}.${resource}" must be a Kubernetes quantity`);
+      quantities[resource as "cpu" | "memory"] = quantity as string;
+    }
+    out[section as "requests" | "limits"] = quantities;
+  }
+  return out;
+}
+
 function parseList(value: string | undefined): string[] | undefined {
   if (value === undefined) return undefined;
   const items = value
@@ -59,6 +122,47 @@ function parseList(value: string | undefined): string[] | undefined {
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
   return items.length > 0 ? items : undefined;
+}
+
+/**
+ * `PAPERCLIP_K8S_EGRESS_PROXY_URL`, `PAPERCLIP_K8S_EGRESS_PROXY_ENFORCEMENT`
+ * (`observe` | `enforce`, no default) and optional
+ * `PAPERCLIP_K8S_EGRESS_PROXY_NO_PROXY` (comma-separated). Required together
+ * with `PAPERCLIP_K8S_EGRESS_MODE=proxy` and rejected without it, so a
+ * half-applied config fails at boot instead of at the first sandbox.
+ */
+function parseEgressProxy(
+  env: ExecutionPolicyBootstrapEnv,
+  egressMode: string | undefined,
+): KubernetesEnvironmentConfigInput["egressProxy"] {
+  const url = env.PAPERCLIP_K8S_EGRESS_PROXY_URL?.trim();
+  const enforcement = env.PAPERCLIP_K8S_EGRESS_PROXY_ENFORCEMENT?.trim();
+  const noProxy = parseList(env.PAPERCLIP_K8S_EGRESS_PROXY_NO_PROXY);
+  if (egressMode !== "proxy") {
+    if (url || enforcement || noProxy) {
+      throw new Error("PAPERCLIP_K8S_EGRESS_PROXY_* only applies with PAPERCLIP_K8S_EGRESS_MODE=proxy.");
+    }
+    return undefined;
+  }
+  if (!url) {
+    throw new Error("PAPERCLIP_K8S_EGRESS_MODE=proxy requires PAPERCLIP_K8S_EGRESS_PROXY_URL.");
+  }
+  if (enforcement !== "observe" && enforcement !== "enforce") {
+    throw new Error(
+      `PAPERCLIP_K8S_EGRESS_MODE=proxy requires PAPERCLIP_K8S_EGRESS_PROXY_ENFORCEMENT to be "observe" or "enforce" (got "${enforcement ?? ""}").`,
+    );
+  }
+  // Server callbacks and Runner WebSocket connections must stay direct even
+  // when the deployment exposes them under public hostnames.
+  const bypass = new Set(noProxy);
+  for (const key of ["PAPERCLIP_PUBLIC_URL", "PAPERCLIP_RUNNER_PUBLIC_URL"]) {
+    const endpoint = env[key]?.trim();
+    if (!endpoint) continue;
+    const host = URL.parse(endpoint)?.hostname;
+    if (!host) throw new Error(`${key} must include a hostname for proxy bypass.`);
+    bypass.add(host);
+  }
+  return { url, enforcement, noProxy: [...bypass] };
 }
 
 /**
@@ -71,7 +175,14 @@ export function parseExecutionPolicyBootstrapEnv(
   env: ExecutionPolicyBootstrapEnv,
 ): ExecutionPolicyBootstrap | null {
   const raw = env.PAPERCLIP_EXECUTION_MODE?.trim();
-  if (!raw || raw === "any") return null;
+  if (!raw || raw === "any") {
+    if (env.PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS?.trim()) {
+      throw new Error(
+        "PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS only applies with PAPERCLIP_EXECUTION_MODE=kubernetes.",
+      );
+    }
+    return null;
+  }
   if (raw !== "kubernetes") {
     throw new Error(
       `PAPERCLIP_EXECUTION_MODE must be "kubernetes" or "any" (got "${raw}").`,
@@ -96,13 +207,15 @@ export function parseExecutionPolicyBootstrapEnv(
 
   const egressMode = env.PAPERCLIP_K8S_EGRESS_MODE?.trim();
   if (egressMode) {
-    if (egressMode !== "cilium" && egressMode !== "standard") {
+    if (egressMode !== "cilium" && egressMode !== "standard" && egressMode !== "proxy") {
       throw new Error(
-        `PAPERCLIP_K8S_EGRESS_MODE must be "cilium" or "standard" (got "${egressMode}").`,
+        `PAPERCLIP_K8S_EGRESS_MODE must be "cilium", "standard" or "proxy" (got "${egressMode}").`,
       );
     }
     kubernetesConfig.egressMode = egressMode;
   }
+  const egressProxy = parseEgressProxy(env, egressMode);
+  if (egressProxy) kubernetesConfig.egressProxy = egressProxy;
 
   const runtimeClassName = env.PAPERCLIP_K8S_RUNTIME_CLASS_NAME?.trim();
   if (runtimeClassName) kubernetesConfig.runtimeClassName = runtimeClassName;
@@ -112,6 +225,9 @@ export function parseExecutionPolicyBootstrapEnv(
 
   const imageRegistry = env.PAPERCLIP_K8S_IMAGE_REGISTRY?.trim();
   if (imageRegistry) kubernetesConfig.imageRegistry = imageRegistry;
+
+  const defaultResources = parseDefaultResources(env.PAPERCLIP_K8S_DEFAULT_RESOURCES);
+  if (defaultResources) kubernetesConfig.defaultResources = defaultResources;
 
   const rpcTimeoutMs = parsePositiveIntMs(env.PAPERCLIP_K8S_RPC_TIMEOUT_MS);
   if (rpcTimeoutMs !== undefined) kubernetesConfig.timeoutMs = rpcTimeoutMs;
@@ -128,7 +244,13 @@ export function parseExecutionPolicyBootstrapEnv(
   const adapters = parseAdapterRegistryEnv(env);
   if (adapters) kubernetesConfig.adapters = adapters;
 
-  return { executionMode: "kubernetes", kubernetesConfig };
+  return {
+    executionMode: "kubernetes",
+    allowedSandboxProviders: parseAllowedSandboxProviders(
+      env.PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS,
+    ),
+    kubernetesConfig,
+  };
 }
 
 /**
@@ -143,7 +265,11 @@ export async function applyExecutionPolicyBootstrap(
   const instanceSettings = instanceSettingsService(db);
   const environments = environmentService(db);
 
-  await instanceSettings.updateGeneral({ executionMode: bootstrap.executionMode });
+  // Written on every boot, so removing a provider from the env revokes it.
+  await instanceSettings.updateGeneral({
+    executionMode: bootstrap.executionMode,
+    allowedSandboxProviders: bootstrap.allowedSandboxProviders,
+  });
 
   const companyIds = await instanceSettings.listCompanyIds();
   let configured = 0;
@@ -164,10 +290,12 @@ export async function applyExecutionPolicyBootstrap(
   logger.info(
     {
       executionMode: bootstrap.executionMode,
+      allowedSandboxProviders: bootstrap.allowedSandboxProviders,
       companiesConfigured: configured,
       backend: bootstrap.kubernetesConfig.backend,
       runtimeClassName: bootstrap.kubernetesConfig.runtimeClassName,
       egressMode: bootstrap.kubernetesConfig.egressMode,
+      egressProxyEnforcement: bootstrap.kubernetesConfig.egressProxy?.enforcement,
     },
     "applied forced Kubernetes execution policy",
   );

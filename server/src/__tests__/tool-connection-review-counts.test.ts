@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import { beforeAll, afterAll, describe, expect, it } from "vitest";
-import { createDb, companies, toolActionRequests, toolCatalogEntries, toolConnections, toolInvocations } from "@paperclipai/db";
+import { closeTestDatabase, createDb, companies, toolActionRequests, toolCatalogEntries, toolConnections, toolInvocations } from "@paperclipai/db";
 import { startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 import { createConnectionReviewCountsFixture } from "./helpers/tool-connection-review-counts-fixture.js";
 import { createToolAppAttention } from "../services/tool-access/catalog/attention.js";
@@ -11,7 +11,7 @@ describe("connection review counts on PostgreSQL", () => {
   let database: Awaited<ReturnType<typeof startRecoveryPostgres>>;
   let db: ReturnType<typeof createDb>;
   beforeAll(async () => { database = await startRecoveryPostgres("connection-review-counts-"); db = createDb(database.connectionString); }, 90_000);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
+  afterAll(async () => { await closeTestDatabase(db, database); });
   it("preserves the complete legacy badge projection without fanout and recomputes after changes", async () => {
     const f = await createConnectionReviewCountsFixture(db);
     const legacy = createToolAppAttention(db, () => new Date());

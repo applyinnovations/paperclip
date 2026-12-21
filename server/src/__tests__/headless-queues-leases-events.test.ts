@@ -61,6 +61,7 @@ import { issueThreadInteractionService } from "../services/issue-thread-interact
 import { issueService } from "../services/issues.js";
 import { recoveryService } from "../services/recovery/service.js";
 import {
+  closeTestDatabase,
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
@@ -149,8 +150,7 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
 
   afterAll(async () => {
     await closeServer(server);
-    await db?.$client.end();
-    await tempDb?.cleanup();
+    await closeTestDatabase(db, tempDb);
   });
 
   async function seedCompanyAndChannel(channelPath = "eng") {

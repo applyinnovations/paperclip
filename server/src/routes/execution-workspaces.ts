@@ -76,6 +76,14 @@ import {
   workspaceLoginHandoffFailureStatus,
 } from "../services/workspace-login-handoff-issuer.js";
 import { conflict, unprocessable } from "../errors.js";
+import { logWakeError } from "../services/deferred-execution-wait.js";
+import {
+  cleanupArchivedIsolatedTaskDirectory,
+  isIsolatedTaskDirectoryWorkspace,
+  mayBeIsolatedTaskDirectoryWorkspace,
+} from "../services/isolated-task-directory-retention.js";
+import { getStorageService } from "../storage/index.js";
+import { currentWatermarkRestorePoints, readWorkspaceRetentionConfig } from "../workspace-retention-config.js";
 
 const WORKSPACE_CONTROL_OUTPUT_MAX_CHARS = 256 * 1024;
 
@@ -1213,8 +1221,8 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
           rescueRef: result.rescueRef?.branchName ?? null,
         },
       }).catch((err) =>
-        logger.warn(
-          { err, issueId: result.restoredSourceIssue?.id, agentId: result.restoredSourceIssue?.assigneeAgentId },
+        logWakeError(logger, err,
+          { issueId: result.restoredSourceIssue?.id, agentId: result.restoredSourceIssue?.assigneeAgentId },
           "failed to wake agent after execution workspace quarantine restore",
         ));
     }
@@ -1416,6 +1424,31 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
             } else {
               // A resume reopened the workspace. Return the current (active) row.
               workspace = (await svc.getById(id)) ?? workspace;
+            }
+          }
+          if (cleanupResult.cleaned && workspace.status === "archived"
+            && mayBeIsolatedTaskDirectoryWorkspace(workspace)
+            && await isIsolatedTaskDirectoryWorkspace(workspace)) {
+            try {
+              const restorePoint = readWorkspaceRetentionConfig().gitRestorePointsEnabled
+                ? (() => {
+                    const storage = getStorageService();
+                    return currentWatermarkRestorePoints({ storage, storageProvider: storage.provider });
+                  })()
+                : undefined;
+              const taskDirCleanup = await cleanupArchivedIsolatedTaskDirectory(db, workspace, {
+                now: closedAt,
+                capturedGeneration,
+                restorePoint,
+              });
+              if (taskDirCleanup.outcome === "preserved_and_removed") {
+                workspace = (await svc.getById(id)) ?? workspace;
+              }
+            } catch (taskDirError) {
+              logger.warn(
+                { err: taskDirError, executionWorkspaceId: workspace.id, cwd: workspace.cwd },
+                "archived isolated task directory cleanup failed; background retention or pressure sweep will retry",
+              );
             }
           }
         }

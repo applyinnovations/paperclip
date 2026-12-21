@@ -1,4 +1,5 @@
 import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
+import { PROVIDER_ARTIFACT_WAIT_KEY, type ProviderArtifactWait } from "../provider-artifact-wait.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
@@ -38,14 +39,19 @@ import {
 import { isReplacedPreparation, isServerReplacementInterruption } from "../server-replacement-interruption.js";
 import { failedPreparationOwnsBoundedRetry, isInteractionOwnedTransientSetupCode, isTransientWorkspacePreparationCode } from "../failed-preparation-retry.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
+import { WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
+import { RUN_MCP_UNAVAILABLE_CODE } from "../run-mcp-availability.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "../repository-catalog-unavailable-error.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "../reviewed-chat-binding-diagnostics.js";
+import { KUBERNETES_API_UNAVAILABLE_CODE } from "../kubernetes-api-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY, RUNNER_REVISION_WAIT_RETRY_REASON } from "../runner-revision-mismatch.js";
 import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../../storage/storage-unavailable.js";
 import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY } from "../workspace-provider-failure.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitFor, environmentProviderWaitRetry } from "../environment-provider-wait.js";
+import { recordEnvironmentProviderWaitDecision } from "../environment-provider-wait-metrics.js";
+import { sandboxLostRetryBudgetSpent, withSandboxLostRetry } from "./sandbox-lost-retry.js";
 import { randomUUID } from "node:crypto";
 import {
   and,
@@ -145,7 +151,7 @@ export interface HeartbeatRetryDependencies {
     agentId: string,
     outcome: "succeeded" | "interrupted" | "failed" | "cancelled" | "timed_out",
     failureReason?: string | null,
-    options?: { keepIdleOnFailure?: boolean; wasFirstHeartbeat?: boolean },
+    options?: { keepIdleOnFailure?: boolean; wasFirstHeartbeat?: boolean; providerArtifactError?: Record<string, unknown> },
   ) => Promise<void>;
   getWorktreeExecutionCutoff: () => Promise<Date | null>;
   applyRunDispatchPostCommitEffects: (effects: PostCommitEffect[]) => void;
@@ -200,14 +206,14 @@ export function failedRunRetryBudgetSpent(run: Parameters<typeof executionFailur
   // A restart or replacement is not a failure: only its own bound applies
   // (the same lane choice as scheduleBoundedRetryForRun).
   if (usesServerRestartLane(run)) return serverRestartBudgetSpent(run, now);
-  return run.errorCode === RUNNER_REVISION_MISMATCH_CODE
+  return sandboxLostRetryBudgetSpent(run) ?? (run.errorCode === RUNNER_REVISION_MISMATCH_CODE
     ? executionRetryAttemptCount(run, RUNNER_REVISION_WAIT_RETRY_REASON) >= RUNNER_REVISION_MISMATCH_RETRY.maxAttempts
     : run.errorCode === STORAGE_UNAVAILABLE_CODE
       ? executionRetryAttemptCount(run, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON) >= STORAGE_UNAVAILABLE_RETRY.maxAttempts
       : run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
         ? executionRetryAttemptCount(run, WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason) >= WORKSPACE_RUNTIME_UPDATING_RETRY.maxAttempts
         : executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS
-        || executionRetryAttemptCount(run, INTERRUPTED_PREPARATION_RETRY_REASON) >= INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS;
+          || executionRetryAttemptCount(run, INTERRUPTED_PREPARATION_RETRY_REASON) >= INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS);
 }
 
 const INTERACTION_CONTINUATION_INFRA_MAX_ATTEMPTS = 2;
@@ -410,8 +416,12 @@ function isRetryableInteractionContinuationInfrastructureFailure(
   if (
     run.errorCode === WORKSPACE_VALIDATION_FAILURE_CODE ||
     run.errorCode === "process_lost" ||
+    // Same rule as a lost process: the retry resumes the saved session on the
+    // same workspace once the original sandbox execution is proven stopped.
+    run.errorCode === KUBERNETES_API_UNAVAILABLE_CODE ||
     run.errorCode === CONTROLLER_LEASE_LOST_FAILURE_CODE ||
     isInteractionOwnedTransientSetupCode(run.errorCode) ||
+    run.errorCode === RUN_MCP_UNAVAILABLE_CODE ||
     run.errorCode === RUNNER_REVISION_MISMATCH_CODE ||
     run.errorCode === STORAGE_UNAVAILABLE_CODE
   ) {
@@ -511,6 +521,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       wakeReason?: string;
       maxAttempts?: number;
       delayMs?: number;
+      providerArtifactWait?: ProviderArtifactWait;
       preserveWakeContext?: boolean;
       forceFreshSession?: boolean;
     },
@@ -544,6 +555,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       const providerWait = environmentProviderWaitRetry(run, opts?.now ?? new Date());
       if (providerWait) opts = { ...providerWait, ...opts };
     }
+    opts = withSandboxLostRetry(run, opts);
     if (await failedRunWorkspaceHoldRefusesStart(db, run, (opts?.now ?? new Date()).getTime())) {
       return { outcome: "not_scheduled" as const, reason: REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
         errorCode: REMOTE_WORKSPACE_WRITER_PENDING_CODE, issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
@@ -671,6 +683,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         payload: exhaustion,
         retryExhaustion: exhaustion,
       });
+      if (retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) {
+        recordEnvironmentProviderWaitDecision("exhausted", run, { attempt: consumedAttempts, maxAttempts });
+      }
       // An answered interaction whose preparation wait ran out gets the same handoff as an exhausted interaction retry.
       if (retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON || ((retryReason === STORAGE_UNAVAILABLE_WAIT_RETRY_REASON
           || retryReason === WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason)
@@ -815,6 +830,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const retryContextSnapshot: Record<string, unknown> = withRecoveryContext(
       {
         ...contextSnapshot,
+        ...(opts?.providerArtifactWait ? { [PROVIDER_ARTIFACT_WAIT_KEY]: opts.providerArtifactWait } : {}),
         executionRetryAccounting: accountingForScheduledRetry(run, retryReason, schedule.attempt, now),
         retryOfRunId: run.id,
         ...(opts?.preserveWakeContext
@@ -1488,6 +1504,15 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         maxAttempts: schedule.maxAttempts,
         reusedExisting: true,
       };
+    }
+
+    if (retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) {
+      recordEnvironmentProviderWaitDecision("requeued", run, {
+        retryRunId: retryRun.id,
+        attempt: schedule.attempt,
+        maxAttempts: schedule.maxAttempts,
+        delayMs: schedule.delayMs,
+      });
     }
 
     await appendRunEvent(run, {

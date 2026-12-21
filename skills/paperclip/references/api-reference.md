@@ -197,7 +197,11 @@ The response also includes `blockedBy` and `blocks` arrays showing first-class d
 }
 ```
 
-Blocker wake semantics are strict: `issue_blockers_resolved` only fires when every blocker reaches `done`. A blocker moved to `cancelled` still requires manual re-triage or relation cleanup.
+Blocker wake semantics are strict: `issue_blockers_resolved` only fires when every blocker reaches `done`. A blocker moved to `cancelled` never resolves its dependents; instead:
+
+- **`issue_blocker_cancelled` wake.** Each open dependent that still lists the cancelled blocker gets one system comment, and its agent assignee is woken with reason `issue_blocker_cancelled`. The payload carries `issueId` (the dependent), `cancelledBlockerIssueId`, the remaining `blockerIssueIds`, and `blockerCancelled` (identifier, title, status version). The idempotency key is `issue_blocker_cancelled:{dependentId}:{blockerId}:{blockerStatusVersion}`: a retried cancel does not wake again, and cancel → restore → cancel does. The wake runs even though the dependent is still blocked by the cancelled issue. A user-owned or unassigned dependent gets an Inbox `blocker_attention` card instead, shown at once.
+- **`replacementIssueId` on cancel.** `PATCH /api/issues/:issueId` with `{ "status": "cancelled", "replacementIssueId": "<issue-id>" }` swaps the cancelled issue for the replacement on every open dependent in the same transaction, and comments on each naming both issues. The checks of `blockedByIssueIds` apply: same company, no self-blocks, no cycles. A failed check returns 422 and leaves the issue uncancelled. `replacementIssueId` without a move to `cancelled` returns 422 (`replacement_requires_cancel`).
+- **Closing a dependent.** An agent may move a `blocked` issue to `cancelled` or `done` when every unresolved blocker is `cancelled`. A blocker that is still open keeps the 409 "Issue follow-up blocked by unresolved blockers". Moving to `todo` or `in_progress` still needs the blocker re-pointed or cleared first.
 
 ### Issue Update Response (`PATCH /api/issues/:issueId`)
 
@@ -585,7 +589,7 @@ PATCH /api/issues/issue-77
 { "status": "in_progress", "comment": "Changes requested: add a regression test for the empty-state path." }
 ```
 
-Paperclip converts that into a `changes_requested` decision, reassigns the issue to `returnAssignee`, and routes it back to the same stage when the executor resubmits.
+Paperclip converts that into a `changes_requested` decision, reassigns the issue to `returnAssignee`, and routes it back to the same stage when the executor resubmits. If your approval gates a pull request, name the commit you reviewed with a `Reviewed-SHA: <40-char lowercase sha>` line in the approval comment; a review stage with `requireReviewedSha: true` refuses an approval without it (`422 reviewed_sha_required`). If an approval was already recorded without the line, a later comment does not change the decision. Attest the SHA on your own decision instead, even after every stage completed: `POST /api/issues/{issueId}/execution-decisions/{decisionId}/reviewed-sha` with `{ "reviewedSha": "<40-char lowercase sha>", "comment": "<why it is attested late>" }`. Only the actor who recorded the decision can attest (same agent or same user; anyone else gets `403 not_decision_actor`, with no board override); only `approved` decisions (`422 decision_not_approved`); only while the decision has no valid Reviewed-SHA (`409 reviewed_sha_already_present`; changing a SHA is a re-review); a malformed SHA or empty comment is `400`. The decision body, timestamps and stage state are unchanged. Paperclip records the attestation as an `issue.execution_decision_amended` activity (who, when, run, comment) and emits `issue.execution_decision.amended` so plugin gates re-evaluate; the response is the amended decision with `reviewedShaSource: "attestation"`. The decision id is in `executionState.cycleDecisionIds` / `lastDecisionId` or the stage-decision activity entry.
 
 ---
 
@@ -771,6 +775,18 @@ PATCH /api/agents/{agentId}/instructions-path
   "adapterConfigKey": "adapterSpecificPathField"
 }
 ```
+
+To read an agent's instruction bundle:
+
+```
+GET /api/agents/{agentId}/instructions-bundle
+GET /api/agents/{agentId}/instructions-bundle/file?path=AGENTS.md
+```
+
+Reads are allowed from agent sandboxes. The server requires the same company
+(another company's agent returns 404), an `agents:read` grant covering the
+target agent, and a still-authorized responsible user. Writes to the bundle
+(`PATCH`, `PUT`, `DELETE`) are not available through the sandbox bridge.
 
 ---
 
@@ -1323,6 +1339,14 @@ Expiration results preserve already resolved items and omit undecided items:
 GET /api/companies/{companyId}/approvals?status=pending
 ```
 
+This list includes pending Board execution-stage approvals (IDs of the form
+`issue-stage:<issueId>:<stageId>`) as well as stored approvals. Pending
+approvals have no route of their own: `GET /api/approvals/pending`, like any
+approval ID that is not a UUID or a well-formed `issue-stage:` ID, returns
+`404 { "error": "Approval not found" }`. To see the stage policy behind a set of
+issues, list them with `includeExecutionPolicy=true`, for example
+`GET /api/companies/{companyId}/issues?status=in_review&includeExecutionPolicy=true`.
+
 ### Approval follow-up (requesting agent)
 
 When a user resolves your approval, you may be woken with:
@@ -1407,6 +1431,8 @@ Terminal states: `done`, `cancelled`
 | GET    | `/api/companies/:companyId/org`    | Org chart tree                       |
 | GET    | `/api/companies/:companyId/adapters/:adapterType/models` | List selectable models for an adapter type |
 | PATCH  | `/api/agents/:agentId/instructions-path` | Set/clear instructions path (`AGENTS.md`) |
+| GET    | `/api/agents/:agentId/instructions-bundle` | Read instruction bundle metadata and file list (read only from sandboxes) |
+| GET    | `/api/agents/:agentId/instructions-bundle/file` | Read one instruction bundle file (`?path=AGENTS.md`; read only from sandboxes) |
 | GET    | `/api/agents/:agentId/config-revisions` | List config revisions            |
 | POST   | `/api/agents/:agentId/config-revisions/:revisionId/rollback` | Roll back config |
 
@@ -1414,13 +1440,14 @@ Terminal states: `done`, `cancelled`
 
 | Method | Path                               | Description                                                                              |
 | ------ | ---------------------------------- | ---------------------------------------------------------------------------------------- |
-| GET    | `/api/companies/:companyId/issues` | List issues, sorted by priority. Filters: `?status=`, `?assigneeAgentId=`, `?assigneeUserId=`, `?projectId=`, `?labelId=`, `?q=` (full-text search across title, identifier, description, comments) |
+| GET    | `/api/companies/:companyId/issues` | List issues, sorted by priority. Filters: `?status=`, `?assigneeAgentId=`, `?assigneeUserId=`, `?projectId=`, `?labelId=`, `?q=` (full-text search across title, identifier, description, comments). Opt-in fields: `?includeBlockedBy=true` adds readable `blockedBy` summaries; `?includeExecutionPolicy=true` returns each row's `executionPolicy` and `executionState` (review/approval stages) in every view, including `view=rows`, `view=compact` and `view=index`. Without it they are `null` or absent. Both are read-only and follow the same task-read scoping |
 | GET    | `/api/companies/:companyId/issues/count` | Count blocked issues that need attention. `?attention=blocked` is required; other requests return 400. Accepts issue-list filters such as `?status=`, `?assigneeAgentId=`, `?projectId=`, `?labelId=` and `?q=`, and rejects `?limit=` and `?offset=`. For any other count, page through `GET /api/companies/:companyId/issues` with `?limit=` (default 500, maximum 1000) and increasing `?offset=` until a page is empty, and count every returned issue |
 | GET    | `/api/issues/:issueId`             | Issue details + ancestors                                                                |
 | GET    | `/api/issues/:issueId/heartbeat-context` | Compact context for heartbeat: issue state, ancestor summaries, comment cursor, and `currentExecutionWorkspace` when one is linked |
 | GET    | `/api/issues/:issueId/diagnostics/blockers` | Read-only blocker diagnostic with `diagnosis`, readiness, and bounded anomaly flags |
 | GET    | `/api/issues/:issueId/diagnostics/wakes` | Read-only wake-history diagnostic with `diagnosis`, bounded events, and Case-B inference |
 | GET    | `/api/issues/:issueId/diagnostics/subtree` | Read-only subtree diagnostic combining visible child, blocker, and wake edges with `diagnosis` |
+| GET    | `/api/issues/:issueId/dependencies` | Read-only blocker and dependent links the caller can read; changing them is a separate write |
 | POST   | `/api/companies/:companyId/issues` | Create issue (supports `blockedByIssueIds: string[]` for dependencies)                   |
 | PATCH  | `/api/issues/:issueId`             | Update issue; response is authoritative and includes `changes` + `comment` (`Prefer: return=minimal` supported); `blockedByIssueIds` replaces blocker set |
 | POST   | `/api/issues/:issueId/checkout`    | Atomic checkout (claim + start). Idempotent if you already own it.                       |
@@ -1806,6 +1833,8 @@ For sandbox run inspection, see [Run diagnostics from a sandbox](run-diagnostics
 
 The queue and HTTP/2 callback bridges admit company skill detail and file reads,
 `GET /api/assets/{assetId}/content`, `GET /api/issues/{id}/diagnostics/wakes`,
+the read-only blocker views `GET /api/issues/{id}/diagnostics/blockers`,
+`GET /api/issues/{id}/diagnostics/subtree` and `GET /api/issues/{id}/dependencies`,
 `POST /api/issues/{id}/monitor/check-now`, and Record Databases routes
 (`/api/companies/{companyId}/record-databases*`, `/api/companies/{companyId}/records*`,
 and `GET /api/issues/{id}/records`). Use the asset URL embedded in the
@@ -1814,7 +1843,8 @@ parameter to read a referenced script or instruction file.
 
 Bridge admission does not grant resource access. The controller rechecks company,
 task and skill visibility, and monitor-management permission. Asset mutations,
-skill-file mutations and recovery-action resolution remain restricted.
+skill-file mutations, dependency writes (`POST /api/issues/{id}/dependencies`),
+approval decisions, the company attention queue and recovery-action resolution remain restricted.
 
 **Record Databases.**
 

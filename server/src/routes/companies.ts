@@ -1,3 +1,4 @@
+import { describeDownload } from "../middleware/download-context.js";
 import { createHash, randomUUID } from "node:crypto";
 import { assertSupportSessionMayMintCredentials, isCloudSupportSession } from "../services/cloud-support-session.js";
 import express, { Router, type NextFunction, type Request, type Response } from "express";
@@ -571,6 +572,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       // The payload packages the transcript of a run.
       includePayload: parseBooleanQuery(req.query.includePayload) && !isCloudSupportSession(req.actor),
     });
+    describeDownload(res, { objectCount: traces.length });
     res.json(traces);
   });
 
@@ -677,6 +679,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
         const activity = importedCompanyActivityContext(actor, importBody.include ?? null);
         const result = await portability.importBundle(importBody, boardUserId, {
           pauseAutomations: importBody.pauseAutomations === true,
+          instructionActor: req.actor,
         });
         // The import is committed. Settlement (hooks) runs before the
         // best-effort audit entry so a logging failure cannot make a

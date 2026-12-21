@@ -70,7 +70,7 @@ describe("previewFirePolicies", () => {
   ];
 
   it("always queues the first fire regardless of policy", () => {
-    for (const policy of ["coalesce_if_active", "always_enqueue", "skip_if_active"]) {
+    for (const policy of ["coalesce_if_active", "coalesce_if_pending", "always_enqueue", "skip_if_active"]) {
       expect(previewFirePolicies(fires, policy)[0]?.disposition).toBe("queued");
     }
   });
@@ -79,6 +79,13 @@ describe("previewFirePolicies", () => {
     const preview = previewFirePolicies(fires, "coalesce_if_active");
     expect(preview.map((e) => e.disposition)).toEqual(["queued", "coalesced", "coalesced"]);
     expect(preview[1]?.label).toBe("would be coalesced");
+  });
+
+  it("queues one follow-up and coalesces later fires under coalesce_if_pending", () => {
+    const preview = previewFirePolicies(fires, "coalesce_if_pending");
+    expect(preview.map((e) => e.disposition)).toEqual(["queued", "queued", "coalesced"]);
+    expect(preview[1]?.note).toContain("pending");
+    expect(preview[2]?.label).toBe("would be coalesced");
   });
 
   it("skips subsequent fires under skip_if_active", () => {

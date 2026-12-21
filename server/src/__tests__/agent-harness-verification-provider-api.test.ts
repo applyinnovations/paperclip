@@ -14,7 +14,7 @@ import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
 import { environmentService } from "../services/environments.js";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_PROVIDER_API_LIFECYCLE_TEST_DATABASE_URL");
@@ -61,8 +61,7 @@ describe.skipIf(!support.supported)("Cursor Cloud API controller activation", ()
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
   afterAll(async () => {
     for (const worker of workers) await worker.stop();
-    await db?.$client.end();
-    await database?.cleanup();
+    await closeTestDatabase(db, database);
     vi.unstubAllEnvs();
     if (home) await rm(home, { recursive: true, force: true });
   });

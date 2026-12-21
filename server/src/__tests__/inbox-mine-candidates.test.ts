@@ -69,12 +69,18 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       companyId, issueId, body: "note", authorUserId: userId, createdAt: at(400), ...values,
     });
 
-    // Included: every participation source, done work, and re-activated archives.
+    // Included: every participation source, done work with a pending request
+    // for me, and re-activated archives.
     await add("created by me", { createdByUserId: userId });
     await add("assigned to me", { assigneeUserId: userId, createdByUserId: null, createdByAgentId: agent!.id });
     await activity(await add("updated by me"), {});
     await comment(await add("commented by me"), {});
     await add("done by me", { createdByUserId: userId, status: "done", completedAt: at(30) });
+    const donePending = await add("done with pending request", { createdByUserId: userId, status: "done", completedAt: at(31) });
+    await ctx.db.insert(issueThreadInteractions).values({
+      companyId, issueId: donePending, kind: "request_confirmation", status: "pending", addresseeUserId: userId,
+      payload: { version: 1, prompt: "Confirm?" } as never, createdAt: at(610),
+    });
     const pending = await add("pending request", { createdByUserId: null, createdByAgentId: agent!.id });
     await ctx.db.insert(issueThreadInteractions).values({
       companyId, issueId: pending, kind: "request_confirmation", status: "pending", addresseeUserId: userId,
@@ -115,8 +121,9 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     });
     await ctx.db.insert(issues).values({ companyId: foreignCompanyId, title: "foreign", createdByUserId: userId });
 
-    // Page pressure: more than 100 touched issues, many with tied activity times.
-    for (let index = 0; index < 130; index++) {
+    // Page pressure: more than 100 active touched issues (done ones leave Mine),
+    // many with tied activity times.
+    for (let index = 0; index < 160; index++) {
       await add(`bulk ${index}`, { createdByUserId: userId, status: index % 3 === 0 ? "done" : "in_progress" }, index % 4);
     }
     for (let index = 0; index < 40; index++) await add(`untouched ${index}`, {}, 1000 + index);
@@ -125,11 +132,11 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     expect(ids).toHaveLength(100);
     const all = await compare(companyId, await mineFilters(userId, { limit: 1000 }));
     for (const name of [
-      "created by me", "assigned to me", "updated by me", "commented by me", "done by me", "pending request",
+      "created by me", "assigned to me", "updated by me", "commented by me", "done with pending request", "pending request",
       "archived then re-activated", "read with later agent comment", "live child of mine",
     ]) expect(all, name).toContain(named.get(name));
     for (const name of [
-      "archived without new activity", "mention only", "read audit only", "uppercase entity id", "channel comment",
+      "done by me", "archived without new activity", "mention only", "read audit only", "uppercase entity id", "channel comment",
       "agent created with my user id", "cancelled by me", "hidden by me", "harness by me", "plugin operation by me",
       "private to someone else", "answered request", "untouched 0",
     ]) expect(all, name).not.toContain(named.get(name));
@@ -296,7 +303,8 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     const ids = await compare(companyId, await mineFilters(userId, { limit: 100 }));
     expect(ids).toContain(activeUnarchived);
     expect(ids).toContain(archivedStatusReview);
-    expect(ids).toContain(archivedDoneBeforeCompleted);
+    // A done event alone does not leave an open action in Mine.
+    expect(ids).not.toContain(archivedDoneBeforeCompleted);
     expect(ids).toContain(archivedMentioned);
     expect(ids).toContain(archivedOtherHumanComment);
     expect(ids).not.toContain(chatOriginNoise);
@@ -795,14 +803,21 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       expect(await assertParity("empty-quoted-created", { readCondition, q: '""', sortField: "created", sortDir: "desc", listProjection: "index" }, 5)).toEqual([]);
 
       // Prove two-phase `selectSearchOrderCandidatePage` runs (no single-phase `task_search.score` fallback, no Phase-1 `LATERAL` probes).
-      const captured = await captureClientQueries(planDb, () =>
-        svc.list(companyId, { ...baseHourly, sortField: "created", sortDir: "desc", limit: 2 }),
-      );
-      expect(captured.result.map((row) => row.id)).toEqual([newerCommentOnlyId, newerSplitMatchId]);
-      const phase1Query = captured.queries.find((q) => q.query.includes("remaining_probe AS MATERIALIZED"));
-      expect(phase1Query).toBeDefined();
-      expect(captured.queries.some((q) => q.query.includes("task_search.score"))).toBe(false);
-      expect(phase1Query!.query.includes("LEFT JOIN LATERAL")).toBe(false);
+      // The JIT guard runs the search phase on a transaction client, so
+      // intercepting just the root client's unsafe() misses its statements.
+      const queries: string[] = [];
+      const previousDebug = planDb.$client.options.debug;
+      planDb.$client.options.debug = (_, query) => queries.push(query);
+      try {
+        const page = await svc.list(companyId, { ...baseHourly, sortField: "created", sortDir: "desc", limit: 2 });
+        expect(page.map((row) => row.id)).toEqual([newerCommentOnlyId, newerSplitMatchId]);
+        const phase1Query = queries.find((q) => q.includes("remaining_probe AS MATERIALIZED"));
+        expect(phase1Query).toBeDefined();
+        expect(queries.some((q) => q.includes("task_search.score"))).toBe(false);
+        expect(phase1Query!.includes("LEFT JOIN LATERAL")).toBe(false);
+      } finally {
+        planDb.$client.options.debug = previousDebug;
+      }
 
       // Lowered-cap parity tests covering `resolveWithinCutoff` overflow and Stage 3b (`prefix_ids`) hit, fall-through, and exhaustion.
       const doneConditions = [eq(issues.companyId, companyId), eq(issues.status, "done"), readCondition];
@@ -1178,7 +1193,7 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       id: randomUUID(),
       companyId,
       title: `bounded-${index}`,
-      status: index % 5 === 0 ? "done" : "in_progress",
+      status: "in_progress",
       createdByUserId: userId,
       createdAt: at(0),
       updatedAt: at(100 + index),

@@ -68,7 +68,7 @@ export interface ExecutionProjection {
   maxAttempts: number;
   recoveryOwner: "agent" | "board" | null;
   nextAction: string | null;
-  permittedActions: Array<"inspect_run" | "inspect_recovery">;
+  permittedActions: Array<"inspect_run" | "inspect_recovery" | "retry" | "resolve">;
   predecessorRunId: string | null;
   successorRunId: string | null;
   /** Set when phase is "queued" because the agent's concurrency limit is full (cause "agent_at_capacity"). */

@@ -33,6 +33,7 @@ import { logger } from "./logger.js";
 import { localAgentProcessBoundary, type LocalAgentProcessBoundary } from "./local-agent-process-boundary.js";
 import { localOperatorCredential, type LocalOperatorCredential } from "./local-operator-credential.js";
 import { resolveRequestRunIdentity } from "../services/run-identity.js";
+import { isCanonicalRunIdHeader } from "./http-log-redaction.js";
 import { boardAuthService, createDebouncedKeyToucher } from "../services/board-auth.js";
 import { preparedStatement } from "../services/prepared-statements.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
@@ -58,7 +59,7 @@ import {
   readCachedResponsibleUserMemberships,
   withScopedMembershipCacheInvalidation,
 } from "../services/membership-read-cache.js";
-import { forbidden, unauthorized, unprocessable } from "../errors.js";
+import { badRequest, forbidden, unauthorized, unprocessable } from "../errors.js";
 
 export { isCloudManagedInstance } from "../services/cloud-instance.js";
 import {
@@ -75,6 +76,7 @@ function hashToken(token: string) {
 function normalizeOptionalString(value: string | null | undefined) {
   return value?.trim() || null;
 }
+
 
 function invalidAgentTokenMessage(token: string) {
   try {
@@ -363,7 +365,14 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       return;
     }
 
-    const runIdHeader = req.header("x-paperclip-run-id");
+    // X-Paperclip-Run-Id enters the actor here and is later compared against
+    // uuid columns. Reject anything that is not a run id up front so a
+    // malformed value cannot reach a query (500) or be echoed into logs.
+    const runIdHeader = normalizeOptionalString(req.header("x-paperclip-run-id")) ?? undefined;
+    if (runIdHeader && !isCanonicalRunIdHeader(runIdHeader)) {
+      next(badRequest("X-Paperclip-Run-Id must be a run id (UUID)", { code: "invalid_run_id_header" }));
+      return;
+    }
 
     const authHeader = req.header("authorization");
     const hasBearerCredentials = /^bearer(?:\s|$)/i.test(authHeader ?? "");

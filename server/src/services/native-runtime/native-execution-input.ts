@@ -6,6 +6,7 @@ import type {
   NativeAcpxAgent,
   NativeAcpxPermissionMode,
   NativeCodexApprovalPolicy,
+  NativeCodexCyberAccessProgram,
   NativeExecutionInputV5,
   NativeExecutionInputV6,
   NativeExecutionInputV8,
@@ -29,6 +30,7 @@ import {
   boundInteractionResponsesForRunnerTurn,
   continuationMessageRevisions,
   runnerCommandBytes,
+  isBoardRecoveryStallWake,
   isPaperclipExternalChatContractTurn,
   isPaperclipExternalChatQuestionResponseTurn,
   normalizePaperclipWakePayload,
@@ -116,6 +118,7 @@ export interface BuildNativeExecutionInput {
   codexApprovalPolicy?: NativeCodexApprovalPolicy;
   codexReasoningEffort?: string;
   codexWebSearch?: "disabled";
+  codexCyberAccessProgram?: NativeCodexCyberAccessProgram;
   opencodePermissionMode?: NativeOpenCodePermissionMode;
   acpxPermissionMode?: NativeAcpxPermissionMode;
   acpxSessionMode?: "agent" | "plan" | "ask";
@@ -264,7 +267,9 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     wakePrompt,
     // Durable task questions must survive the current provider turn.
     // Keep routing visible before deferred tool discovery; usage belongs in the tool schema.
-    "Use Paperclip's request_human_input for durable task questions. Before reporting a human-owned blocker, save the exact question or choices with continuationPolicy:wake_assignee (omit resolverPolicy for questions; use resolverPolicy:human_only only for confirmations or reviews). Cite interaction:<id> from its saved receipt in evidence. Reuse an existing active request; a blocker description alone does not ask the user.",
+    isBoardRecoveryStallWake(wake?.reason, wake?.blockerStall)
+      ? "Do not call request_human_input to duplicate the upstream Board recovery action. Stay blocked on the dependency or, as its parent, reassign or supersede the stalled child."
+      : "Use Paperclip's request_human_input for durable task questions. Before reporting a human-owned blocker, save the exact question or choices with continuationPolicy:wake_assignee (omit resolverPolicy for questions; use resolverPolicy:human_only only for confirmations or reviews). Cite interaction:<id> from its saved receipt in evidence. Reuse an existing active request; a blocker description alone does not ask the user.",
     externalChatTurn && wake?.externalChatProvider === "github"
       ? NATIVE_GITHUB_ATTACHMENT_RECOVERY_GUIDANCE
       : "",
@@ -412,6 +417,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
             approvalPolicy: input.codexApprovalPolicy ?? "never",
             ...(input.codexReasoningEffort ? { reasoningEffort: input.codexReasoningEffort } : {}),
             ...(input.codexWebSearch ? { webSearch: input.codexWebSearch } : {}),
+            ...(input.codexCyberAccessProgram ? { cyberAccessProgram: input.codexCyberAccessProgram } : {}),
           },
     completionContract: {
       id: input.completionContract.id,
