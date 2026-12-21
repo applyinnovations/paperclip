@@ -12,6 +12,8 @@ import {
   APPROVAL_WAIT_BUCKETS,
   APPROVALS_PENDING_QUERY,
   ISSUE_THROUGHPUT_QUERY,
+  OPERATOR_LIFECYCLE_CANCELLATION_SQL,
+  RUN_STATUSES_QUERY,
   queryDeliveryLifecycleSnapshot,
   registerDeliveryLifecycleMetrics,
   type DeliveryLifecycleSnapshot,
@@ -105,6 +107,32 @@ const SAMPLE_SNAPSHOT: DeliveryLifecycleSnapshot = {
       agent: "Code Reviewer",
       status: "scheduled_retry",
       cnt: 4,
+    },
+    {
+      company_id: "c1",
+      company: "Acme Corp",
+      role: "general",
+      agent: "Code Reviewer",
+      status: "cancelled",
+      cnt: 7,
+    },
+  ],
+  runCancellations: [
+    {
+      company_id: "c1",
+      company: "Acme Corp",
+      role: "general",
+      agent: "Code Reviewer",
+      reason_class: "operator_lifecycle",
+      cnt: 5,
+    },
+    {
+      company_id: "c1",
+      company: "Acme Corp",
+      role: "general",
+      agent: "Code Reviewer",
+      reason_class: "dispatcher",
+      cnt: 2,
     },
   ],
   agents: [
@@ -426,6 +454,109 @@ describe("delivery lifecycle metrics", () => {
     expect(third).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="running"} 1');
     expect(third).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="failed"} 273');
     expect(third).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="interrupted"} 1');
+  });
+
+  it("exports paperclip_runs_cancelled_total with zero-fill, bounded reason_class, and monotonic high-water marks", async () => {
+    let clock = 0;
+    let current: DeliveryLifecycleSnapshot = SAMPLE_SNAPSHOT;
+    const registry = new Registry();
+    registerDeliveryLifecycleMetrics(registry, null, {
+      refreshIntervalMs: 1_000,
+      now: () => clock,
+      loadSnapshot: async () => current,
+    });
+
+    const first = await registry.metrics();
+    assertValidPrometheusExposition(first);
+    expect(first).toContain("# TYPE paperclip_runs_cancelled_total counter");
+    // Existing paperclip_runs_total remains unchanged for backwards compatibility.
+    expect(first).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="cancelled"} 7');
+    // Real classified cancellation counts override the zero-fill.
+    expect(first).toContain('paperclip_runs_cancelled_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",reason_class="operator_lifecycle"} 5');
+    expect(first).toContain('paperclip_runs_cancelled_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",reason_class="dispatcher"} 2');
+    // Non-terminated agent with zero cancellations gets explicit zeros for both reason classes.
+    expect(first).toContain('paperclip_runs_cancelled_total{company_id="c1",company="Acme Corp",role="cto",agent="CTO",reason_class="operator_lifecycle"} 0');
+    expect(first).toContain('paperclip_runs_cancelled_total{company_id="c1",company="Acme Corp",role="cto",agent="CTO",reason_class="dispatcher"} 0');
+
+    // Simulate a snapshot dip and missing series (e.g. a cancelled run reopened or transient anomaly):
+    // monotonic high-water marks hold both reason classes at their previous peaks.
+    clock += 2_000;
+    current = {
+      ...SAMPLE_SNAPSHOT,
+      runCancellations: [
+        { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", reason_class: "operator_lifecycle", cnt: 4 },
+      ],
+    };
+    const second = await registry.metrics();
+    assertValidPrometheusExposition(second);
+    expect(second).toContain('paperclip_runs_cancelled_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",reason_class="operator_lifecycle"} 5');
+    expect(second).toContain('paperclip_runs_cancelled_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",reason_class="dispatcher"} 2');
+
+    // New cancellations advance past the high-water mark.
+    clock += 2_000;
+    current = {
+      ...SAMPLE_SNAPSHOT,
+      runCancellations: [
+        { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", reason_class: "operator_lifecycle", cnt: 8 },
+        { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", reason_class: "dispatcher", cnt: 3 },
+      ],
+    };
+    const third = await registry.metrics();
+    assertValidPrometheusExposition(third);
+    expect(third).toContain('paperclip_runs_cancelled_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",reason_class="operator_lifecycle"} 8');
+    expect(third).toContain('paperclip_runs_cancelled_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",reason_class="dispatcher"} 3');
+  });
+
+  it("derives runCancellations from RUN_STATUSES_QUERY without adding extra DB queries", async () => {
+    const fakeDb = {
+      execute: vi.fn(async (q: unknown) => {
+        if (q === RUN_STATUSES_QUERY) {
+          return [
+            {
+              company_id: "c1",
+              company: "Acme Corp",
+              role: "engineer",
+              agent: "Engineer",
+              status: "cancelled",
+              cnt: 112,
+              oldest_queued_age_seconds: 0,
+              operator_lifecycle_cancelled_cnt: 108,
+            },
+            {
+              company_id: "c1",
+              company: "Acme Corp",
+              role: "engineer",
+              agent: "Engineer",
+              status: "succeeded",
+              cnt: 30,
+              oldest_queued_age_seconds: 0,
+              operator_lifecycle_cancelled_cnt: 0,
+            },
+          ];
+        }
+        return [];
+      }),
+    };
+    const snap = await queryDeliveryLifecycleSnapshot(fakeDb as never);
+    expect(fakeDb.execute).toHaveBeenCalledTimes(10);
+    expect(snap.runStatuses).toContainEqual({
+      company_id: "c1",
+      company: "Acme Corp",
+      role: "engineer",
+      agent: "Engineer",
+      status: "cancelled",
+      cnt: 112,
+      oldest_queued_age_seconds: 0,
+    });
+    expect(snap.runCancellations).toEqual([
+      { company_id: "c1", company: "Acme Corp", role: "engineer", agent: "Engineer", reason_class: "operator_lifecycle", cnt: 108 },
+      { company_id: "c1", company: "Acme Corp", role: "engineer", agent: "Engineer", reason_class: "dispatcher", cnt: 4 },
+    ]);
+    const predicateSql = sqlText(OPERATOR_LIFECYCLE_CANCELLATION_SQL);
+    expect(predicateSql).toContain("r.error_code IN");
+    expect(predicateSql).toContain("r.result_json->'cancellation'->>'source' = 'operator'");
+    expect(predicateSql).toContain("r.result_json->>'cancelledByActorType' IN ('user', 'board')");
+    expect(predicateSql).toContain("r.error LIKE 'Cancelled by a board operator%'");
   });
 
   it("loads throughput and lifecycle queries into the delivery snapshot", async () => {
@@ -959,5 +1090,119 @@ describeEmbeddedPostgres("delivery lifecycle metrics SQL", () => {
       .set({ status: "failed", nativePhase: "terminal_failure" })
       .where(eq(heartbeatRuns.id, finalizingRunId));
     expect(await scrape()).toEqual({ failed: 4, succeeded: 1, running: 0, scheduledRetry: 0 });
+  });
+
+  it("classifies operator/lifecycle cancellations separately from dispatcher cancellations in SQL and Prometheus output", async () => {
+    const companyId = randomUUID();
+    const engineerId = randomUUID();
+    const idleAgentId = randomUUID();
+    const reopenedRunId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Acme", issuePrefix: `C${companyId.slice(0, 6)}` });
+    await db.insert(agents).values([
+      { id: engineerId, companyId, name: "Engineer", role: "engineer", status: "idle", adapterType: "claude_local" },
+      { id: idleAgentId, companyId, name: "Idle", role: "cto", status: "paused", adapterType: "claude_local" },
+    ]);
+
+    await db.insert(heartbeatRuns).values([
+      // --- operator_lifecycle (12 runs) ---
+      // 1. Direct agent pause route (79/108 in APP-4858).
+      { companyId, agentId: engineerId, status: "cancelled", errorCode: "agent_paused", error: "Cancelled due to agent pause" },
+      // 2. Agent lifecycle stop worker (29/108 in APP-4858).
+      { companyId, agentId: engineerId, status: "cancelled", errorCode: "cancelled", error: "Agent lifecycle stop requested" },
+      // 3. Budget pause hard stop.
+      { companyId, agentId: engineerId, status: "cancelled", errorCode: "cancelled", error: "Cancelled due to budget pause" },
+      // 4. Agent terminated stop.
+      {
+        companyId,
+        agentId: engineerId,
+        status: "cancelled",
+        errorCode: "cancelled",
+        error: "Cancelled because the agent was terminated or became invalid-org-chain under a terminated manager",
+      },
+      // 5. Company archived stop.
+      { companyId, agentId: engineerId, status: "cancelled", errorCode: "cancelled", error: "Cancelled because the company was archived" },
+      // 6. Claim-time paused agent stop.
+      { companyId, agentId: engineerId, status: "cancelled", errorCode: "cancelled", error: "Cancelled because the agent is not invokable: paused" },
+      // 7. Board operator explicit run cancel with structured attribution.
+      {
+        companyId,
+        agentId: engineerId,
+        status: "cancelled",
+        errorCode: "cancelled",
+        error: "Cancelled by a board operator",
+        resultJson: { cancelledByActorType: "user", cancellation: { source: "operator", expected: true } },
+      },
+      // 8. Board operator subtree pause without resultJson (fallback LIKE match).
+      { companyId, agentId: engineerId, status: "cancelled", errorCode: "cancelled", error: "Cancelled by a board operator's subtree pause" },
+      // 9. Operator comment interrupt.
+      { companyId, agentId: engineerId, status: "cancelled", errorCode: "operator_interrupted", error: "Interrupted by board comment" },
+      // 10. Subtree pause hold refusal.
+      { companyId, agentId: engineerId, status: "cancelled", errorCode: "issue_paused", error: "Cancelled because issue is held by an active subtree pause hold" },
+      // 11. Slack session stop.
+      { companyId, agentId: engineerId, status: "cancelled", errorCode: "slack_session_stopped", error: "Stopped from the bound Slack agent session" },
+      // 12. Generic reason with explicit operator attribution in resultJson.
+      {
+        id: reopenedRunId,
+        companyId,
+        agentId: engineerId,
+        status: "cancelled",
+        errorCode: "cancelled",
+        error: "Cancelled by control plane",
+        resultJson: { cancelledByActorType: "board" },
+      },
+
+      // --- dispatcher (7 runs) ---
+      // 1. Blocked dependency gate.
+      { companyId, agentId: engineerId, status: "cancelled", errorCode: "issue_dependencies_blocked", error: "Waiting for blockers" },
+      // 2. Terminal issue status.
+      { companyId, agentId: engineerId, status: "cancelled", errorCode: "issue_terminal_status", error: "Issue already done" },
+      // 3. Reassignment stop.
+      { companyId, agentId: engineerId, status: "cancelled", errorCode: "issue_reassigned", error: "Cancelled before issue reassignment" },
+      // 4. Closed before start.
+      { companyId, agentId: engineerId, status: "cancelled", errorCode: "issue_closed_before_start", error: "Task closed" },
+      // 5. Stalled queued run replacement.
+      { companyId, agentId: engineerId, status: "cancelled", errorCode: "queued_run_stalled", error: "Replaced stalled queued run" },
+      // 6. Generic "Cancelled by control plane" without operator attribution (e.g. superseded scheduled retry).
+      {
+        companyId,
+        agentId: engineerId,
+        status: "cancelled",
+        errorCode: "cancelled",
+        error: "Cancelled by control plane",
+        resultJson: { cancellation: { source: "control_plane", expected: true, reason: "Cancelled by control plane" } },
+      },
+      // 7. NULL error_code / error / result_json (guards SQL three-valued NULL handling).
+      { companyId, agentId: engineerId, status: "cancelled", errorCode: null, error: null, resultJson: null },
+
+      // --- non-cancelled runs (must never count toward paperclip_runs_cancelled_total) ---
+      { companyId, agentId: engineerId, status: "succeeded" },
+      { companyId, agentId: engineerId, status: "failed", errorCode: "agent_paused" },
+      { companyId, agentId: engineerId, status: "queued" },
+    ]);
+
+    const registry = new Registry();
+    registerDeliveryLifecycleMetrics(registry, db, { refreshIntervalMs: 0 });
+    const engLabels = `company_id="${companyId}",company="Acme",role="engineer",agent="Engineer"`;
+    const idleLabels = `company_id="${companyId}",company="Acme",role="cto",agent="Idle"`;
+
+    const first = await registry.metrics();
+    assertValidPrometheusExposition(first);
+    // Backwards-compatible paperclip_runs_total still sums all 19 cancelled runs.
+    expect(first).toContain(`paperclip_runs_total{${engLabels},status="cancelled"} 19`);
+    expect(first).toContain(`paperclip_runs_total{${engLabels},status="succeeded"} 1`);
+    expect(first).toContain(`paperclip_runs_total{${engLabels},status="failed"} 1`);
+    // Classified cancellation counter partitions 19 = 12 operator_lifecycle + 7 dispatcher.
+    expect(first).toContain(`paperclip_runs_cancelled_total{${engLabels},reason_class="operator_lifecycle"} 12`);
+    expect(first).toContain(`paperclip_runs_cancelled_total{${engLabels},reason_class="dispatcher"} 7`);
+    // Non-terminated agent with zero cancellations is zero-filled for both classes.
+    expect(first).toContain(`paperclip_runs_cancelled_total{${idleLabels},reason_class="operator_lifecycle"} 0`);
+    expect(first).toContain(`paperclip_runs_cancelled_total{${idleLabels},reason_class="dispatcher"} 0`);
+
+    // Monotonicity: if a cancelled row transitions away, the exported counter holds at its high-water mark.
+    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, reopenedRunId));
+    const afterReopen = await registry.metrics();
+    assertValidPrometheusExposition(afterReopen);
+    expect(afterReopen).toContain(`paperclip_runs_cancelled_total{${engLabels},reason_class="operator_lifecycle"} 12`);
+    expect(afterReopen).toContain(`paperclip_runs_cancelled_total{${engLabels},reason_class="dispatcher"} 7`);
   });
 });
