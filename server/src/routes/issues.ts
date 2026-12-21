@@ -394,6 +394,7 @@ import {
   isCloudTrialWorkGateExemptOriginKind,
 } from "../services/cloud-trial-inference.js";
 import { shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
+import { agentCommentWakeHeldByIssueBlock } from "../services/issue-comment-wake-hold.js";
 import { agentTaskWorkspaceHoldRefusesStart } from "../services/remote-workspace-writer-hold.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import {
@@ -18796,7 +18797,9 @@ export function issueRoutes(
             !goalCommentSteered &&
             !claudeCodeBlocksCommentWake &&
             shouldWakeAssigneeForComment &&
-            !(await assigneeWakeHeldByWorkspace(assigneeId))
+            !(await assigneeWakeHeldByWorkspace(assigneeId)) &&
+            !(await agentCommentWakeHeldByIssueBlock({ actorType: actor.actorType, resumeRequested: resumeRequested === true,
+              issue, recoveryActions: recoveryActionsSvc, issues: svc }))
           ) {
             addWakeup(assigneeId, {
               source: "automation",
@@ -22390,7 +22393,9 @@ export function issueRoutes(
             companyId: currentIssue.companyId,
             issueId: currentIssue.id,
             assigneeAgentId: assigneeId,
-          }))
+          })) &&
+          !(await agentCommentWakeHeldByIssueBlock({ actorType: actor.actorType, resumeRequested: resumeRequested === true,
+            issue: wakeIssueSnapshot, recoveryActions: recoveryActionsSvc, issues: svc }))
         ) {
           if (reopened) {
             addWakeup(assigneeId, {

@@ -2,7 +2,7 @@ import express from "express";
 import { getTableName } from "drizzle-orm";
 import request from "supertest";
 import { isAcknowledgedNativeStop } from "../services/acknowledged-native-stop.js";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../services/claude-code-version-failure.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../services/claude-code-version-failure.js")>(),
@@ -38,6 +38,19 @@ const mockIssueService = vi.hoisted(() => ({
   listReviewAttention: vi.fn(),
 }));
 
+// The cross-issue run cap writes its counter; tests that exercise another
+// agent's comment allow it here instead of faking that transaction.
+const crossIssueCap = vi.hoisted(() => ({ allowAll: false }));
+vi.mock("../services/cross-issue-influence-limit.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/cross-issue-influence-limit.js")>();
+  return {
+    ...actual,
+    observeCrossIssueInfluence: (...args: Parameters<typeof actual.observeCrossIssueInfluence>) =>
+      crossIssueCap.allowAll ? Promise.resolve(null) : actual.observeCrossIssueInfluence(...args),
+  };
+});
+const mockAgentGetById = vi.hoisted(() => vi.fn(async (_id: string): Promise<Record<string, unknown> | null> => null));
+const mockGetActiveRecoveryAction = vi.hoisted(() => vi.fn(async (..._args: unknown[]): Promise<Record<string, unknown> | null> => null));
 const mockRouteLogActivity = vi.hoisted(() => vi.fn(async (..._args: unknown[]) => undefined));
 const mockPauseGate = vi.hoisted(() => vi.fn(async (): Promise<Record<string, unknown> | null> => null));
 const mockExecutionBlocker = vi.hoisted(() => vi.fn(async (): Promise<Record<string, unknown> | null> => null));
@@ -102,7 +115,7 @@ const createServicesMock = vi.hoisted(() => () => ({
     hasPermission: vi.fn(async () => true),
   }),
   agentService: () => ({
-    getById: vi.fn(async () => null),
+    getById: mockAgentGetById,
     resolveByReference: vi.fn(async (_companyId: string, raw: string) => ({
       ambiguous: false,
       agent: { id: raw },
@@ -145,7 +158,7 @@ const createServicesMock = vi.hoisted(() => () => ({
     syncIssue: async () => undefined,
   }),
   issueRecoveryActionService: () => ({
-    getActiveForIssue: vi.fn(async () => null),
+    getActiveForIssue: mockGetActiveRecoveryAction,
     listActiveForIssues: vi.fn(async () => new Map()),
   }),
   issueTreeControlService: () => ({ getActivePauseHoldGate: mockPauseGate }),
@@ -1089,6 +1102,9 @@ describe("issue update comment wakeups", () => {
 
     it("keeps the default: a board done on a policy issue goes to review and wakes the reviewer", async () => {
       const existing = shipped();
+      // The review stage can only be entered when its reviewer is an active agent.
+      mockAgentGetById.mockImplementation(async (id) => id === REVIEWER_AGENT_ID
+        ? { id, companyId: existing.companyId, status: "idle" } : null);
       mockIssueService.getById.mockResolvedValue(existing);
       echoUpdate(existing);
 
@@ -1148,6 +1164,109 @@ describe("issue update comment wakeups", () => {
       expect(res.status).toBe(403);
       expect(mockIssueService.update).not.toHaveBeenCalled();
       expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+    });
+  });
+  describe("agent comments on a blocked task held for someone else (APP-8062)", () => {
+    const COMMENTER_AGENT_ID = PREVIOUS_AGENT_ID;
+    const COMMENTER_RUN_ID = "66666666-6666-4666-8666-666666666666";
+    const OTHER_ISSUE_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const boardWorkspaceHold = {
+      id: "79900029-ad8c-417c-939f-341d120dd198", kind: "workspace_validation", status: "active",
+      ownerType: "board", ownerAgentId: null, ownerUserId: null, cause: "workspace_validation_failed",
+    };
+
+    beforeEach(() => { crossIssueCap.allowAll = true; });
+    afterEach(() => { crossIssueCap.allowAll = false; });
+
+    async function commentAs(actor: "agent" | "board", method: "post" | "patch", issue: Record<string, unknown>) {
+      actorOverride = actor === "agent"
+        ? { type: "agent", agentId: COMMENTER_AGENT_ID, companyId: "company-1", source: "agent_key", runId: COMMENTER_RUN_ID }
+        : null;
+      // The commenter's own run works on another task, as a manager's scope note does.
+      const runRow = { id: COMMENTER_RUN_ID, companyId: "company-1", agentId: COMMENTER_AGENT_ID,
+        status: "running", contextSnapshot: { issueId: OTHER_ISSUE_ID } };
+      mockHeartbeatService.getRun.mockImplementation(async (id) => id === COMMENTER_RUN_ID ? runRow : null);
+      // Upstream's agent-interaction policy reads the task and the acting agent.
+      const policyRead = (table: unknown) => {
+        const rows = getTableName(table as Parameters<typeof getTableName>[0]) === "issues"
+          ? [issue] : [{ id: COMMENTER_AGENT_ID, companyId: "company-1", permissions: null }];
+        const query = { orderBy: () => query, limit: () => query, for: () => query,
+          then: (resolve: (r: unknown[]) => unknown) => Promise.resolve(rows).then(resolve) };
+        return { where: () => query };
+      };
+      const app = await createApp(async (callback) => callback({ select: () => ({ from: policyRead }) } as any),
+        () => ({ from: policyRead }));
+      const body = "Scope note: keep this to the deployments change.";
+      const runHeader: Record<string, string> = actor === "agent" ? { "X-Paperclip-Run-Id": COMMENTER_RUN_ID } : {};
+      const res = method === "post"
+        ? await request(app).post(`/api/issues/${issue.id}/comments`).set(runHeader).send({ body, resume: false })
+        : await request(app).patch(`/api/issues/${issue.id}`).set(runHeader).send({ comment: body });
+      expect(res.status, JSON.stringify(res.body)).toBe(method === "post" ? 201 : 200);
+      // Wakes are scheduled after the response; drain them before asserting.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return res;
+    }
+
+    function blockedIssue(status = "blocked") {
+      const issue = makeIssue({ status, assigneeAgentId: ASSIGNEE_AGENT_ID, assigneeUserId: null });
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockIssueService.update.mockResolvedValue(issue);
+      mockIssueService.addComment.mockResolvedValue({
+        id: "scope-note", issueId: issue.id, companyId: issue.companyId, body: "Scope note", createdByRunId: null,
+      });
+      return issue;
+    }
+
+    it.each(["post", "patch"] as const)("saves a %s comment under a board workspace-validation hold without waking anyone", async (method) => {
+      const issue = blockedIssue();
+      mockGetActiveRecoveryAction.mockResolvedValue(boardWorkspaceHold);
+      mockIssueService.getDependencyReadiness.mockResolvedValue({ unresolvedBlockerCount: 0 });
+
+      await commentAs("agent", method, issue);
+
+      expect(mockIssueService.addComment).toHaveBeenCalledOnce();
+      expect(mockGetActiveRecoveryAction).toHaveBeenCalledWith(issue.companyId, issue.id);
+      expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+      // The task stays blocked and its hold is not settled by the comment.
+      expect(mockIssueService.update.mock.calls.every(([, patch]) => patch.status === undefined)).toBe(true);
+      expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+    });
+
+    it.each(["post", "patch"] as const)("saves a %s comment on a task with unresolved blockers without waking anyone", async (method) => {
+      const issue = blockedIssue();
+      mockGetActiveRecoveryAction.mockResolvedValue(null);
+      mockIssueService.getDependencyReadiness.mockResolvedValue({ unresolvedBlockerCount: 1 });
+
+      await commentAs("agent", method, issue);
+
+      expect(mockIssueService.addComment).toHaveBeenCalledOnce();
+      expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+      expect(mockIssueService.update.mock.calls.every(([, patch]) => patch.status === undefined)).toBe(true);
+    });
+
+    it.each(["post", "patch"] as const)("still wakes the assignee for a board %s comment on the held task", async (method) => {
+      const issue = blockedIssue();
+      mockGetActiveRecoveryAction.mockResolvedValue(boardWorkspaceHold);
+      mockIssueService.getDependencyReadiness.mockResolvedValue({ unresolvedBlockerCount: 1 });
+
+      await commentAs("board", method, issue);
+
+      expect(mockHeartbeatService.wakeup).toHaveBeenCalledExactlyOnceWith(ASSIGNEE_AGENT_ID, expect.objectContaining({
+        reason: "issue_commented", payload: expect.objectContaining({ issueId: issue.id, commentId: "scope-note" }),
+      }));
+    });
+
+    it.each(["post", "patch"] as const)("still wakes the assignee for an agent %s comment on unblocked work", async (method) => {
+      const issue = blockedIssue("in_progress");
+      mockGetActiveRecoveryAction.mockResolvedValue(boardWorkspaceHold);
+      mockIssueService.getDependencyReadiness.mockResolvedValue({ unresolvedBlockerCount: 1 });
+
+      await commentAs("agent", method, issue);
+
+      expect(mockHeartbeatService.wakeup).toHaveBeenCalledExactlyOnceWith(ASSIGNEE_AGENT_ID, expect.objectContaining({
+        reason: "issue_commented", payload: expect.objectContaining({ issueId: issue.id, commentId: "scope-note" }),
+      }));
     });
   });
 });
