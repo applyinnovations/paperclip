@@ -555,7 +555,7 @@ export interface TaskChatRunResultItem {
   id: string;
   kind: "protocol";
   surface: "run_result";
-  disposition: "done" | "blocked" | "needs_review" | "yielded";
+  disposition: "done" | "blocked" | "needs_review" | "yielded" | "cancelled";
   summary: string;
   objectiveSatisfied: boolean | null;
   verification: Array<{
@@ -581,7 +581,7 @@ export interface TaskChatRunTerminalItem {
   surface: "run_terminal";
   turnState: "completed" | "failed" | "interrupted" | "cancelled";
   runState: "succeeded" | "failed" | "cancelled";
-  disposition: "done" | "blocked" | "needs_review" | "yielded";
+  disposition: "done" | "blocked" | "needs_review" | "yielded" | "cancelled";
   stopReason?: string;
 }
 

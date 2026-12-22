@@ -3298,7 +3298,13 @@ fn goal_terminal_disposition<'a>(
         Some("blocked") => "blocked",
         Some("paused" | "limited" | "usage_limited" | "budget_limited") => "yielded",
         Some("complete") => "done",
-        _ => semantic_disposition.unwrap_or(if succeeded { "done" } else { "needs_review" }),
+        // Governed cancellation is never a fallback for a run that did not succeed.
+        _ => match semantic_disposition {
+            Some("cancelled") if !succeeded => "needs_review",
+            Some(disposition) => disposition,
+            None if succeeded => "done",
+            None => "needs_review",
+        },
     }
 }
 

@@ -105,7 +105,7 @@ function assertTerminal(value: unknown): asserts value is PrpTerminalState {
     terminal?.schema !== "paperclip.prp.terminal.v1"
     || !["completed", "failed", "interrupted", "cancelled"].includes(String(terminal.turnTerminalState))
     || !["succeeded", "failed", "cancelled"].includes(String(terminal.runTerminalState))
-    || !["done", "blocked", "needs_review", "yielded"].includes(String(terminal.reportedWorkDisposition))
+    || !["done", "blocked", "needs_review", "yielded", "cancelled"].includes(String(terminal.reportedWorkDisposition))
   ) {
     throw new Error("native_terminal_schema_invalid");
   }

@@ -616,7 +616,7 @@ function runResultEntry(payload: JsonRecord, ts: string): Extract<TranscriptEntr
   const completion = record(payload.completionClaim);
   const blocker = record(payload.blocker);
   const rawDisposition = text(payload.reportedWorkDisposition);
-  const disposition = rawDisposition === "blocked" || rawDisposition === "needs_review" || rawDisposition === "yielded"
+  const disposition = rawDisposition === "blocked" || rawDisposition === "needs_review" || rawDisposition === "yielded" || rawDisposition === "cancelled"
     ? rawDisposition
     : "done";
   return {
@@ -656,7 +656,7 @@ function runTerminalEntry(payload: JsonRecord, ts: string): Extract<TranscriptEn
   const rawRunState = text(payload.runTerminalState);
   const runState = rawRunState === "failed" || rawRunState === "cancelled" ? rawRunState : "succeeded";
   const rawDisposition = text(payload.reportedWorkDisposition);
-  const disposition = rawDisposition === "blocked" || rawDisposition === "needs_review" || rawDisposition === "yielded"
+  const disposition = rawDisposition === "blocked" || rawDisposition === "needs_review" || rawDisposition === "yielded" || rawDisposition === "cancelled"
     ? rawDisposition
     : "done";
   const stopReason = record(payload.stopReason);

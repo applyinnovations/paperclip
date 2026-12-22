@@ -17,6 +17,8 @@ import { executionStageDecisionByRun } from "./execution-stage-approval.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { isPublishedGitHubReviewCompletionContinuation, readPublishedGitHubReviewCompletionContinuation, resolveExternalChatResponseWaitAuthorization } from "./chat-attachment-reuse.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
+import { evaluateNativeCancelGuardrails, NATIVE_CANCEL_ACCEPTED_FEEDBACK } from "./native-cancel-guardrails.js";
+import { readNativeCancellation } from "./evidence-classifier.js";
 import { assertCurrentWakeCommentsRead, NATIVE_CURRENT_WAKE_COMMENTS_CHANGED_AFTER_READ, NATIVE_CURRENT_WAKE_COMMENTS_UNREAD, resolveCurrentWakeCommentsBinding } from "./current-wake-comments.js";
 import { and, eq, inArray, ne, notInArray } from "drizzle-orm";
 import {
@@ -136,6 +138,12 @@ export async function nativeCompletionFeedback(
       throw new Error("The published GitHub review wait is no longer authorized for this run. Reassess current task state without repeating the published review.");
   }
   const reviewContext = readNativeReviewAssignmentContext(run.contextSnapshot);
+  if (reviewContext && result.reportedWorkDisposition === "cancelled") {
+    const refusal = await evaluateNativeCancelGuardrails(db, {
+      run, issue, cancellation: readNativeCancellation(result as unknown as Record<string, unknown>),
+    });
+    throw new Error(refusal.ok ? "[cancel_not_own_active_issue] A review-only run cannot cancel the task it reviews." : refusal.message);
+  }
   if (reviewContext) {
     if (result.continuation?.kind === "monitor") throw new Error("Review-only runs cannot yield to a task monitor; resolve the assigned review or report its blocker.");
     const review = await getNativeReviewAssignment(db, {
@@ -169,6 +177,22 @@ export async function nativeCompletionFeedback(
       throw new Error(`completionClaim.criteria must contain exactly these criterion IDs, once each: ${JSON.stringify(expected)}. Keep contractRevision ${JSON.stringify(current.revision)} and correct the report without repeating completed work.`);
     }
 
+  }
+  // A governed cancellation is decided by its own guardrails, before the
+  // deliverable, quality and review-stage checks that govern done reports. It
+  // does not claim the objective is satisfied.
+  if (result.reportedWorkDisposition === "cancelled") {
+    if (["done", "cancelled"].includes(issue.status)) {
+      return `Report accepted; task is already ${issue.status}. This report will not reopen it.`;
+    }
+    if (issue.executionRunId && issue.executionRunId !== runId) {
+      return "Report accepted; a newer run owns the task. Do not claim this report changed its status.";
+    }
+    const verdict = await evaluateNativeCancelGuardrails(db, {
+      run, issue, cancellation: readNativeCancellation(result as unknown as Record<string, unknown>),
+    });
+    if (!verdict.ok) throw new Error(verdict.message);
+    return NATIVE_CANCEL_ACCEPTED_FEEDBACK;
   }
   if (result.reportedWorkDisposition === "yielded" && result.continuation?.kind === "monitor") {
     if (issue.workMode !== "standard" || issue.executionRunId !== run.id ||

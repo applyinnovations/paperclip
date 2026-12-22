@@ -18,6 +18,27 @@ import {
   type PrpVerificationReasonCode,
 } from "../../vendor/paperclip-runner/index.js";
 
+export const NATIVE_CANCELLATION_REASONS = [
+  "superseded",
+  "obsolete",
+  "duplicate",
+  "reconciled_already_done",
+] as const;
+export type NativeCancellationReason = typeof NATIVE_CANCELLATION_REASONS[number];
+
+/** The reported governed cancellation, read leniently so guardrails can explain what is missing. */
+export function readNativeCancellation(result: Record<string, unknown>): NativeEvidenceAssessment["cancellation"] {
+  if (result.reportedWorkDisposition !== "cancelled") return null;
+  const cancellation = record(result.cancellation);
+  const reason = text(cancellation.reason);
+  return {
+    reason: reason && (NATIVE_CANCELLATION_REASONS as readonly string[]).includes(reason)
+      ? reason as NativeCancellationReason
+      : null,
+    evidence: text(cancellation.evidence),
+  };
+}
+
 export type NativeEvidenceOutcome = "accepted" | "missing" | "rejected" | "unverifiable";
 
 export interface NativeEvidenceRefAssessment {
@@ -43,7 +64,7 @@ export interface NativeEvidenceAssessment {
   verificationPassed: boolean;
   hasFailedVerification: boolean;
   hasBlockingRemainingWork: boolean;
-  reportedDisposition: "done" | "blocked" | "needs_review" | "yielded";
+  reportedDisposition: "done" | "blocked" | "needs_review" | "yielded" | "cancelled";
   summary: string;
   contractRevisionMatches: boolean;
   criterionAssessments: Array<{
@@ -85,6 +106,12 @@ export interface NativeEvidenceAssessment {
     summary: string;
     idempotencyKey: string;
   } | null;
+  /**
+   * The governed cancellation a `cancelled` report carried. `reason` is null
+   * when the reported value is not a supported reason; `evidence` is null
+   * when blank. Always null for other dispositions.
+   */
+  cancellation?: { reason: NativeCancellationReason | null; evidence: string | null } | null;
   /** Actionable, blocking requests only. */
   attentionRequests: PrpNormalizedAttentionRequest[];
   ignoredAttentionRequests: PrpIgnoredAttentionRequest[];
@@ -282,7 +309,7 @@ export async function classifyNativeEvidence(input: {
   const ownerUserId = reported === "blocked" && typeof blocker.unblockAction === "string"
     ? await nativeBlockerUserId({ ...input, owner: blockerOwner }) : null;
   const continuation = record(input.result.continuation);
-  if (!["done", "blocked", "needs_review", "yielded"].includes(String(reported))) {
+  if (!["done", "blocked", "needs_review", "yielded", "cancelled"].includes(String(reported))) {
     throw new Error("native_result_invalid_disposition");
   }
 
@@ -449,6 +476,7 @@ export async function classifyNativeEvidence(input: {
           idempotencyKey: text(continuation.idempotencyKey)!,
         }
       : null,
+    cancellation: readNativeCancellation(input.result),
     attentionRequests: actionableAttentionRequests,
     ignoredAttentionRequests,
   };

@@ -12,7 +12,7 @@ export const nativeFinalizationResultV1Schema = z.object({
     schema: z.literal("paperclip.prp.terminal.v1"),
     turnTerminalState: z.enum(["completed", "failed", "interrupted", "cancelled"]),
     runTerminalState: z.enum(["succeeded", "failed", "cancelled"]),
-    reportedWorkDisposition: z.enum(["done", "blocked", "needs_review", "yielded"]),
+    reportedWorkDisposition: z.enum(["done", "blocked", "needs_review", "yielded", "cancelled"]),
   }).strict(),
   turnId: z.string().min(1).nullable(),
   sourceInstanceId: z.string().min(1).max(160),
@@ -30,6 +30,7 @@ export const nativeReportedWorkDispositionSchema = z.enum([
   "blocked",
   "needs_review",
   "yielded",
+  "cancelled",
 ]);
 export const nativeFinalizationResultSchema = nativeFinalizationResultV1Schema;
 export type NativeFinalizationResultInput = z.infer<typeof nativeFinalizationResultSchema>;

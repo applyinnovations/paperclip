@@ -16,7 +16,7 @@
   "properties": {
     "schema": { "const": "paperclip.run_result.v1" },
     "reportedWorkDisposition": {
-      "enum": ["done", "blocked", "needs_review", "yielded"]
+      "enum": ["done", "blocked", "needs_review", "yielded", "cancelled"]
     },
     "summary": { "type": "string", "minLength": 1, "maxLength": 12000 },
     "completionClaim": {
@@ -132,6 +132,15 @@
         "additionalProperties": true
       }
     },
+    "cancellation": {
+      "type": "object",
+      "required": ["reason", "evidence"],
+      "properties": {
+        "reason": { "enum": ["superseded", "obsolete", "duplicate", "reconciled_already_done"] },
+        "evidence": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": true
+    },
     "continuation": {
       "type": "object",
       "required": ["kind", "summary", "idempotencyKey"],
@@ -153,6 +162,10 @@
     {
       "if": { "properties": { "reportedWorkDisposition": { "const": "yielded" } } },
       "then": { "required": ["continuation"] }
+    },
+    {
+      "if": { "properties": { "reportedWorkDisposition": { "const": "cancelled" } } },
+      "then": { "required": ["cancellation"] }
     }
   ],
   "additionalProperties": true
