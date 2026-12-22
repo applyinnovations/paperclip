@@ -252,6 +252,7 @@ import {
   setGitHubWebhookRecoveryScheduler,
 } from "./services/github-webhook-redelivery.js";
 import { checkRunMcpServersConfigAtStartup } from "./services/run-mcp-servers.js";
+import { checkViewerAuditGrantsConfigAtStartup } from "./services/viewer-audit.js";
 import { createStorageServiceFromConfig } from "./storage/index.js";
 import { abortInFlightMultipartUploads } from "./storage/s3-multipart.js";
 import { printStartupBanner } from "./startup-banner.js";
@@ -929,6 +930,11 @@ async function startServerWithDatabaseTeardown(
   const runMcpServers = await checkRunMcpServersConfigAtStartup();
   if (runMcpServers.status === "enabled") {
     logger.info({ servers: runMcpServers.servers }, "Run-scoped MCP servers configured");
+  }
+  // Viewer-context inbox audit grants fail closed: an invalid or unreadable file stops startup.
+  const viewerAuditGrants = checkViewerAuditGrantsConfigAtStartup();
+  if (viewerAuditGrants.status === "enabled") {
+    logger.info({ grantCount: viewerAuditGrants.grantCount }, "Viewer-context inbox audit grants configured");
   }
   
   if (config.deploymentMode === "authenticated") {

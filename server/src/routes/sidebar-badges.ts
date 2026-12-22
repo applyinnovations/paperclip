@@ -10,7 +10,7 @@ import { assertCompanyAccess } from "./authz.js";
 import { issueService } from "../services/issues.js";
 import { approvalReadSqlCondition, issueReadSqlCondition } from "../services/authorization.js";
 
-function buildDismissedAtByKey(
+export function buildDismissedAtByKey(
   dismissals: Array<{ itemKey: string; kind: string; dismissedAt: Date | string; snoozedUntil: Date | string | null }>,
 ): Map<string, number> {
   const now = Date.now();

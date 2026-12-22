@@ -58,6 +58,7 @@ import { aiConnectionRoutes } from "./routes/ai-connections.js";
 import { taskWorkspaceRoutes } from "./routes/task-workspaces.js";
 import { projectToolRoutes } from "./routes/project-tools.js";
 import { runMcpRoutes } from "./routes/run-mcp.js";
+import { viewerAuditRoutes } from "./routes/viewer-audit.js";
 import { emailChannelService } from "./services/email-channels.js";
 import { emailRoutes, emailWebhookRoutes } from "./routes/email.js";
 import { toolActionDeliveryService } from "./services/tool-action-delivery.js";
@@ -955,6 +956,7 @@ export async function createApp(
   api.use(projectToolRoutes(db));
   const runMcp = runMcpRoutes(db);
   api.use(runMcp);
+  api.use(viewerAuditRoutes(db));
   api.use(taskWorkspaceRoutes(db));
   api.use(projectRoutes(db));
   api.use(issueTreeControlRoutes(db, { pluginWorkerManager: workerManager }));
