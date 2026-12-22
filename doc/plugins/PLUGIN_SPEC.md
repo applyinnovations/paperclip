@@ -1780,6 +1780,26 @@ Indexes:
 - `(plugin_id, received_at desc)`
 - `(plugin_id, endpoint_key, received_at desc)`
 
+Retention: `plugin_webhook_deliveries` is a bounded delivery log for
+diagnostics (the plugin dashboard shows the newest rows), not a permanent
+audit record, and stored payloads are not replayed. A background sweep
+(`server/src/services/plugin-webhook-delivery-retention.ts`) deletes whole
+rows in small batches, oldest first:
+
+- successful deliveries (`success`, legacy `succeeded`) 3 days after
+  creation (`PAPERCLIP_PLUGIN_WEBHOOK_DELIVERY_SETTLED_RETENTION_DAYS`,
+  at least 1);
+- failed deliveries 14 days after they finished, or after creation when
+  they never finished
+  (`PAPERCLIP_PLUGIN_WEBHOOK_DELIVERY_FAILED_RETENTION_DAYS`, at least 3);
+- abandoned `pending`/`processing` deliveries once they are older than both
+  24 hours and the failed window.
+
+Rows with any other status, and rows inside their window, are kept.
+`PAPERCLIP_PLUGIN_WEBHOOK_DELIVERY_RETENTION_ENABLED=false` turns the sweep
+off and `PAPERCLIP_PLUGIN_WEBHOOK_DELIVERY_RETENTION_DRY_RUN=true` only logs
+what it would delete.
+
 ### `plugin_entities` (optional but recommended)
 
 - `id` uuid pk
