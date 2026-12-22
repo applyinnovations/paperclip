@@ -1,0 +1,167 @@
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: check-io-
+  annotations:
+    pipelinesascode.tekton.dev/on-comment: ^/check-io$
+    pipelinesascode.tekton.dev/on-target-branch: '[xlab]'
+    pipelinesascode.tekton.dev/target-namespace: tekton-buildkit
+    pipelinesascode.tekton.dev/cancel-in-progress: "true"
+    pipelinesascode.tekton.dev/max-keep-runs: "2"
+spec:
+  params:
+    - name: revision
+      value: "{{ revision }}"
+  taskRunTemplate:
+    serviceAccountName: default
+    podTemplate:
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      runtimeClassName: runc-no-host-devices
+  taskRunSpecs:
+    - pipelineTaskName: checks
+      podTemplate:
+        hostUsers: false
+  timeouts:
+    pipeline: 340m
+  pipelineSpec:
+    params:
+      - name: revision
+        type: string
+    workspaces:
+      - name: git-auth
+    tasks:
+      - name: checks
+        timeout: 340m
+        taskRef:
+          resolver: cluster
+          params:
+            - {name: kind, value: task}
+            - {name: name, value: nix-check-v1}
+            - {name: namespace, value: tekton-buildkit}
+        params:
+          - {name: URL, value: 'https://github.com/applyinnovations/paperclip.git'}
+          - {name: REVISION, value: $(params.revision)}
+          - {name: DEPTH, value: "0"}
+          - name: ADDITIONAL_REFSPECS
+            value: +refs/heads/xlab:refs/remotes/origin/ci-base
+          - {name: PREFETCH_MERGE_INPUTS, value: "true"}
+          - name: SCRIPT
+            value: |-
+              head_subject="$(git log -1 --format=%s HEAD 2>/dev/null || true)"
+              head_message="$(git log -1 --format=%B HEAD 2>/dev/null || true)"
+              if printf '%s\n' "$head_subject" | grep -E '^wip\([^)]+\): persist uncommitted work( \(.+\))?$' >/dev/null ||
+                printf '%s\n' "$head_message" | grep -F 'Paperclip committed this automatically so the worktree can be evicted from local disk and restored from GitHub.' >/dev/null; then
+                echo "error: HEAD is an automated Paperclip WIP autosave commit (${head_subject})" >&2
+                echo "error: skipping full test-affected to save CI compute on unfinished work; push a real commit or squash/replace the WIP commit to run full checks" >&2
+                exit 1
+              fi
+              if [ ! -f .xlab/ci_scope.py ] || [ ! -f .xlab/ci.sh ] ||
+                ! grep -E '^([[:space:]]*|[[:space:]]*[^#[:space:]].*)git merge-base[[:space:]]+"?\$[{]?CI_BASE_REF[}]?"?[[:space:]]+HEAD' .xlab/ci.sh >/dev/null; then
+                echo "error: this PR branch predates change-scoped CI (.xlab/ci_scope.py and git merge-base scoping in .xlab/ci.sh)" >&2
+                echo "error: rebase onto or merge origin/xlab so test-affected can run scoped checks" >&2
+                exit 1
+              fi
+              # Run the affected checks on the combined tree. PaC still
+              # reports the original revision. Never push this local commit.
+              export GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0
+              head="$(git rev-parse --verify HEAD)"
+              base="$(git rev-parse --verify refs/remotes/origin/ci-base)"
+              if ! git merge-base --is-ancestor "$base" "$head"; then
+                if ! tree="$(git merge-tree --write-tree "$base" "$head")"; then
+                  printf '%s\n' "$tree" >&2
+                  echo "error: cannot merge $head into $base offline. Refresh the branch against xlab." >&2
+                  exit 1
+                fi
+                candidate="$(git -c user.name=CI -c user.email=ci@example.invalid commit-tree "$tree" -p "$base" -p "$head" -m 'Local proposed merge for test-affected')"
+                git -c advice.detachedHead=false checkout --quiet --detach "$candidate"
+              fi
+              echo "test-affected head=$head base=$base tree=$(git rev-parse 'HEAD^{tree}')"
+              # Toolchain (APP-8312). The full shell copies about 2.5 GiB of
+              # Rust and GCC from niks3 into every fresh pod (113-207 s on
+              # 21 Dec 2026), and only pull requests that build
+              # paperclip-runnerd use it. Take the lean path:./.xlab#js
+              # (mkShellNoCC, published by devshell-cache) when every changed
+              # path is one that .xlab/ci_scope.py never sends to cargo, and
+              # the full shell for the runner and eval-kernel, full-scope
+              # paths, runner-binary tests, an upstream checkpoint or any
+              # path not listed here, and for a test that runs cargo itself.
+              # test_pull_request_guards.py checks
+              # this list against ci_scope.py for every tracked file, and
+              # ci.sh re-enters the full shell if its plan still needs cargo.
+              # A test that runs cargo itself, directly or through a
+              # relative import (ci_scope.py calls_cargo).
+              cargo_call='\([[:space:]]*.cargo.[[:space:]]*[,)]'
+              devshell_calls_cargo() {
+                [ -f "$1" ] || return 1
+                grep -Eq "$cargo_call" "$1" && return 0
+                for spec in $(sed -n "s/.*from[[:space:]]*[\"']\(\.\.\{0,1\}\/[^\"']*\)[\"'].*/\1/p" "$1"); do
+                  for imported in "${1%/*}/$spec" "${1%/*}/${spec%.js}.ts" "${1%/*}/${spec%.js}.tsx" "${1%/*}/$spec.ts"; do
+                    if [ -f "$imported" ] && grep -Eq "$cargo_call" "$imported"; then return 0; fi
+                  done
+                done
+                return 1
+              }
+              devshell_needs_full() {
+                case $1 in
+                  *.ts | *.tsx | *.mts | *.js | *.mjs | *.cjs) if devshell_calls_cargo "$1"; then return 0; fi ;;
+                esac
+                case $1 in
+                  .xlab/flake.nix | .xlab/flake.lock | .xlab/upstream-checkpoint.json) return 0 ;;
+                  package.json | pnpm-lock.yaml | pnpm-workspace.yaml | tsconfig.json | tsconfig.base.json) return 0 ;;
+                  vitest.config.ts | turbo.json | .npmrc | .nvmrc | patches/* | scripts/typecheck-sandbox-providers/*) return 0 ;;
+                  scripts/run-tsc.mjs | scripts/typecheck-*.mjs | scripts/ci-typecheck-lane.mjs) return 0 ;;
+                  scripts/link-plugin-dev-sdk.mjs | scripts/ensure-*.mjs | scripts/ensure-*.ts) return 0 ;;
+                  scripts/run-*.mjs | scripts/general-server-shard.mjs | scripts/ci/nightly-only-suites.*) return 0 ;;
+                  scripts/ci/run-selected-vitest.mjs | scripts/ci/vitest-*.mjs | scripts/ci/*-reporter.mjs) return 0 ;;
+                  scripts/ci/oversized-test-files.mjs | scripts/ci/workspaces-b-shard.mjs) return 0 ;;
+                  scripts/ci/test-selection-manifest.mjs | scripts/ci-profile/node-test.mjs) return 0 ;;
+                  scripts/ci-profile/*-reporter.mjs | scripts/ci-profile/record.mjs) return 0 ;;
+                  packages/paperclip-runner/* | packages/paperclip-eval-kernel/*) return 0 ;;
+                  *prepare-runner-vendor* | *runner-binary* | *dev-runner-native-binary* | *runnerd*) return 0 ;;
+                  */runner-api.integration.test.ts) return 0 ;;
+                  .xlab/* | .tekton/* | .github/* | .greptile/* | .devin/* | .claude/* | .codex/* | .agents/*) return 1 ;;
+                  docs/* | doc/* | docker/* | skills/* | screenshots/* | report/*) return 1 ;;
+                  server/* | ui/* | cli/* | tests/* | scripts/*) return 1 ;;
+                  packages/adapter-utils/* | packages/adapters/*/* | packages/db/* | packages/shared/*) return 1 ;;
+                  packages/*-mcp-server/* | packages/mcp-server/* | packages/skills-catalog/*) return 1 ;;
+                  packages/teams-catalog/* | packages/tailscale-https-broker/*) return 1 ;;
+                  packages/plugins/sandbox-providers/*/* | packages/plugins/examples/*/*) return 1 ;;
+                  packages/plugins/sdk/* | packages/plugins/create-paperclip-plugin/*) return 1 ;;
+                  packages/plugins/paperclip-plugin-* | packages/plugins/plugin-*/*) return 1 ;;
+                  */*) return 0 ;;
+                  *.md | OWNERS | LICENSE | .mailmap | .gitattributes | .gitignore | .env.example | .env.runner-e2e.example) return 1 ;;
+                esac
+                return 0
+              }
+              devshell=path:./.xlab#js
+              if ! changed="$(git diff --name-only --no-renames "$(git merge-base "$base" HEAD)" HEAD)"; then
+                devshell=path:./.xlab
+                changed=
+              fi
+              full_path=
+              while IFS= read -r path; do
+                if [ -n "$path" ] && devshell_needs_full "$path"; then full_path=$path; break; fi
+              done <<EOF
+              $changed
+              EOF
+              if [ -n "$full_path" ]; then
+                devshell=path:./.xlab
+                echo "test-affected toolchain: ${devshell} (${full_path} changed)"
+              else
+                echo "test-affected toolchain: ${devshell}"
+              fi
+              CI_TEST_SCOPE=changed CI_BASE_REF=origin/ci-base timeout --kill-after=1m 145m \
+                nix develop "$devshell" --command .xlab/ci.sh || {
+                status=$?
+                [ "${status}" != 124 ] || echo "error: the checks ran longer than their 145m limit" >&2
+                exit "${status}"
+              }
+        workspaces:
+          - {name: basic-auth, workspace: git-auth}
+  workspaces:
+    - name: git-auth
+      secret:
+        secretName: "{{ git_auth_secret }}"

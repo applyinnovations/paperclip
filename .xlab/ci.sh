@@ -331,12 +331,25 @@ fi
 # Not `local name`: nix develop exports name=nix-shell-env, and a local of an
 # exported name stays exported, so every step's command saw name=test and
 # the run-failure redactor masked "test" in file names (APP-1694).
+# Parallel commands share the step cgroup. Only mark sequential phases.
+# The Task logs a whole-run total independently, including parallel activity.
+ci_io=false
+if [[ ${XLAB_CHECK_IO:-} == 1 && -r /etc/xlab/step-io.sh ]]; then
+  . /etc/xlab/step-io.sh
+  ci_io=true
+fi
+
 step() {
   local step_name=$1; shift
   local start=$SECONDS status=0
   ci_current_step=$step_name
   echo "::: ${step_name}"
+  local sample_io=false
+  case "$step_name" in
+    pnpm-cache|install|preflight) if $ci_io; then xlab_io_begin; sample_io=true; fi ;;
+  esac
   "$@" || status=$?
+  if $sample_io; then xlab_io_mark "$step_name"; fi
   if [ "$status" = 0 ]; then
     echo "::: ${step_name} done in $((SECONDS - start))s"
     ci_current_step=""
