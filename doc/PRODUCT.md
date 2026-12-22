@@ -576,7 +576,9 @@ Automatic retries update its attempt count and preserve a personal archive.
 A collapsible group brings these task cards together. Each card shows its own
 retry state and distinguishes a scheduled recheck from a reported reset. Exhausted retries
 return to Needs attention when someone must act. Resumed or closed tasks leave the
-group. **History** includes decision receipts and failed or
+group. An exhausted failure leaves Needs attention when the task is done or
+cancelled, the same agent retries it, or a newer run on that task succeeds
+under any agent. **History** includes decision receipts and failed or
 provider-held runs on accessible tasks. Open a card’s ellipsis menu to choose
 **Archive for me**. The confirmation offers **Undo**. Archiving a provider episode covers later failures in the same
 window until the required action changes. Personal archive leaves approvals pending.

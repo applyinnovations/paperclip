@@ -1,6 +1,7 @@
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { agents, decisionRetention, decisions, heartbeatRuns,
   issueApprovals, issueRecoveryActions, issueThreadInteractions, issues, approvals, type Db } from "@paperclipai/db";
+import { resolvedRunIssueTextSql } from "./attention-exhausted-runs.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { HUMAN_RECOVERY_OWNER_TYPES, ATTENTION_BUDGET_WARNING_PERCENT, ATTENTION_AGENT_ERROR_STATUS, collapsePendingConfirmationsToNewest, listFailedRunsWithNewerRun, loadNewestSettledConfirmationAt, requiresReviewAttention, terminalBlockerIsStranded } from "./attention-source-eligibility.js";
 import { decisionRetentionService, DEFAULT_DECISION_ARCHIVE_DAYS } from "./decision-retention.js";
@@ -26,11 +27,8 @@ type Cursor = { sourceKind: string; sourceId: string };
 const pageIssueColumns = { id: issues.id, companyId: issues.companyId, parentId: issues.parentId, identifier: issues.identifier,
   title: issues.title, status: issues.status, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
   executionRunId: issues.executionRunId, unblockDescriptor: issues.unblockDescriptor, blockedTransitionAt: issues.blockedTransitionAt };
-const contextSnapshot = heartbeatRuns.contextSnapshot;
 const runProbeColumns = { id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, createdAt: heartbeatRuns.createdAt,
-  issueId: sql<string | null>`case when jsonb_typeof(${contextSnapshot}->'issueId') is not null and jsonb_typeof(${contextSnapshot}->'issueId') <> 'null'
-    then case when jsonb_typeof(${contextSnapshot}->'issueId') = 'string' then nullif(${contextSnapshot}->>'issueId', '') end
-    else case when jsonb_typeof(${contextSnapshot}->'taskId') = 'string' then nullif(${contextSnapshot}->>'taskId', '') end end` };
+  issueId: resolvedRunIssueTextSql() };
 type VisibleIssue = { [K in keyof typeof pageIssueColumns]: (typeof issues.$inferSelect)[K] };
 type PageIssue = VisibleIssue & { activityAt: string; deadlineAt: number;
   blockedActivityAt: string | null; blockedDeadlineAt: number | null };
@@ -73,7 +71,7 @@ const sources: Record<Kind, Source> = {
   // parameter stops a generic prepared plan from using that index.
   failed_run: { from: sql`heartbeat_runs r`, id: sql`r.id`, companyId: sql`r.company_id`,
     activityAt: sql`coalesce(r.finished_at, r.updated_at, r.created_at)`,
-    issueId: sql`coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId')`,
+    issueId: sql`coalesce(r.issue_id::text, r.native_issue_id::text, r.context_snapshot->>'issueId', r.context_snapshot->>'taskId')`,
     where: sql`r.status in ('failed', 'timed_out') and exists (
       select 1 from heartbeat_run_events e where e.company_id = r.company_id and e.run_id = r.id
         and e.event_type = 'lifecycle' and e.message like ${sql.raw(`'${RETRY_EXHAUSTION_MESSAGE_PREFIX}%'`)})` },
@@ -327,8 +325,11 @@ export function attentionRetentionService(db: Db) {
       const agent = evidence ? evidence.agents.has(run.agentId) : (await database.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, candidate.companyId),
         eq(agents.id, run.agentId), sql`${agents.status} <> 'terminated'`)))[0];
       const issueId = run.issueId;
-      if (!agent || issueId && !(evidence ? evidence.visibleIssues.has(issueId)
-        : await visibleIssue(database, candidate.companyId, issueId))) return null;
+      if (!agent) return null;
+      if (issueId) {
+        const issue = evidence ? evidence.visibleIssues.get(issueId) : await visibleIssue(database, candidate.companyId, issueId);
+        if (!issue || issue.status === "done" || issue.status === "cancelled") return null;
+      }
       if ((evidence ? evidence.newerRuns : await listFailedRunsWithNewerRun(database, candidate.companyId, [run])).has(run.id)) return null;
     }
     return { ...candidate, sourceId, activityAt, rootId: candidate.sourceId, variant,
