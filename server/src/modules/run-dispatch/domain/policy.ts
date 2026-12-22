@@ -97,6 +97,8 @@ export type ScheduledRetryFacts = {
   issueCheckoutRunId?: string | null;
 
   isNonAssigneeWorkspaceBusyRetry: boolean;
+  /** Verified against the durable manager-escalation wake receipt and current blocker fingerprint. */
+  terminalBlockerManagerWake?: "authorized" | "stale" | null;
   reviewParticipant: ReviewParticipantFacts;
   activePauseHold: PauseHoldFacts | null;
   dependenciesBlocked: DependencyBlockFacts | null;
@@ -158,6 +160,8 @@ export type QueuedRunFacts = {
   isConnectionContinuation?: boolean;
   isInteractionWake: boolean;
   isAuthorizedSourceScopedRecovery: boolean;
+  /** Verified against the durable manager-escalation wake receipt and current blocker fingerprint. */
+  terminalBlockerManagerWake?: "authorized" | "stale" | null;
   isNonAssigneeWorkspaceBusyRetry: boolean;
 
   resumeIntent: boolean;
@@ -220,6 +224,7 @@ type OwnershipFacts = {
   isInteractionWake?: boolean;
   isCurrentReviewParticipant?: boolean;
   isAuthorizedSourceScopedRecovery?: boolean;
+  isAuthorizedTerminalBlockerManagerWake?: boolean;
 };
 
 type OwnershipOutcome = "current_owner" | "reassigned";
@@ -235,6 +240,7 @@ function decideIssueOwnership(facts: OwnershipFacts): OwnershipOutcome {
   if (facts.isInteractionWake) return "current_owner";
   if (facts.isCurrentReviewParticipant) return "current_owner";
   if (facts.isAuthorizedSourceScopedRecovery) return "current_owner";
+  if (facts.isAuthorizedTerminalBlockerManagerWake) return "current_owner";
   return "reassigned";
 }
 
@@ -385,6 +391,28 @@ export function decideScheduledRetryGate(
     }
   }
 
+  if (facts.terminalBlockerManagerWake === "stale") {
+    const isTerminal = facts.issueStatus === "cancelled" || facts.issueStatus === "done";
+    return {
+      allowed: false,
+      reason: isTerminal
+        ? `Scheduled retry suppressed because issue reached terminal status (${facts.issueStatus})`
+        : "Scheduled retry suppressed because the stalled terminal blocker changed before the manager escalation run could start",
+      errorCode:
+        facts.issueStatus === "cancelled"
+          ? "issue_cancelled"
+          : facts.issueStatus === "done"
+            ? "issue_terminal_status"
+            : "issue_reassigned",
+      issueId: facts.issueId,
+      details: {
+        issueId: facts.issueId,
+        currentStatus: facts.issueStatus,
+        currentAssigneeAgentId: facts.issueAssigneeAgentId,
+      },
+    };
+  }
+
   const ownership = decideIssueOwnership({
     runAgentId: facts.runAgentId,
     issueAssigneeAgentId: facts.issueAssigneeAgentId,
@@ -394,6 +422,7 @@ export function decideScheduledRetryGate(
       facts.reviewParticipant.hasParticipant &&
       facts.reviewParticipant.participantIsAgent &&
       facts.reviewParticipant.participantAgentId === facts.runAgentId,
+    isAuthorizedTerminalBlockerManagerWake: facts.terminalBlockerManagerWake === "authorized",
   });
   if (ownership === "reassigned") {
     return {
@@ -456,7 +485,9 @@ export function decideScheduledRetryGate(
   const lockOutcome = decideExecutionLock({
     requiresExecutionLock:
       (requiresInProgress ||
-        (facts.retryReasonKind === "ai_connection_wait" && !facts.isNonAssigneeWorkspaceBusyRetry)) &&
+        (facts.retryReasonKind === "ai_connection_wait" &&
+          !facts.isNonAssigneeWorkspaceBusyRetry &&
+          facts.terminalBlockerManagerWake !== "authorized")) &&
       facts.enforceIssueExecutionLock,
     runId: facts.runId,
     issueExecutionRunId: facts.issueExecutionRunId,
@@ -479,6 +510,7 @@ export function decideScheduledRetryGate(
   const participantOutcome = decideReviewParticipant({
     ...facts.reviewParticipant,
     runAgentId: facts.runAgentId,
+    bypass: facts.terminalBlockerManagerWake === "authorized",
   });
   if (participantOutcome === "participant_changed") {
     return {
@@ -619,6 +651,27 @@ export function decideQueuedRunStaleness(
     };
   }
 
+  if (facts.terminalBlockerManagerWake === "stale") {
+    const isTerminal = facts.issueStatus === "cancelled" || facts.issueStatus === "done";
+    const isDeferred = facts.issueStatus === "backlog";
+    return {
+      stale: true,
+      errorCode: isTerminal
+        ? "issue_terminal_status"
+        : isDeferred
+          ? "issue_deferred"
+          : "issue_assignee_changed",
+      reason: isTerminal
+        ? `Cancelled because issue reached terminal status (${facts.issueStatus}) before the manager escalation run could start`
+        : "Cancelled because the stalled terminal blocker changed before the manager escalation run could start",
+      details: {
+        issueId: facts.issueId,
+        currentStatus: facts.issueStatus,
+        currentAssigneeAgentId: facts.issueAssigneeAgentId,
+      },
+    };
+  }
+
   const ownership = decideIssueOwnership({
     runAgentId: facts.runAgentId,
     issueAssigneeAgentId: facts.issueAssigneeAgentId,
@@ -629,6 +682,7 @@ export function decideQueuedRunStaleness(
       facts.reviewParticipant.participantIsAgent &&
       facts.reviewParticipant.participantAgentId === facts.runAgentId,
     isAuthorizedSourceScopedRecovery: facts.isAuthorizedSourceScopedRecovery,
+    isAuthorizedTerminalBlockerManagerWake: facts.terminalBlockerManagerWake === "authorized",
   });
   if (ownership === "reassigned") {
     return {
@@ -710,7 +764,9 @@ export function decideQueuedRunStaleness(
   const lockOutcome = decideExecutionLock({
     // A server-recorded non-assignee wake never held the task execution lock.
     requiresExecutionLock: requiresInProgress ||
-      (facts.retryReasonKind === "ai_connection_wait" && !facts.isNonAssigneeWorkspaceBusyRetry),
+      (facts.retryReasonKind === "ai_connection_wait" &&
+        !facts.isNonAssigneeWorkspaceBusyRetry &&
+        facts.terminalBlockerManagerWake !== "authorized"),
     runId: facts.runId,
     issueExecutionRunId: facts.issueExecutionRunId,
   });
@@ -731,7 +787,7 @@ export function decideQueuedRunStaleness(
   const participantOutcome = decideReviewParticipant({
     ...facts.reviewParticipant,
     runAgentId: facts.runAgentId,
-    bypass: facts.wakeCommentIdPresent,
+    bypass: facts.wakeCommentIdPresent || facts.terminalBlockerManagerWake === "authorized",
   });
   if (participantOutcome === "participant_changed") {
     return {

@@ -9,6 +9,12 @@ describe("shouldAutoCheckoutIssueForWake", () => {
     { issueStatus: "done" }, { issueStatus: "cancelled" }, { issueStatus: "in_review" },
     { contextSnapshot: {} }, { contextSnapshot: { wakeReason: "issue_comment_mentioned" } },
     { contextSnapshot: { wakeReason: "source_scoped_recovery_action" } },
+    {
+      contextSnapshot: {
+        wakeReason: "issue_terminal_blocker_stranded",
+        terminalBlockerStranded: { escalation: { ownerAgentId: "owner-1" } },
+      },
+    },
     { contextSnapshot: { wakeReason: "execution_resumed" } },
     { contextSnapshot: { wakeReason: "context_compaction", contextCompactionRequestId: "req-1" } },
   ])("does not grant an automatic checkout outside the eligible assigned wake: %j", override => {
@@ -21,6 +27,16 @@ describe("shouldAutoCheckoutIssueForWake", () => {
   it("auto-checks out an assigned todo issue for an actionable wake", () => {
     expect(shouldAutoCheckoutIssueForWake({
       contextSnapshot: { wakeReason: "issue_assigned" },
+      issueStatus: "todo",
+      issueAssigneeAgentId: "agent-1",
+      isDependencyReady: true,
+      agentId: "agent-1",
+    })).toBe(true);
+    expect(shouldAutoCheckoutIssueForWake({
+      contextSnapshot: {
+        wakeReason: "issue_terminal_blocker_stranded",
+        terminalBlockerStranded: { attempt: 1, maxAttempts: 2 },
+      },
       issueStatus: "todo",
       issueAssigneeAgentId: "agent-1",
       isDependencyReady: true,
