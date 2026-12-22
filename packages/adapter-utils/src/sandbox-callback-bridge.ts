@@ -14,6 +14,15 @@ import {
   type SandboxCallbackBridgeBody,
 } from "./sandbox-callback-bridge-body.js";
 import { createBridgeRequestTiming, reportSlowBridgeRequest, withBridgeRequestTiming, type BridgeRequestTiming } from "./sandbox-callback-bridge-timing.js";
+import {
+  buildBridgeLongPollScript,
+  capBridgeWaitMsForClientTimeout,
+  computeBridgeLongPollWaitMs,
+  parseBridgeLongPollOutput,
+  pollBridgeRequests,
+  type SandboxCallbackBridgePolledFile,
+  type SandboxCallbackBridgeWaitOptions,
+} from "./sandbox-callback-bridge-long-poll.js";
 import type { BridgeBodyReservation } from "./http2-bridge-server.js";
 
 import {
@@ -352,6 +361,10 @@ export interface SandboxCallbackBridgeQueueClient {
   // external implementation stays compatible without a change.
   makeDirs?(remotePaths: string[]): Promise<void>;
   listJsonFiles(remotePath: string): Promise<string[]>;
+  waitForJsonFiles?(
+    remotePath: string,
+    options: SandboxCallbackBridgeWaitOptions,
+  ): Promise<SandboxCallbackBridgePolledFile[]>;
   fileSize?(remotePath: string): Promise<number>;
   readTextFile(remotePath: string, maxBytes?: number): Promise<string>;
   writeTextFile(remotePath: string, body: string): Promise<void>;
@@ -747,6 +760,13 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
         .filter((line) => line.length > 0)
         .sort((left, right) => left.localeCompare(right));
     },
+    waitForJsonFiles: async (remotePath, options) => {
+      const waitMs = capBridgeWaitMsForClientTimeout(options.waitMs, timeoutMs);
+      const script = buildBridgeLongPollScript(remotePath, { ...options, waitMs });
+      const result = await runShell(input.runner, input.remoteCwd, script, timeoutMs, shellCommand);
+      requireSuccessfulResult(`wait ${remotePath}`, result);
+      return parseBridgeLongPollOutput(result.stdout, options.maxEnvelopeBytes);
+    },
     fileSize: async (remotePath) => {
       const result = await runChecked(`size ${remotePath}`, `wc -c < ${shellQuote(remotePath)}`);
       return Number(result.stdout.trim());
@@ -943,6 +963,11 @@ export async function startSandboxCallbackBridgeWorker(input: {
   );
   const maxBodyBytes = normalizeTimeoutMs(input.maxBodyBytes, DEFAULT_BRIDGE_MAX_BODY_BYTES);
   const maxEnvelopeBytes = sandboxBridgeEnvelopeLimit(maxBodyBytes);
+  const longPollWaitMs = computeBridgeLongPollWaitMs({
+    iterationTimeoutMs,
+    watchdogTimeoutMs,
+    pollIntervalMs,
+  });
   // Load lazily to avoid the HTTP/2 module's constants depending on this module
   // during initialization. Both transports share the host process memory ceiling.
   const { createBridgeBodyReservation } = await import("./http2-bridge-server.js");
@@ -1081,6 +1106,11 @@ export async function startSandboxCallbackBridgeWorker(input: {
     backstopTimer?: ReturnType<typeof setTimeout>;
   };
   const inFlightRequestGuards = new Map<string, RequestFinalizeGuard>();
+  // Bumped on every recovery 503 write (which removes the request file). A
+  // request body folded into a long-poll result is served only while the epoch
+  // still matches the poll's, so a request recovery already answered is never
+  // forwarded from stale prefetched data.
+  let recoveryWriteEpoch = 0;
 
   const processRequestFile = async (
     fileName: string,
@@ -1088,7 +1118,13 @@ export async function startSandboxCallbackBridgeWorker(input: {
     timing: BridgeRequestTiming = createBridgeRequestTiming(),
     onIntakeSettled?: () => void,
     shouldKeepGuardOnExit?: () => boolean,
+    polled?: { file: SandboxCallbackBridgePolledFile; epoch: number },
   ) => {
+    // Use the size/body a long-poll wait folded in only when no recovery 503 ran
+    // since that poll; otherwise fall back to the live `fileSize`/`readTextFile`
+    // path, whose vanished-file check skips a request the recovery already
+    // answered.
+    const prefetched = polled && polled.epoch === recoveryWriteEpoch ? polled.file : undefined;
     const requestPath = path.posix.join(directories.requestsDir, fileName);
     const responsePath = path.posix.join(directories.responsesDir, fileName);
     const reservation = createBridgeBodyReservation();
@@ -1173,14 +1209,18 @@ export async function startSandboxCallbackBridgeWorker(input: {
       // Bound the read and its encoded/parsed copies before allocating. Built-in
       // clients stat first so a high configured file limit does not reserve that
       // whole limit for a tiny request. Older clients use the conservative cap.
-      const envelopeBytes = input.client.fileSize
-        ? await input.client.fileSize(requestPath)
-            .then((size) => {
-              recordSandboxChannelActivity();
-              return size;
-            })
-            .catch(() => maxEnvelopeBytes)
-        : maxEnvelopeBytes;
+      // A long-poll wait already returned the size (and, when bounded, the body)
+      // in the same exec, so skip the separate `fileSize`/`readTextFile` execs.
+      const envelopeBytes = prefetched?.size !== undefined
+        ? prefetched.size
+        : input.client.fileSize
+          ? await input.client.fileSize(requestPath)
+              .then((size) => {
+                recordSandboxChannelActivity();
+                return size;
+              })
+              .catch(() => maxEnvelopeBytes)
+          : maxEnvelopeBytes;
       if (envelopeBytes > maxEnvelopeBytes) {
         await finalize({
           id: fileName.replace(/\.json$/i, ""), status: 413,
@@ -1201,26 +1241,30 @@ export async function startSandboxCallbackBridgeWorker(input: {
       }
       let raw: string;
       timing.enter("read");
-      try {
-        raw = await input.client.readTextFile(requestPath, readLimit);
-        recordSandboxChannelActivity();
-      } catch (error) {
-        // The gateway deletes a request file when its caller stops waiting
-        // (client-side timeout cleanup). A read that fails because the file is
-        // gone is that benign race, not a channel fault: confirm the file
-        // vanished and skip quietly instead of escalating into a recovery
-        // pass. A file that is still listed rethrows, so a real read fault
-        // keeps its existing handling.
-        const remaining = await input.client.listJsonFiles(directories.requestsDir)
-          .then((files) => {
-            recordSandboxChannelActivity();
-            return files;
-          })
-          .catch(() => null);
-        if (remaining !== null && !remaining.includes(fileName)) {
-          return;
+      if (prefetched?.raw !== undefined) {
+        raw = prefetched.raw;
+      } else {
+        try {
+          raw = await input.client.readTextFile(requestPath, readLimit);
+          recordSandboxChannelActivity();
+        } catch (error) {
+          // The gateway deletes a request file when its caller stops waiting
+          // (client-side timeout cleanup). A read that fails because the file is
+          // gone is that benign race, not a channel fault: confirm the file
+          // vanished and skip quietly instead of escalating into a recovery
+          // pass. A file that is still listed rethrows, so a real read fault
+          // keeps its existing handling.
+          const remaining = await input.client.listJsonFiles(directories.requestsDir)
+            .then((files) => {
+              recordSandboxChannelActivity();
+              return files;
+            })
+            .catch(() => null);
+          if (remaining !== null && !remaining.includes(fileName)) {
+            return;
+          }
+          throw error;
         }
-        throw error;
       }
       let request: SandboxCallbackBridgeRequest;
       try {
@@ -1470,6 +1514,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
     message: string,
     options: { recordActivity?: boolean } = {},
   ) => {
+    recoveryWriteEpoch += 1;
     const requestPath = path.posix.join(directories.requestsDir, fileName);
     const responsePath = path.posix.join(directories.responsesDir, fileName);
     const requestId = fileName.replace(/\.json$/i, "") || randomUUID();
@@ -1667,7 +1712,10 @@ export async function startSandboxCallbackBridgeWorker(input: {
   // the poll loop, then let its host-side `forward` + response write finish in
   // `activeTasks` up to `maxConcurrentRequests` so a single slow API call never
   // head-of-line blocks unrelated requests or holds back sandbox-channel polls.
-  const dispatchRequestFile = async (fileName: string) => {
+  const dispatchRequestFile = async (
+    fileName: string,
+    polled?: { file: SandboxCallbackBridgePolledFile; epoch: number },
+  ) => {
     if (inFlightRequestGuards.has(fileName)) {
       return;
     }
@@ -1698,6 +1746,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
           requestTiming,
           notifyIntakeSettled,
           () => recoveryInProgress,
+          polled,
         );
       } finally {
         processSettled = true;
@@ -1802,10 +1851,18 @@ export async function startSandboxCallbackBridgeWorker(input: {
         if (sandboxLost) break;
         if (stopping && Date.now() >= stopDeadline) break;
 
-        let fileNames: string[];
+        let polledFiles: SandboxCallbackBridgePolledFile[];
+        // A recovery 503 removes request files; a body folded into this poll
+        // must not be served after one ran (see `recoveryWriteEpoch`).
+        const pollEpoch = recoveryWriteEpoch;
         try {
-          fileNames = await withTimeout(
-            input.client.listJsonFiles(directories.requestsDir),
+          polledFiles = await withTimeout(
+            pollBridgeRequests(input.client, directories.requestsDir, {
+              waitMs: stopping ? 0 : longPollWaitMs,
+              pollIntervalMs,
+              maxEnvelopeBytes,
+              excludeFileNames: [...inFlightRequestGuards.keys()],
+            }),
             iterationTimeoutMs,
             "Sandbox callback bridge list requests",
           );
@@ -1846,8 +1903,8 @@ export async function startSandboxCallbackBridgeWorker(input: {
         // an exec storm against a real sandbox channel, and with an in-memory
         // client a pure-microtask loop that starves every timer in the process
         // (including the guard's own backstop and abort timers).
-        const actionableFileNames = fileNames.filter((fileName) => !inFlightRequestGuards.has(fileName));
-        if (actionableFileNames.length === 0) {
+        const actionableFiles = polledFiles.filter((file) => !inFlightRequestGuards.has(file.fileName));
+        if (actionableFiles.length === 0) {
           if (stopping) {
             if (activeTasks.size === 0 || Date.now() >= stopDeadline) {
               break;
@@ -1889,12 +1946,13 @@ export async function startSandboxCallbackBridgeWorker(input: {
           recordSandboxChannelActivity();
           continue;
         }
-        for (const fileName of actionableFileNames) {
+        for (const polledFile of actionableFiles) {
+          const { fileName } = polledFile;
           if (sandboxLost) break;
           if (stopping && Date.now() >= stopDeadline) break;
           if (stopping && activeTasks.size > 0) break;
           if (activeTasks.size >= maxConcurrentRequests) break;
-          await dispatchRequestFile(fileName);
+          await dispatchRequestFile(fileName, { file: polledFile, epoch: pollEpoch });
           if (stopping && activeTasks.size > 0) {
             while (activeTasks.size > 0 && Date.now() < stopDeadline && !sandboxLost) {
               const remainingMs = Math.max(1, stopDeadline - Date.now());
