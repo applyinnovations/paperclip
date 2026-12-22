@@ -8,30 +8,12 @@ import {
   syncDirectoryToSsh,
 } from "./ssh.js";
 import {
-  mergeExcludes,
   referencedSourceIgnoreExcludeEntries,
   type SandboxAdditionalSource,
   type SandboxManagedRuntimeAssetRestoreContext,
 } from "./sandbox-managed-runtime.js";
 import { captureDirectorySnapshot, type DirectorySnapshot } from "./workspace-restore-merge.js";
 import type { RuntimeProgressSink } from "./runtime-progress.js";
-
-// The fixed heavy-directory excludes every referenced project drops,
-// regardless of its ignore resolution. A `git`-resolved project additionally
-// drops its own resolved ignored paths (see `referencedSourceIgnoreExcludeEntries`
-// and the per-project merge below); an `other` project keeps only this set.
-const REMOTE_ADDITIONAL_SOURCE_HEAVY_DIR_EXCLUDES = [
-  "node_modules",
-  "vendor",
-  "dist",
-  "build",
-  "out",
-  "coverage",
-  ".next",
-  ".turbo",
-  ".cache",
-  ".git",
-].flatMap((entry) => [entry, `${entry}/*`, `*/${entry}`, `*/${entry}/*`]);
 
 export interface RemoteManagedRuntimeAsset {
   key: string;
@@ -255,10 +237,7 @@ export async function prepareRemoteManagedRuntime(input: {
         throw new Error(`referenced project ignore resolution failed: ${ignoreResolution.reason}`);
       }
       const remoteDir = path.posix.join(runtimeRootDir, `project-${projectId}`);
-      const exclude = mergeExcludes(
-        REMOTE_ADDITIONAL_SOURCE_HEAVY_DIR_EXCLUDES,
-        referencedSourceIgnoreExcludeEntries(ignoreResolution),
-      );
+      const exclude = referencedSourceIgnoreExcludeEntries(ignoreResolution);
       await syncDirectoryToSsh({
         spec: input.spec,
         localDir: localPath,

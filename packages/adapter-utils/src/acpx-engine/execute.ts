@@ -48,6 +48,7 @@ import {
   type ReferencedSourceIgnoreResolution,
   type SandboxAdditionalSource,
 } from "@paperclipai/adapter-utils/execution-target";
+import { referencedSourceSkipNames } from "../sandbox-managed-runtime.js";
 import { captureLocalProcess, capturedProcessExited, killCapturedLocalProcess } from "./local-process-control.js";
 import type { DuplexLossReason } from "../duplex-observability.js";
 import { DUPLEX_CHANNEL_LOST_ERROR_CODE } from "../bridge-transport-contract.js";
@@ -738,28 +739,6 @@ export function finalizeLaunchEnvironment(
   return { env } as unknown as LaunchEnvironment;
 }
 
-// Directory names the staging path never ships for a referenced project (heavy
-// build/cache output and git history), applied regardless of the project's
-// ignore resolution. The content signature skips them so it reflects only the
-// staged tree and never reads their bytes. Keep this set equal to the fixed
-// excludes the sandbox and SSH runtimes always apply. A project's OWN resolved
-// Git-ignored paths (see `resolveReferencedSourceIgnore`) are matched
-// separately, by relative path, inside `referencedSourceContentSignature` — that
-// is the real invariant now: the signature and both staging lanes must consume
-// the SAME one resolution per project, not just this fixed name list.
-const REFERENCED_SOURCE_SIGNATURE_SKIP_DIRS = new Set([
-  "node_modules",
-  "vendor",
-  "dist",
-  "build",
-  "out",
-  "coverage",
-  ".next",
-  ".turbo",
-  ".cache",
-  ".git",
-]);
-
 /**
  * Content signature of a referenced-project host tree for the session fingerprint.
  *
@@ -795,6 +774,7 @@ export async function referencedSourceContentSignature(
   if (ignoreResolution.kind === "failed") {
     return `unreadable:${ignoreResolution.reason}`;
   }
+  const skippedNames = referencedSourceSkipNames(ignoreResolution);
   const isIgnoredByGitResolution = (relativePath: string): boolean =>
     ignoreResolution.kind === "git" &&
     ignoreResolution.ignoredPaths.some(
@@ -807,13 +787,10 @@ export async function referencedSourceContentSignature(
     dirents.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
     for (const dirent of dirents) {
       const next = relative ? path.posix.join(relative, dirent.name) : dirent.name;
-      if (isIgnoredByGitResolution(next)) {
+      if (skippedNames.has(dirent.name) || isIgnoredByGitResolution(next)) {
         continue;
       }
       if (dirent.isDirectory()) {
-        if (REFERENCED_SOURCE_SIGNATURE_SKIP_DIRS.has(dirent.name)) {
-          continue;
-        }
         await walk(next);
         continue;
       }

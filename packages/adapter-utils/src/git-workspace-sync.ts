@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createWorkspaceManifest, workspacePaths, WorkspaceNulParser, type WorkspacePaths } from "./workspace-manifest.js";
+import { createWorkspaceManifest, workspacePaths, WorkspaceManifestWriter, WorkspaceNulParser, type WorkspacePaths } from "./workspace-manifest.js";
 import { runWorkspaceGitProcess } from "./workspace-git-stream.js";
 import { preserveWorkspaceRestoreErrorDiagnostic, withWorkspaceRestoreGitCommand, type WorkspaceRestoreGitCommand } from "./workspace-restore-diagnostics.js";
 
@@ -195,6 +195,48 @@ async function runExpensiveWorkspaceGit(
     maxStderrBytes: options.maxBuffer, onStdout: options.onStdout, signal: options.signal, env: options.env,
   });
   return await runLocalGit(localDir, args, options);
+}
+
+async function scanWorkspaceIndex(
+  localDir: string, args: string[], operation: string, record: (relative: string) => void, signal?: AbortSignal,
+) {
+  const parser = new WorkspaceNulParser(record);
+  const result = await runExpensiveWorkspaceGit(localDir, [
+    "-c", "core.fsmonitor=false", "--no-optional-locks", "ls-files", "-z", ...args,
+  ], operation, {
+    timeout: workspaceSnapshotTimeoutMs(), maxBuffer: 64 * 1024, signal,
+    env: buildHardenedGitEnv(), onStdout: chunk => parser.write(chunk),
+  });
+  if (result.stdout) throw new Error("Workspace Git executor did not stream stdout");
+  parser.finish();
+}
+
+/** A recursive name glob is safe only if it misses both the index and the
+ * committed tree. Retain at most the candidate names, even on large repos. */
+export async function trackedWorkspaceNames(
+  localDir: string, candidates: readonly string[], tree?: string, signal?: AbortSignal,
+  onTracked?: (path: string) => void,
+): Promise<string[]> {
+  const names = new Set(candidates);
+  const tracked = new Set<string>();
+  await scanWorkspaceIndex(localDir, tree ? [`--with-tree=${tree}`] : [], "adapter_sync.tracked_names", relative => {
+    const matches = relative.split("/").filter(segment => names.has(segment));
+    if (matches.length) onTracked?.(relative);
+    for (const name of matches) tracked.add(name);
+  }, signal);
+  return [...tracked];
+}
+
+/** A collapsed ignored directory can contain new tracked files after a
+ * rebase. Let Git split it against the incoming tree before the index moves. */
+export async function readImportedIgnoredPaths(localDir: string, tree: string, tempDir: string, signal?: AbortSignal) {
+  const writer = new WorkspaceManifestWriter(path.join(tempDir, "imported-ignored.sqlite"));
+  try {
+    await scanWorkspaceIndex(localDir, [
+      `--with-tree=${tree}`, "--others", "--ignored", "--exclude-standard", "--directory",
+    ], "adapter_sync.ignored_files", relative => writer.add("ignored", relative.replace(/\/+$/, "")), signal);
+    return writer.paths("ignored");
+  } finally { writer.close(); }
 }
 
 const ownedSnapshots = new WeakMap<GitWorkspaceSnapshot, string>();
