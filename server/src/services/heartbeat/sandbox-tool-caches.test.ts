@@ -152,6 +152,59 @@ describe("buildSandboxToolCacheEnv", () => {
 });
 
 describe("prepareSandboxToolCaches", () => {
+  it.each<[string, string | undefined]>([
+    ["auto", "auto"],
+    ["12", "12"],
+    ["0", undefined],
+    ["01", undefined],
+    ["-2", undefined],
+    ["auto ", undefined],
+    ["auto\nextra", undefined],
+    ["3\r", undefined],
+  ])("projects only valid sandbox worker defaults (%j)", async (value, expected) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-workers-"));
+    try {
+      const result = await prepareSandboxToolCaches({
+        runId: "workers",
+        target: sandboxTarget({ remoteCwd: root }),
+        env: {},
+        runShellCommand: realShellRunner({
+          PAPERCLIP_VITEST_MAX_WORKERS: value,
+          NODE_OPTIONS: "--max-old-space-size=3072",
+        }),
+      });
+      if (!result.applied) throw new Error("expected applied");
+      expect(result.env.PAPERCLIP_VITEST_MAX_WORKERS).toBe(expected);
+      expect(result.env).not.toHaveProperty("NODE_OPTIONS");
+      const merged = mergeSandboxToolCacheConfiguredEnv({}, result.appliedEnv);
+      const projected = configuredEnvironmentProjection(merged);
+      const remote = sanitizeRemoteExecutionEnv(projected as Record<string, string>, {}, {
+        serverEnv: { PAPERCLIP_VITEST_MAX_WORKERS: value },
+      });
+      expect(configuredEnvironment(remote).PAPERCLIP_VITEST_MAX_WORKERS).toBe(expected);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps explicit worker settings ahead of sandbox defaults", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-workers-"));
+    try {
+      const explicit = { PAPERCLIP_VITEST_MAX_WORKERS: "2" };
+      const defaults = { PAPERCLIP_VITEST_MAX_WORKERS: "auto" };
+      const result = await prepareSandboxToolCaches({
+        runId: "workers",
+        target: sandboxTarget({ remoteCwd: root }),
+        env: explicit,
+        runShellCommand: realShellRunner(defaults),
+      });
+      expect(result.env).toMatchObject(explicit);
+      expect(mergeSandboxToolCacheConfiguredEnv(explicit, defaults)).toMatchObject(explicit);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("does not touch local, SSH, or provider-task targets", async () => {
     const runShellCommand = vi.fn();
     const env = { FOO: "bar" };

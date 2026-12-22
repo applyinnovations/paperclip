@@ -65,11 +65,20 @@ function checkedNames(names: unknown): string[] {
   return (names as string[]).sort();
 }
 
+/** Accepted sandbox defaults and explicit overrides for server Vitest. */
+export function isVitestWorkerSetting(value: string): boolean {
+  return value === "auto" || /^[1-9][0-9]*$/.test(value);
+}
+
 /** Mint at the server's resolved configuration boundary, before host inheritance.
  * `secretKeys` marks which configured entries came from secrets; only their
  * names cross the boundary, beside the values the projection already carries. */
 export function configuredEnvironmentProjection(source: NodeJS.ProcessEnv, secretKeys: Iterable<string> = []): NodeJS.ProcessEnv {
-  const names = checkedNames(Object.keys(source).filter(key => source[key] !== undefined && eligibleKey(key)));
+  const names = checkedNames(Object.keys(source).filter(key => {
+    const value = source[key];
+    return value !== undefined && eligibleKey(key)
+      && (key !== "PAPERCLIP_VITEST_MAX_WORKERS" || isVitestWorkerSetting(value));
+  }));
   const projection = configuredEnvironment({ ...source, [CONFIGURED_ENVIRONMENT_KEYS]: JSON.stringify(names) });
   const secret = new Set(secretKeys);
   const secretNames = names.filter(name => secret.has(name) && projection[name] !== "");
@@ -108,6 +117,9 @@ export function configuredEnvironment(source: NodeJS.ProcessEnv | undefined): No
   for (const name of names) {
     const value = source?.[name];
     if (typeof value !== "string" || value.includes("\0")) throw new Error("Invalid configured environment value");
+    if (name === "PAPERCLIP_VITEST_MAX_WORKERS" && !isVitestWorkerSetting(value)) {
+      throw new Error("Invalid configured environment value");
+    }
     const size = Buffer.byteLength(name) + Buffer.byteLength(value);
     bytes += size;
     if (size > 65_536 || bytes > 262_144) throw new Error("Configured environment exceeds its bounded launch size");
