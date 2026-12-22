@@ -6,6 +6,7 @@ import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
+import { reusableSandboxNeverStartedNativeWork } from "./native-runtime/native-unstarted-reusable-lease.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
@@ -196,7 +197,8 @@ export async function reusableSandboxReplacementPlan(input: {
   const scope = lease.metadata?.reusableSandboxLease as { adapterType?: unknown } | undefined;
   if ((input.adapterType === "paperclip_runner" || scope?.adapterType === "paperclip_runner")
     && !await verifyRecoverableNativeHarnessBackup({ db, companyId: lease.companyId,
-      stamp: lease.metadata?.nativeHarnessBackup, providerLeaseId: lease.providerLeaseId })) {
+      stamp: lease.metadata?.nativeHarnessBackup, providerLeaseId: lease.providerLeaseId })
+    && !await reusableSandboxNeverStartedNativeWork({ db, lease, currentRunId: input.heartbeatRunId })) {
     return input.providerCannotStart === true ? "keep" : null;
   }
 

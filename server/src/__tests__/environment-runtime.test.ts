@@ -11,7 +11,7 @@ import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   buildSshEnvLabFixtureConfig,
   getSshEnvLabSupport,
@@ -32,6 +32,8 @@ import {
   sandboxCreationOperations,
   environments,
   executionWorkspaces,
+  executionWorkspaceSnapshots,
+  heartbeatRunEvents,
   heartbeatRuns,
   issues,
   nativeRunFinalizations,
@@ -76,6 +78,8 @@ import { NATIVE_PREPARATION_FENCING_VERSION } from "../services/native-runtime/n
 
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { retireFullReusableSandbox } from "../services/full-reusable-sandbox.js";
+import { PROCESS_START_REQUESTED } from "../services/native-process-start-events.js";
+import { reusableSandboxReplacementPlan } from "../services/reusable-sandbox-resume-replacement.js";
 
 const externalTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ENVIRONMENT_RUNTIME_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalTestDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -247,8 +251,11 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
       await stopSshEnvLabFixture(path.join(root, "state.json")).catch(() => undefined);
       await rm(root, { recursive: true, force: true }).catch(() => undefined);
     }
+    await db.delete(executionWorkspaceSnapshots);
     await db.delete(workspaceOperations);
     await db.delete(activityLog);
+    await db.delete(heartbeatRunEvents);
+    await db.delete(nativeRunFinalizations);
     await db.delete(environmentLeases);
     await db.delete(issues);
     await db.delete(costEvents);
@@ -2070,6 +2077,117 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     const released = await runtimeWithPlugin.releaseRunLeases(
       runId,
       "released",
+      (_leaseId, error) => errors.push(error),
+      "destroy",
+    );
+
+    expect(released).toEqual([]);
+    expect(errors).toHaveLength(1);
+    expect(String(errors[0])).toContain("runner_harness_backup_unavailable");
+    expect(workerManager.call).not.toHaveBeenCalled();
+    await expect(environmentService(db).getLeaseById(reusableLease.id)).resolves.toMatchObject({
+      status: "active",
+    });
+  });
+
+  it("destroys a paperclip_runner reusable lease without a backup when its run failed before starting native work", async () => {
+    const { companyId, pluginId, runId, reusableLease } = await seedReusablePluginSandboxLease("paperclip_runner");
+    await db
+      .update(heartbeatRuns)
+      .set({
+        status: "failed",
+        finishedAt: new Date(),
+        runtimeMode: "native",
+        errorCode: "native_session_interrupted",
+        updatedAt: new Date(),
+      })
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+    await environmentService(db).updateLeaseMetadata(reusableLease.id, {
+      ...(reusableLease.metadata ?? {}),
+      sandboxLeaseAcquisition: { outcome: "created" },
+    });
+    const workerManager = {
+      isRunning: vi.fn((id: string) => id === pluginId),
+      call: vi.fn(async (_pluginId: string, method: string) => {
+        if (method === "environmentDestroyLease") return { providerLeaseId: reusableLease.providerLeaseId, state: "destroyed" };
+        throw new Error(`Unexpected plugin method: ${method}`);
+      }),
+      getWorker: vi.fn(() => ({
+        supportedMethods: [
+          "environmentResumeLease",
+          "environmentReleaseLease",
+          "environmentDestroyLease",
+        ],
+      })),
+    } as unknown as PluginWorkerManager;
+    const runtimeWithPlugin = environmentRuntimeService(db, { pluginWorkerManager: workerManager });
+    const errors: unknown[] = [];
+
+    const released = await runtimeWithPlugin.releaseRunLeases(
+      runId,
+      "failed",
+      (_leaseId, error) => errors.push(error),
+      "destroy",
+    );
+
+    expect(errors).toEqual([]);
+    expect(released).toHaveLength(1);
+    expect(workerManager.call).toHaveBeenCalledWith(
+      pluginId,
+      "environmentDestroyLease",
+      expect.objectContaining({ providerLeaseId: reusableLease.providerLeaseId }),
+      expect.any(Number),
+    );
+    await expect(environmentService(db).getLeaseById(reusableLease.id)).resolves.toMatchObject({
+      status: "expired",
+    });
+  });
+
+  it("fails closed on destroy when a failed paperclip_runner reusable lease recorded native execution start without a backup", async () => {
+    const { companyId, agentId, pluginId, runId, reusableLease } = await seedReusablePluginSandboxLease("paperclip_runner");
+    await db
+      .update(heartbeatRuns)
+      .set({
+        status: "failed",
+        finishedAt: new Date(),
+        runtimeMode: "native",
+        errorCode: "native_session_interrupted",
+        updatedAt: new Date(),
+      })
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+    await db.insert(heartbeatRunEvents).values({
+      companyId,
+      runId,
+      agentId,
+      seq: 1,
+      eventType: PROCESS_START_REQUESTED,
+      stream: "system",
+      level: "info",
+      message: "Native execution requested",
+    });
+    await environmentService(db).updateLeaseMetadata(reusableLease.id, {
+      ...(reusableLease.metadata ?? {}),
+      sandboxLeaseAcquisition: { outcome: "created" },
+    });
+    const workerManager = {
+      isRunning: vi.fn((id: string) => id === pluginId),
+      call: vi.fn(async (_pluginId: string, method: string) => {
+        throw new Error(`Provider teardown must not run without a backup: ${method}`);
+      }),
+      getWorker: vi.fn(() => ({
+        supportedMethods: [
+          "environmentResumeLease",
+          "environmentReleaseLease",
+          "environmentDestroyLease",
+        ],
+      })),
+    } as unknown as PluginWorkerManager;
+    const runtimeWithPlugin = environmentRuntimeService(db, { pluginWorkerManager: workerManager });
+    const errors: unknown[] = [];
+
+    const released = await runtimeWithPlugin.releaseRunLeases(
+      runId,
+      "failed",
       (_leaseId, error) => errors.push(error),
       "destroy",
     );
@@ -4802,6 +4920,513 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
       }
       await rm(backupBase, { recursive: true, force: true });
     }
+  });
+
+  it("retires an expired paperclip_runner reusable lease and allocates a fresh sandbox when all prior runs failed before starting native work", async () => {
+    const seeded = await seedReusablePluginSandboxLease("paperclip_runner");
+    // Remove the legacy v1 seeded lease so this test exercises real acquire/resume
+    // handoffs across multiple runs with current reusable lease fingerprints.
+    await db.delete(environmentLeases).where(eq(environmentLeases.id, seeded.reusableLease.id));
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: seeded.companyId,
+      title: "Bootstrap failed native task",
+      status: "in_progress",
+      priority: "high",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    let resumeShouldExpire = false;
+    let acquireCount = 0;
+    const workerManager = {
+      isRunning: vi.fn((id: string) => id === seeded.pluginId),
+      call: vi.fn(async (_pluginId: string, method: string) => {
+        if (method === "environmentAcquireLease") {
+          acquireCount += 1;
+          return {
+            providerLeaseId: acquireCount === 1 ? "bootstrap-failed-lease" : "fresh-plugin-lease",
+            metadata: {
+              provider: "fake-plugin",
+              image: "fake:test",
+              timeoutMs: 1234,
+              reuseLease: true,
+              remoteCwd: "/workspace",
+            },
+          };
+        }
+        if (method === "environmentResumeLease") {
+          if (resumeShouldExpire) return { providerLeaseId: null, metadata: { expired: true } };
+          return {
+            providerLeaseId: "bootstrap-failed-lease",
+            metadata: {
+              provider: "fake-plugin",
+              image: "fake:test",
+              timeoutMs: 1234,
+              reuseLease: true,
+              remoteCwd: "/workspace",
+            },
+          };
+        }
+        if (method === "environmentDestroyLease") {
+          return { providerLeaseId: "bootstrap-failed-lease", state: "destroyed" };
+        }
+        throw new Error(`Unexpected plugin method: ${method}`);
+      }),
+      getWorker: vi.fn(() => ({
+        supportedMethods: [
+          "environmentResumeLease",
+          "environmentReleaseLease",
+          "environmentDestroyLease",
+        ],
+      })),
+    } as unknown as PluginWorkerManager;
+    const runtimeWithPlugin = environmentRuntimeService(db, { pluginWorkerManager: workerManager });
+
+    // Run 1 acquires the reusable lease, switches to native mode, and fails at
+    // daemon bootstrap before PROCESS_START_REQUESTED / any provider work.
+    const firstAcquired = await runtimeWithPlugin.acquireRunLease({
+      companyId: seeded.companyId,
+      environment: seeded.environment,
+      issueId,
+      agentId: seeded.agentId,
+      adapterType: "paperclip_runner",
+      heartbeatRunId: seeded.runId,
+      persistedExecutionWorkspace: { id: seeded.executionWorkspaceId, mode: "shared_workspace" },
+    });
+    await db
+      .update(heartbeatRuns)
+      .set({
+        status: "failed",
+        finishedAt: new Date(),
+        runtimeMode: "native",
+        nativeIssueId: issueId,
+        errorCode: "native_session_interrupted",
+        error: "runner_runtime_incompatible: packaged daemon does not match target",
+        updatedAt: new Date(),
+      })
+      .where(and(eq(heartbeatRuns.companyId, seeded.companyId), eq(heartbeatRuns.id, seeded.runId)));
+    await db.insert(nativeRunFinalizations).values({
+      runId: seeded.runId,
+      companyId: seeded.companyId,
+      issueId,
+      phase: "terminal_failure",
+      attempt: 1,
+      controllerGeneration: 1,
+      failureCode: "native_session_interrupted",
+      failureDetail: {
+        recoveryMode: "ambiguous_state",
+        providerSessionEstablished: false,
+        providerEventsExist: false,
+        checkpointExists: false,
+      },
+    });
+    await environmentService(db).releaseLease(firstAcquired.lease.id, "released", { cleanupStatus: "success" });
+
+    // Run 2 resumes the same provider lease and fails during setup before native mode.
+    const secondRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: secondRunId,
+      companyId: seeded.companyId,
+      agentId: seeded.agentId,
+      invocationSource: "manual",
+      status: "running",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const secondAcquired = await runtimeWithPlugin.acquireRunLease({
+      companyId: seeded.companyId,
+      environment: seeded.environment,
+      issueId,
+      agentId: seeded.agentId,
+      adapterType: "paperclip_runner",
+      heartbeatRunId: secondRunId,
+      persistedExecutionWorkspace: { id: seeded.executionWorkspaceId, mode: "shared_workspace" },
+    });
+    expect(secondAcquired.lease.providerLeaseId).toBe("bootstrap-failed-lease");
+    await db
+      .update(heartbeatRuns)
+      .set({
+        status: "failed",
+        finishedAt: new Date(),
+        runtimeMode: "legacy",
+        errorCode: "setup_failed",
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+        updatedAt: new Date(),
+      })
+      .where(and(eq(heartbeatRuns.companyId, seeded.companyId), eq(heartbeatRuns.id, secondRunId)));
+    await environmentService(db).releaseLease(secondAcquired.lease.id, "released", { cleanupStatus: "success" });
+
+    // Provider expires the parked lease; Run 3 must retire it and acquire a fresh sandbox.
+    resumeShouldExpire = true;
+    const nextRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: nextRunId,
+      companyId: seeded.companyId,
+      agentId: seeded.agentId,
+      invocationSource: "manual",
+      status: "running",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    const acquired = await runtimeWithPlugin.acquireRunLease({
+      companyId: seeded.companyId,
+      environment: seeded.environment,
+      issueId,
+      agentId: seeded.agentId,
+      adapterType: "paperclip_runner",
+      heartbeatRunId: nextRunId,
+      persistedExecutionWorkspace: { id: seeded.executionWorkspaceId, mode: "shared_workspace" },
+    });
+
+    expect(acquired.lease.providerLeaseId).toBe("fresh-plugin-lease");
+    expect(acquired.lease.metadata?.sandboxLeaseAcquisition).toEqual({
+      outcome: "replacement",
+      reason: "not_found",
+    });
+    expect(workerManager.call).toHaveBeenCalledWith(
+      seeded.pluginId,
+      "environmentDestroyLease",
+      expect.objectContaining({ providerLeaseId: "bootstrap-failed-lease" }),
+      expect.any(Number),
+    );
+    await expect(environmentService(db).getLeaseById(secondAcquired.lease.id)).resolves.toMatchObject({
+      status: "expired",
+    });
+  });
+
+  it("still fails closed when an earlier run on the expired reusable lease started native work even if the latest run failed at bootstrap", async () => {
+    const seeded = await seedReusablePluginSandboxLease("paperclip_runner");
+    await db.delete(environmentLeases).where(eq(environmentLeases.id, seeded.reusableLease.id));
+    let resumeShouldExpire = false;
+    let acquireCount = 0;
+    const workerManager = {
+      isRunning: vi.fn((id: string) => id === seeded.pluginId),
+      call: vi.fn(async (_pluginId: string, method: string) => {
+        if (method === "environmentAcquireLease") {
+          acquireCount += 1;
+          if (acquireCount > 1) throw new Error("replacement must not be allocated");
+          return {
+            providerLeaseId: "started-native-lease",
+            metadata: {
+              provider: "fake-plugin",
+              image: "fake:test",
+              timeoutMs: 1234,
+              reuseLease: true,
+              remoteCwd: "/workspace",
+            },
+          };
+        }
+        if (method === "environmentResumeLease") {
+          if (resumeShouldExpire) return { providerLeaseId: null, metadata: { expired: true } };
+          return {
+            providerLeaseId: "started-native-lease",
+            metadata: {
+              provider: "fake-plugin",
+              image: "fake:test",
+              timeoutMs: 1234,
+              reuseLease: true,
+              remoteCwd: "/workspace",
+            },
+          };
+        }
+        throw new Error(`Unexpected plugin method: ${method}`);
+      }),
+      getWorker: vi.fn(() => ({
+        supportedMethods: [
+          "environmentResumeLease",
+          "environmentReleaseLease",
+          "environmentDestroyLease",
+        ],
+      })),
+    } as unknown as PluginWorkerManager;
+    const runtimeWithPlugin = environmentRuntimeService(db, { pluginWorkerManager: workerManager });
+
+    const firstAcquired = await runtimeWithPlugin.acquireRunLease({
+      companyId: seeded.companyId,
+      environment: seeded.environment,
+      issueId: null,
+      agentId: seeded.agentId,
+      adapterType: "paperclip_runner",
+      heartbeatRunId: seeded.runId,
+      persistedExecutionWorkspace: { id: seeded.executionWorkspaceId, mode: "shared_workspace" },
+    });
+    await db
+      .update(heartbeatRuns)
+      .set({
+        status: "failed",
+        finishedAt: new Date(),
+        runtimeMode: "native",
+        errorCode: "native_session_interrupted",
+        updatedAt: new Date(),
+      })
+      .where(and(eq(heartbeatRuns.companyId, seeded.companyId), eq(heartbeatRuns.id, seeded.runId)));
+    await db.insert(heartbeatRunEvents).values({
+      companyId: seeded.companyId,
+      runId: seeded.runId,
+      agentId: seeded.agentId,
+      seq: 1,
+      eventType: PROCESS_START_REQUESTED,
+      stream: "system",
+      level: "info",
+      message: "Native execution requested",
+    });
+    await environmentService(db).releaseLease(firstAcquired.lease.id, "released", { cleanupStatus: "success" });
+
+    // A later run reused the same sandbox and failed at bootstrap, without backing up Run 1's state.
+    const bootstrapRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: bootstrapRunId,
+      companyId: seeded.companyId,
+      agentId: seeded.agentId,
+      invocationSource: "manual",
+      status: "running",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const secondAcquired = await runtimeWithPlugin.acquireRunLease({
+      companyId: seeded.companyId,
+      environment: seeded.environment,
+      issueId: null,
+      agentId: seeded.agentId,
+      adapterType: "paperclip_runner",
+      heartbeatRunId: bootstrapRunId,
+      persistedExecutionWorkspace: { id: seeded.executionWorkspaceId, mode: "shared_workspace" },
+    });
+    expect(secondAcquired.lease.providerLeaseId).toBe("started-native-lease");
+    await db
+      .update(heartbeatRuns)
+      .set({
+        status: "failed",
+        finishedAt: new Date(),
+        runtimeMode: "legacy",
+        errorCode: "setup_failed",
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+        updatedAt: new Date(),
+      })
+      .where(and(eq(heartbeatRuns.companyId, seeded.companyId), eq(heartbeatRuns.id, bootstrapRunId)));
+    await environmentService(db).releaseLease(secondAcquired.lease.id, "released", { cleanupStatus: "success" });
+
+    resumeShouldExpire = true;
+    const nextRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: nextRunId,
+      companyId: seeded.companyId,
+      agentId: seeded.agentId,
+      invocationSource: "manual",
+      status: "running",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    await expect(runtimeWithPlugin.acquireRunLease({
+      companyId: seeded.companyId,
+      environment: seeded.environment,
+      issueId: null,
+      agentId: seeded.agentId,
+      adapterType: "paperclip_runner",
+      heartbeatRunId: nextRunId,
+      persistedExecutionWorkspace: { id: seeded.executionWorkspaceId, mode: "shared_workspace" },
+    })).rejects.toThrow("runner_harness_backup_unavailable");
+
+    expect(workerManager.call).not.toHaveBeenCalledWith(
+      seeded.pluginId,
+      "environmentDestroyLease",
+      expect.anything(),
+      expect.anything(),
+    );
+    await expect(environmentService(db).getLeaseById(secondAcquired.lease.id)).resolves.toMatchObject({
+      status: "released",
+    });
+  });
+
+  it("still fails closed when an expired bootstrap-failed lease carries an unverified nativeHarnessBackup stamp", async () => {
+    const seeded = await seedReusablePluginSandboxLease("paperclip_runner");
+    await db.delete(environmentLeases).where(eq(environmentLeases.id, seeded.reusableLease.id));
+    let acquireCount = 0;
+    const workerManager = {
+      isRunning: vi.fn((id: string) => id === seeded.pluginId),
+      call: vi.fn(async (_pluginId: string, method: string) => {
+        if (method === "environmentAcquireLease") {
+          acquireCount += 1;
+          if (acquireCount > 1) throw new Error("replacement must not be allocated");
+          return {
+            providerLeaseId: "corrupt-stamp-lease",
+            metadata: {
+              provider: "fake-plugin",
+              image: "fake:test",
+              timeoutMs: 1234,
+              reuseLease: true,
+              remoteCwd: "/workspace",
+            },
+          };
+        }
+        if (method === "environmentResumeLease") {
+          return { providerLeaseId: null, metadata: { expired: true } };
+        }
+        throw new Error(`Unexpected plugin method: ${method}`);
+      }),
+      getWorker: vi.fn(() => ({
+        supportedMethods: [
+          "environmentResumeLease",
+          "environmentReleaseLease",
+          "environmentDestroyLease",
+        ],
+      })),
+    } as unknown as PluginWorkerManager;
+    const runtimeWithPlugin = environmentRuntimeService(db, { pluginWorkerManager: workerManager });
+
+    const firstAcquired = await runtimeWithPlugin.acquireRunLease({
+      companyId: seeded.companyId,
+      environment: seeded.environment,
+      issueId: null,
+      agentId: seeded.agentId,
+      adapterType: "paperclip_runner",
+      heartbeatRunId: seeded.runId,
+      persistedExecutionWorkspace: { id: seeded.executionWorkspaceId, mode: "shared_workspace" },
+    });
+    await db
+      .update(heartbeatRuns)
+      .set({
+        status: "failed",
+        finishedAt: new Date(),
+        runtimeMode: "legacy",
+        errorCode: "setup_failed",
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+        updatedAt: new Date(),
+      })
+      .where(and(eq(heartbeatRuns.companyId, seeded.companyId), eq(heartbeatRuns.id, seeded.runId)));
+    await environmentService(db).updateLeaseMetadata(firstAcquired.lease.id, {
+      ...(firstAcquired.lease.metadata ?? {}),
+      nativeHarnessBackup: {
+        version: 1,
+        manifestSha256: "sha256:deadbeef",
+        sessionScopeSha256: "0".repeat(64),
+        sourceProviderLeaseId: firstAcquired.lease.providerLeaseId,
+      },
+    });
+    await environmentService(db).releaseLease(firstAcquired.lease.id, "released", { cleanupStatus: "success" });
+
+    const nextRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: nextRunId,
+      companyId: seeded.companyId,
+      agentId: seeded.agentId,
+      invocationSource: "manual",
+      status: "running",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    await expect(runtimeWithPlugin.acquireRunLease({
+      companyId: seeded.companyId,
+      environment: seeded.environment,
+      issueId: null,
+      agentId: seeded.agentId,
+      adapterType: "paperclip_runner",
+      heartbeatRunId: nextRunId,
+      persistedExecutionWorkspace: { id: seeded.executionWorkspaceId, mode: "shared_workspace" },
+    })).rejects.toThrow("runner_harness_backup_unavailable");
+  });
+
+  it("allows reusableSandboxReplacementPlan to retire a resume-failed paperclip_runner lease that never started native work while failing closed when work started", async () => {
+    const seeded = await seedReusablePluginSandboxLease("paperclip_runner");
+    const operationId = randomUUID();
+    await db.insert(workspaceOperations).values({
+      id: operationId,
+      companyId: seeded.companyId,
+      executionWorkspaceId: seeded.executionWorkspaceId,
+      heartbeatRunId: seeded.runId,
+      phase: "remote_workspace_snapshot",
+      status: "succeeded",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const snapshotId = randomUUID();
+    await db.insert(executionWorkspaceSnapshots).values({
+      id: snapshotId,
+      companyId: seeded.companyId,
+      executionWorkspaceId: seeded.executionWorkspaceId,
+      sourceOperationId: operationId,
+      generation: 1,
+      key: { version: 1, snapshotId },
+      status: "committed",
+      epoch: 1,
+      objectKey: `snapshots/${snapshotId}.tar.zst`,
+      sha256: "a".repeat(64),
+      manifestDigest: "b".repeat(64),
+      byteSize: 128,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await db
+      .update(executionWorkspaces)
+      .set({
+        metadata: {
+          remoteWorkspace: {
+            schema: "paperclip.remote-workspace.v1",
+            dirty: false,
+            epoch: 1,
+            snapshotId,
+            source: { kind: "empty" },
+            writerRunId: null,
+            location: {
+              environmentId: seeded.environment.id,
+              leaseId: seeded.reusableLease.id,
+              providerLeaseId: seeded.reusableLease.providerLeaseId!,
+              remoteCwd: "/workspace",
+            },
+          },
+        },
+        updatedAt: new Date(),
+      })
+      .where(and(eq(executionWorkspaces.companyId, seeded.companyId), eq(executionWorkspaces.id, seeded.executionWorkspaceId)));
+    await db
+      .update(heartbeatRuns)
+      .set({
+        status: "failed",
+        finishedAt: new Date(),
+        runtimeMode: "legacy",
+        errorCode: "setup_failed",
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+        updatedAt: new Date(),
+      })
+      .where(and(eq(heartbeatRuns.companyId, seeded.companyId), eq(heartbeatRuns.id, seeded.runId)));
+    const releasedLease = (await environmentService(db).releaseLease(seeded.reusableLease.id, "released", { cleanupStatus: "success" }))!;
+
+    const nextRunId = randomUUID();
+    await expect(reusableSandboxReplacementPlan({
+      db,
+      lease: releasedLease,
+      companyId: seeded.companyId,
+      heartbeatRunId: nextRunId,
+      executionWorkspaceId: seeded.executionWorkspaceId,
+      adapterType: "paperclip_runner",
+      cause: new Error("sandbox resume refused"),
+    })).resolves.toBe("retire");
+
+    await db.insert(heartbeatRunEvents).values({
+      companyId: seeded.companyId,
+      runId: seeded.runId,
+      agentId: seeded.agentId,
+      seq: 1,
+      eventType: PROCESS_START_REQUESTED,
+      stream: "system",
+      level: "info",
+      message: "Native execution requested",
+    });
+
+    await expect(reusableSandboxReplacementPlan({
+      db,
+      lease: releasedLease,
+      companyId: seeded.companyId,
+      heartbeatRunId: nextRunId,
+      executionWorkspaceId: seeded.executionWorkspaceId,
+      adapterType: "paperclip_runner",
+      cause: new Error("sandbox resume refused"),
+    })).resolves.toBeNull();
   });
 
   it("fails closed and does not resume when a worker restart drops the resume method after the capability snapshot", async () => {
