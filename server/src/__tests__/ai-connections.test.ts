@@ -2,6 +2,7 @@ import { logger } from "../middleware/logger.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
+import { aiConnectionRecoveryReconciliationService } from "../services/ai-connection-recovery-reconciliation.js";
 import { connectionContinuationPendingResponse, satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
 import { materializeNativeInteractionResponses } from "../services/native-runtime/native-interaction-bridge.js";
 import { updateAgentConfigurationInTransaction } from "../services/agent-configuration-transaction.js";
@@ -21,7 +22,7 @@ import { mkdtemp, realpath, rm, access, readFile, writeFile, stat } from "node:f
 import os from "node:os";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
-import { createDb, type Db, activityLog, companies, agents, agentTaskSessions, heartbeatRuns, companyMemberships, connectionGrants, toolApplications, connectionGrantDelegations, connectionGrantMembers, toolConnections, toolConnectionInstalls, aiConnectionDefaults, aiProviderDefaults, adapterAuthSessions, environments, plugins, issues, issueThreadInteractions, issueRecoveryActions, connectionIntentDeliveries, agentWakeupRequests, companySecrets, companySecretVersions, secretAccessEvents, userSecretDefinitions, principalPermissionGrants } from "@paperclipai/db";
+import { createDb, type Db, activityLog, companies, agents, agentTaskSessions, heartbeatRuns, companyMemberships, connectionGrants, toolApplications, connectionGrantDelegations, connectionGrantMembers, toolConnections, toolConnectionInstalls, aiConnectionDefaults, aiProviderDefaults, adapterAuthSessions, environments, plugins, issues, issueRelations, issueThreadInteractions, issueRecoveryActions, connectionIntentDeliveries, agentWakeupRequests, companySecrets, companySecretVersions, secretAccessEvents, userSecretDefinitions, principalPermissionGrants, chatEndpoints, chatConversations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { registerSubscriptionReader } from "../services/runner-subscription-reads.js";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
@@ -3585,6 +3586,634 @@ describe("AI connection recovery delivery", () => {
       }
     }, 30000,
   );
+
+  it("auto-clears eligible configuration_incomplete holds (with and without pending AI cards) across multiple agents on shared AI grant reconnect", async () => {
+    const isolatedCompanyId = randomUUID();
+    const ownerUserId = `shared-owner-${randomUUID()}`;
+    const agentA = randomUUID();
+    const agentB = randomUUID();
+    await db.insert(companies).values({
+      id: isolatedCompanyId,
+      name: "Shared grant reconnect recovery",
+      issuePrefix: `SR${isolatedCompanyId.slice(0, 6).toUpperCase()}`,
+    });
+    await db.insert(companyMemberships).values({
+      companyId: isolatedCompanyId,
+      principalType: "user",
+      principalId: ownerUserId,
+      status: "active",
+      membershipRole: "owner",
+    });
+
+    const shared = await service.save(
+      isolatedCompanyId,
+      ownerUserId,
+      {
+        provider: "anthropic",
+        method: "api_key",
+        ownership: "shared",
+        name: "Shared Claude",
+        apiKey: "sk-ant-shared-initial",
+        agentIds: [],
+        allAgents: true,
+      },
+      "sk-ant-shared-initial",
+    );
+    const sharedBinding = {
+      provider: "anthropic",
+      method: "api_key",
+      mode: "shared",
+      connectionId: shared.connectionId,
+      grantId: shared.grantId,
+    } as const;
+    await db.insert(agents).values([
+      { id: agentA, companyId: isolatedCompanyId, name: "Agent A", status: "active", adapterType: "claude_local", runtimeConfig: { aiConnection: sharedBinding } },
+      { id: agentB, companyId: isolatedCompanyId, name: "Agent B", status: "active", adapterType: "claude_local", runtimeConfig: { aiConnection: sharedBinding } },
+    ]);
+
+    await toolAccessService(db).revokeConnectionGrant(shared.connectionId, shared.grantId, {
+      actorType: "user",
+      actorId: ownerUserId,
+    });
+
+    const intents = connectionIntentService(db);
+    const recoveries = issueRecoveryActionService(db);
+
+    const createBlockedIssue = async (targetAgentId: string, title: string, withPendingCard: boolean) => {
+      const issueId = randomUUID();
+      const runId = randomUUID();
+      await db.insert(issues).values({
+        id: issueId,
+        companyId: isolatedCompanyId,
+        title,
+        status: "in_progress",
+        assigneeAgentId: targetAgentId,
+      });
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId: isolatedCompanyId,
+        agentId: targetAgentId,
+        status: "running",
+        responsibleUserId: ownerUserId,
+        contextSnapshot: { issueId },
+      });
+      const pendingCard = withPendingCard
+        ? await intents.request(
+            { sub: targetAgentId, company_id: isolatedCompanyId, run_id: runId, responsible_user_id: ownerUserId },
+            "anthropic",
+            { purpose: "ai" },
+          )
+        : null;
+      await db.update(heartbeatRuns).set({
+        status: "failed",
+        errorCode: "configuration_incomplete",
+        resultJson: {
+          configurationIncomplete: {
+            reason: "ai_connection_unavailable",
+            provider: "anthropic",
+            method: "api_key",
+            agentId: targetAgentId,
+            responsibleUserId: ownerUserId,
+          },
+        },
+      }).where(eq(heartbeatRuns.id, runId));
+      await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
+      await recoveries.upsertSourceScoped({
+        companyId: isolatedCompanyId,
+        sourceIssueId: issueId,
+        kind: "configuration_validation",
+        cause: "configuration_incomplete",
+        fingerprint: `ai:${issueId}`,
+        nextAction: "Reconnect shared AI connection",
+        ownerType: "board",
+        evidence: { latestRunId: runId },
+      });
+      return { issueId, runId, interactionId: pendingCard?.interactionId ?? null };
+    };
+
+    const blockedWithCardA = await createBlockedIssue(agentA, "Blocked A1 with card", true);
+    const blockedWithCardB = await createBlockedIssue(agentB, "Blocked B1 with card", true);
+    const blockedCardless1 = await createBlockedIssue(agentA, "Blocked A2 cardless", false);
+    const blockedCardless2 = await createBlockedIssue(agentB, "Blocked B2 cardless", false);
+    const blockedCardless3 = await createBlockedIssue(agentA, "Blocked A3 cardless", false);
+
+    const wakeup = vi.fn(async (targetAgentId: string, opts: { idempotencyKey?: string }) => {
+      await db.insert(agentWakeupRequests).values({
+        companyId: isolatedCompanyId,
+        agentId: targetAgentId,
+        source: "automation",
+        status: "queued",
+        idempotencyKey: opts.idempotencyKey ?? null,
+      });
+      return null;
+    });
+
+    // Before reconnect, sweeping must leave everything blocked.
+    const delivery = connectionIntentDeliveryService(db, { wakeup } as never);
+    await delivery.sweepPending();
+    expect(wakeup).not.toHaveBeenCalled();
+
+    // Reconnecting the shared grant notifies DELIVERY_QUEUES.connection on commit.
+    const notified = vi.fn();
+    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.connection, notified);
+    try {
+      await service.save(
+        isolatedCompanyId,
+        ownerUserId,
+        {
+          connectionId: shared.connectionId,
+          provider: "anthropic",
+          method: "api_key",
+          ownership: "shared",
+          name: "Shared Claude",
+          apiKey: "sk-ant-shared-reconnected",
+          agentIds: [],
+          allAgents: true,
+        },
+        "sk-ant-shared-reconnected",
+      );
+    } finally {
+      unsubscribe();
+    }
+    expect(notified).toHaveBeenCalled();
+
+    // Verify bounded multi-batch drainage for cardless holds (batchSize = 2 across 3 cardless holds)
+    // leaves pending-card holds for satisfiedConnectionIntentService without double-handling them.
+    const reconciler = aiConnectionRecoveryReconciliationService(db, { wakeup } as never);
+    const batch1 = await reconciler.sweepPending({ companyId: isolatedCompanyId, batchSize: 2 });
+    expect(batch1.restored).toBe(2);
+    expect(batch1.woken).toBe(2);
+    expect(batch1.hasMore).toBe(true);
+
+    const batch2 = await reconciler.sweepPending({ companyId: isolatedCompanyId, batchSize: 2 });
+    expect(batch2.restored).toBe(1);
+    expect(batch2.woken).toBe(1);
+    expect(batch2.hasMore).toBe(false);
+    expect(await reconciler.hasPending()).toBe(false);
+
+    // Now the full delivery sweep retires the pending AI cards and restores those blocked issues too.
+    await delivery.sweepPending();
+    // Idempotency: a second sweep must not double-wake any issue.
+    await delivery.sweepPending();
+
+    expect(wakeup).toHaveBeenCalledTimes(5);
+    for (const item of [blockedWithCardA, blockedWithCardB, blockedCardless1, blockedCardless2, blockedCardless3]) {
+      const [issue] = await db.select().from(issues).where(eq(issues.id, item.issueId));
+      expect(issue?.status).toBe("in_progress");
+      expect(await recoveries.getActiveForIssue(isolatedCompanyId, item.issueId)).toBeNull();
+      if (item.interactionId) {
+        const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, item.interactionId));
+        expect(card?.status).toBe("expired");
+        expect(card?.resolvedByUserId).toBeNull();
+        expect(card?.result).toMatchObject({ outcome: "expired", connectionId: shared.connectionId });
+      }
+      expect(wakeup).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          requestedByActorType: "system",
+          contextSnapshot: expect.objectContaining({
+            issueId: item.issueId,
+            forceFreshSession: true,
+          }),
+        }),
+      );
+    }
+
+    const recoveryLogs = await db
+      .select()
+      .from(activityLog)
+      .where(and(eq(activityLog.companyId, isolatedCompanyId), eq(activityLog.action, "issue.updated")));
+    expect(recoveryLogs.some((entry) => entry.entityId === blockedWithCardA.issueId)).toBe(true);
+    expect(recoveryLogs.some((entry) => entry.entityId === blockedCardless1.issueId)).toBe(true);
+  }, 30000);
+
+  it.each([
+    "newer_non_ai_failure",
+    "different_recovery_cause",
+    "unresolved_dependency_blocker",
+    "restricted_external_chat",
+    "terminal_done",
+    "terminal_cancelled",
+    "reassigned_agent",
+    "revoked_again",
+    "declined_card",
+  ] as const)("does not auto-restore blocked hold on AI grant reconnect when guard triggers: %s", async (guard) => {
+    const isolatedCompanyId = randomUUID();
+    const ownerUserId = `guard-owner-${randomUUID()}`;
+    const targetAgentId = randomUUID();
+    const otherAgentId = randomUUID();
+    await db.insert(companies).values({
+      id: isolatedCompanyId,
+      name: `Guard ${guard}`,
+      issuePrefix: `GD${isolatedCompanyId.slice(0, 6).toUpperCase()}`,
+    });
+    await db.insert(companyMemberships).values({
+      companyId: isolatedCompanyId,
+      principalType: "user",
+      principalId: ownerUserId,
+      status: "active",
+      membershipRole: "owner",
+    });
+
+    const shared = await service.save(
+      isolatedCompanyId,
+      ownerUserId,
+      {
+        provider: "anthropic",
+        method: "api_key",
+        ownership: "shared",
+        name: "Shared Guard Claude",
+        apiKey: "sk-ant-guard-initial",
+        agentIds: [],
+        allAgents: true,
+      },
+      "sk-ant-guard-initial",
+    );
+    const sharedBinding = {
+      provider: "anthropic",
+      method: "api_key",
+      mode: "shared",
+      connectionId: shared.connectionId,
+      grantId: shared.grantId,
+    } as const;
+    await db.insert(agents).values([
+      { id: targetAgentId, companyId: isolatedCompanyId, name: "Guard Agent", status: "active", adapterType: "claude_local", runtimeConfig: { aiConnection: sharedBinding } },
+      { id: otherAgentId, companyId: isolatedCompanyId, name: "Other Agent", status: "active", adapterType: "claude_local", runtimeConfig: { aiConnection: sharedBinding } },
+    ]);
+
+    await toolAccessService(db).revokeConnectionGrant(shared.connectionId, shared.grantId, {
+      actorType: "user",
+      actorId: ownerUserId,
+    });
+
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: isolatedCompanyId,
+      title: `Guarded ${guard}`,
+      status: "in_progress",
+      assigneeAgentId: targetAgentId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: isolatedCompanyId,
+      agentId: targetAgentId,
+      status: "running",
+      responsibleUserId: ownerUserId,
+      contextSnapshot: { issueId },
+    });
+    const intents = connectionIntentService(db);
+    const pendingCard = await intents.request(
+      { sub: targetAgentId, company_id: isolatedCompanyId, run_id: runId, responsible_user_id: ownerUserId },
+      "anthropic",
+      { purpose: "ai" },
+    );
+    await db.update(heartbeatRuns).set({
+      status: "failed",
+      errorCode: "configuration_incomplete",
+      resultJson: {
+        configurationIncomplete: {
+          reason: "ai_connection_unavailable",
+          provider: "anthropic",
+          method: "api_key",
+          agentId: targetAgentId,
+          responsibleUserId: ownerUserId,
+        },
+      },
+    }).where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
+    await issueRecoveryActionService(db).upsertSourceScoped({
+      companyId: isolatedCompanyId,
+      sourceIssueId: issueId,
+      kind: "configuration_validation",
+      cause: "configuration_incomplete",
+      fingerprint: `ai:${issueId}`,
+      nextAction: "Reconnect",
+      ownerType: "board",
+      evidence: { latestRunId: runId },
+    });
+
+    if (guard === "newer_non_ai_failure") {
+      await db.insert(heartbeatRuns).values({
+        companyId: isolatedCompanyId,
+        agentId: targetAgentId,
+        status: "failed",
+        errorCode: "adapter_failed",
+        responsibleUserId: ownerUserId,
+        contextSnapshot: { issueId },
+        createdAt: new Date(Date.now() + 1000),
+      });
+    } else if (guard === "different_recovery_cause") {
+      await db.update(issueRecoveryActions)
+        .set({ cause: "workspace_validation_failed" })
+        .where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    } else if (guard === "unresolved_dependency_blocker") {
+      const blockerId = randomUUID();
+      await db.insert(issues).values({
+        id: blockerId,
+        companyId: isolatedCompanyId,
+        title: "Unresolved blocker",
+        status: "in_progress",
+      });
+      await db.insert(issueRelations).values({
+        companyId: isolatedCompanyId,
+        issueId: blockerId,
+        relatedIssueId: issueId,
+        type: "blocks",
+      });
+    } else if (guard === "restricted_external_chat") {
+      const endpointId = randomUUID();
+      await db.insert(chatEndpoints).values({
+        id: endpointId,
+        companyId: isolatedCompanyId,
+        connectionId: shared.connectionId,
+        provider: "slack",
+        publicId: `pub-${endpointId}`,
+        externalExecutionPolicy: "restricted",
+        assignedAgentId: targetAgentId,
+        status: "active",
+      });
+      await db.insert(chatConversations).values({
+        companyId: isolatedCompanyId,
+        endpointId,
+        issueId,
+        externalConversationId: `C-${endpointId}`,
+        externalThreadId: "1700.001",
+        externalLabel: "#general",
+      });
+    } else if (guard === "terminal_done") {
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
+    } else if (guard === "terminal_cancelled") {
+      await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, issueId));
+    } else if (guard === "reassigned_agent") {
+      await db.update(issues).set({ assigneeAgentId: otherAgentId }).where(eq(issues.id, issueId));
+    } else if (guard === "declined_card") {
+      await intents.decline(pendingCard.interactionId!, ownerUserId, "Do not retry");
+    }
+
+    await service.save(
+      isolatedCompanyId,
+      ownerUserId,
+      {
+        connectionId: shared.connectionId,
+        provider: "anthropic",
+        method: "api_key",
+        ownership: "shared",
+        name: "Shared Guard Claude",
+        apiKey: "sk-ant-guard-reconnected",
+        agentIds: [],
+        allAgents: true,
+      },
+      "sk-ant-guard-reconnected",
+    );
+
+    if (guard === "revoked_again") {
+      await toolAccessService(db).revokeConnectionGrant(shared.connectionId, shared.grantId, {
+        actorType: "user",
+        actorId: ownerUserId,
+      });
+    }
+
+    const wakeup = vi.fn(async () => null);
+    const delivery = connectionIntentDeliveryService(db, { wakeup } as never);
+    await delivery.sweepPending();
+
+    expect(wakeup).not.toHaveBeenCalled();
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const expectedStatus =
+      guard === "terminal_done" ? "done"
+        : guard === "terminal_cancelled" ? "cancelled"
+        : "blocked";
+    expect(issue?.status).toBe(expectedStatus);
+    if (guard !== "declined_card") {
+      const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, pendingCard.interactionId!));
+      expect(card?.status).toBe("pending");
+    }
+  }, 30000);
+
+  it.each([
+    "accept_updated_reused_card",
+    "accept_stale_source_run_reused_card",
+    "reconnect_stale_source_run_reused_card",
+    "reject_second_non_ai_failure",
+  ] as const)("handles reused connection_intent across consecutive configuration_incomplete runs: %s", async (scenario) => {
+    const isolatedCompanyId = randomUUID();
+    const userId = `reused-intent-${randomUUID()}`;
+    const recoveringAgentId = randomUUID();
+    const issueId = randomUUID();
+    const run1Id = randomUUID();
+    const run2Id = randomUUID();
+    await db.insert(companies).values({
+      id: isolatedCompanyId,
+      name: `Reused intent ${scenario}`,
+      issuePrefix: `RI${isolatedCompanyId.slice(0, 6).toUpperCase()}`,
+    });
+    await db.insert(companyMemberships).values({
+      companyId: isolatedCompanyId,
+      principalType: "user",
+      principalId: userId,
+      status: "active",
+      membershipRole: "owner",
+    });
+
+    const shared = await service.save(
+      isolatedCompanyId,
+      userId,
+      {
+        provider: "anthropic",
+        method: "api_key",
+        ownership: "shared",
+        name: "Shared Reused Claude",
+        apiKey: "sk-ant-reused-initial",
+        agentIds: [],
+        allAgents: true,
+      },
+      "sk-ant-reused-initial",
+    );
+    const sharedBinding = {
+      provider: "anthropic",
+      method: "api_key",
+      mode: "shared",
+      connectionId: shared.connectionId,
+      grantId: shared.grantId,
+    } as const;
+    await db.insert(agents).values({
+      id: recoveringAgentId,
+      companyId: isolatedCompanyId,
+      name: "Reused Intent Agent",
+      status: "active",
+      adapterType: "claude_local",
+      runtimeConfig: { aiConnection: sharedBinding },
+    });
+    await toolAccessService(db).revokeConnectionGrant(shared.connectionId, shared.grantId, {
+      actorType: "user",
+      actorId: userId,
+    });
+
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: isolatedCompanyId,
+      title: "Two consecutive AI config failures",
+      status: "in_progress",
+      assigneeAgentId: recoveringAgentId,
+    });
+
+    const t1 = new Date();
+    const t2 = new Date(t1.getTime() + 1000);
+    await db.insert(heartbeatRuns).values({
+      id: run1Id,
+      companyId: isolatedCompanyId,
+      agentId: recoveringAgentId,
+      status: "running",
+      responsibleUserId: userId,
+      contextSnapshot: { issueId },
+      createdAt: t1,
+    });
+    const intents = connectionIntentService(db);
+    const firstRequest = await intents.request(
+      { sub: recoveringAgentId, company_id: isolatedCompanyId, run_id: run1Id, responsible_user_id: userId },
+      "anthropic",
+      { purpose: "ai" },
+    );
+    expect(firstRequest.interactionId).toBeTruthy();
+    await db.update(heartbeatRuns).set({
+      status: "failed",
+      errorCode: "configuration_incomplete",
+      resultJson: {
+        configurationIncomplete: {
+          reason: "ai_connection_unavailable",
+          provider: "anthropic",
+          method: "api_key",
+          agentId: recoveringAgentId,
+          responsibleUserId: userId,
+        },
+      },
+    }).where(eq(heartbeatRuns.id, run1Id));
+
+    // Run 2 occurs on the same issue while the first card is still pending.
+    await db.insert(heartbeatRuns).values({
+      id: run2Id,
+      companyId: isolatedCompanyId,
+      agentId: recoveringAgentId,
+      status: "running",
+      responsibleUserId: userId,
+      contextSnapshot: { issueId },
+      createdAt: t2,
+    });
+    const secondRequest = await intents.request(
+      { sub: recoveringAgentId, company_id: isolatedCompanyId, run_id: run2Id, responsible_user_id: userId },
+      "anthropic",
+      { purpose: "ai" },
+    );
+    expect(secondRequest.interactionId).toBe(firstRequest.interactionId);
+    const [reusedCard] = await db
+      .select()
+      .from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, firstRequest.interactionId!));
+    expect(reusedCard?.sourceRunId).toBe(run2Id);
+
+    if (scenario === "reject_second_non_ai_failure") {
+      await db.update(heartbeatRuns).set({
+        status: "failed",
+        errorCode: "adapter_failed",
+        resultJson: { error: "non-AI failure" },
+      }).where(eq(heartbeatRuns.id, run2Id));
+    } else {
+      await db.update(heartbeatRuns).set({
+        status: "failed",
+        errorCode: "configuration_incomplete",
+        resultJson: {
+          configurationIncomplete: {
+            reason: "ai_connection_unavailable",
+            provider: "anthropic",
+            method: "api_key",
+            agentId: recoveringAgentId,
+            responsibleUserId: userId,
+          },
+        },
+      }).where(eq(heartbeatRuns.id, run2Id));
+    }
+
+    // Simulate a legacy pre-fix reused card whose sourceRunId still points to Run 1.
+    if (scenario === "accept_stale_source_run_reused_card" || scenario === "reconnect_stale_source_run_reused_card") {
+      await db.update(issueThreadInteractions)
+        .set({ sourceRunId: run1Id })
+        .where(eq(issueThreadInteractions.id, firstRequest.interactionId!));
+    }
+
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
+    await issueRecoveryActionService(db).upsertSourceScoped({
+      companyId: isolatedCompanyId,
+      sourceIssueId: issueId,
+      kind: "configuration_validation",
+      cause: "configuration_incomplete",
+      fingerprint: `ai:${issueId}`,
+      nextAction: "Reconnect",
+      ownerType: "board",
+      evidence: { latestRunId: run2Id },
+    });
+
+    await service.save(
+      isolatedCompanyId,
+      userId,
+      {
+        connectionId: shared.connectionId,
+        provider: "anthropic",
+        method: "api_key",
+        ownership: "shared",
+        name: "Shared Reused Claude",
+        apiKey: "sk-ant-reused-reconnected",
+        agentIds: [],
+        allAgents: true,
+      },
+      "sk-ant-reused-reconnected",
+    );
+
+    const wakeup = vi.fn(async (targetAgentId: string, opts: { idempotencyKey?: string }) => {
+      await db.insert(agentWakeupRequests).values({
+        companyId: isolatedCompanyId,
+        agentId: targetAgentId,
+        source: "automation",
+        status: "queued",
+        idempotencyKey: opts.idempotencyKey ?? null,
+      });
+      return null;
+    });
+    const delivery = connectionIntentDeliveryService(db, { wakeup } as never);
+
+    if (scenario === "reconnect_stale_source_run_reused_card") {
+      await delivery.sweepPending();
+    } else {
+      await intents.complete(firstRequest.interactionId!, shared.connectionId, userId);
+      await delivery.deliver(firstRequest.interactionId!);
+    }
+
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    if (scenario === "reject_second_non_ai_failure") {
+      expect(issue?.status).toBe("blocked");
+      expect(wakeup).not.toHaveBeenCalled();
+      expect(await issueRecoveryActionService(db).getActiveForIssue(isolatedCompanyId, issueId)).not.toBeNull();
+    } else {
+      expect(issue?.status).toBe("in_progress");
+      expect(wakeup).toHaveBeenCalledTimes(1);
+      expect(wakeup).toHaveBeenCalledWith(
+        recoveringAgentId,
+        expect.objectContaining({
+          contextSnapshot: expect.objectContaining({ forceFreshSession: true }),
+        }),
+      );
+      expect(await issueRecoveryActionService(db).getActiveForIssue(isolatedCompanyId, issueId)).toBeNull();
+      if (scenario === "reconnect_stale_source_run_reused_card") {
+        const [card] = await db
+          .select()
+          .from(issueThreadInteractions)
+          .where(eq(issueThreadInteractions.id, firstRequest.interactionId!));
+        expect(card?.status).toBe("expired");
+        expect(card?.resolvedByUserId).toBeNull();
+      }
+    }
+  }, 30000);
 });
 
 function deferredSignal() {

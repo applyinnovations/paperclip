@@ -105,7 +105,7 @@ server/src/routes/issues.ts server/src/services/issues.ts packages/db/src/client
 server/src/services/ai-connection-router.ts server/src/services/ai-connection-usage.ts server/src/services/ai-usage-poller.ts -> server/src/__tests__/ai-connection-router.test.ts server/src/services/ai-connection-usage-cache.test.ts server/src/services/ai-usage-poller.test.ts
 server/src/services/satisfied-connection-intents.ts -> server/src/__tests__/already-connected-openai-prompt.test.ts
 # Stale-repair sweeps decide which AI repair cards stay pending (APP-7315: #418 broke ai-connections.test.ts unseen).
-server/src/services/satisfied-connection-intents.ts server/src/services/superseded-ai-connection-intents.ts -> server/src/__tests__/ai-connections.test.ts server/src/__tests__/superseded-ai-connection-intents.test.ts
+server/src/services/satisfied-connection-intents.ts server/src/services/superseded-ai-connection-intents.ts server/src/services/connection-intent-delivery.ts server/src/services/ai-connection-recovery-reconciliation.ts -> server/src/__tests__/ai-connections.test.ts server/src/__tests__/superseded-ai-connection-intents.test.ts
 packages/adapters/claude-local/src/server/execute.ts packages/adapters/claude-local/src/server/parse.ts -> packages/adapters/claude-local/src/server/execute.auth-classification.test.ts
 
 # The feed, badges and paged issue lists must agree about actionable work.

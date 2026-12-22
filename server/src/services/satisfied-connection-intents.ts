@@ -12,7 +12,9 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { logger } from "../middleware/logger.js";
 import { createToolGatewayService } from "./tool-gateway.js";
 import { isAiAuthenticationRepairable, isAiConnectionConfigurationFailure } from "./ai-auth-failure.js";
+import { aiProviderMatchesServiceSlug, readConfigurationIncompleteProvider } from "./ai-connection-recovery-reconciliation.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
+import { issueService } from "./issues.js";
 import { findOperatorGitHubAppRoute, findRuntimeProviderAccess, operatorGitHubAppInstruction, runtimeProviderAccessDescription, runtimeProviderAccessInstruction, type RuntimeProviderAccess } from "./runtime-provider-access.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { restoreTaskBlockedOnSupersededAiIntent, retireSupersededAiIntentLocked } from "./superseded-ai-connection-intents.js";
@@ -24,19 +26,50 @@ type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "projectId" | 
 type Intent = Pick<typeof issueThreadInteractions.$inferSelect, "id" | "companyId" | "issueId" | "kind" | "status" | "payload" | "addresseeUserId"> & Partial<Pick<typeof issueThreadInteractions.$inferSelect, "sourceRunId">>;
 
 /** The same recovery must own both automatic retirement and reopening a block. */
-export async function currentAiBlockedTaskRecovery(db: Db, task: Pick<Task, "id" | "companyId" | "status">, sourceRunId: string | null | undefined) {
-  if (task.status !== "blocked" || !sourceRunId) return null;
+export async function currentAiBlockedTaskRecovery(
+  db: Db,
+  task: Pick<Task, "id" | "companyId" | "status"> & Partial<Pick<Task, "assigneeAgentId" | "assigneeUserId">>,
+  sourceRunId: string | null | undefined,
+  options: { serviceSlug?: string | null } = {},
+) {
+  if (task.status !== "blocked" || !sourceRunId || task.assigneeUserId) return null;
   const [latest] = await db.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, task.companyId),
-    sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${task.id}`,
+    sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId', ${heartbeatRuns.nativeIssueId}::text) = ${task.id}`,
   )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
-  if (latest?.id !== sourceRunId || latest.status !== "failed" || !isAiConnectionConfigurationFailure(latest)) return null;
+  if (!latest || latest.status !== "failed" || !isAiConnectionConfigurationFailure(latest)) return null;
+  if (task.assigneeAgentId !== undefined && latest.agentId !== task.assigneeAgentId) return null;
+  if (latest.id !== sourceRunId) {
+    // A pending AI card may have been reused across consecutive
+    // configuration_incomplete failures for the same issue and agent.
+    const [sourceRun] = await db.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.id, sourceRunId),
+      eq(heartbeatRuns.companyId, task.companyId),
+      sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId', ${heartbeatRuns.nativeIssueId}::text) = ${task.id}`,
+    )).limit(1);
+    if (
+      !sourceRun ||
+      sourceRun.status !== "failed" ||
+      sourceRun.agentId !== latest.agentId ||
+      !isAiConnectionConfigurationFailure(sourceRun) ||
+      sourceRun.createdAt.getTime() > latest.createdAt.getTime()
+    ) {
+      return null;
+    }
+    const latestProvider = readConfigurationIncompleteProvider(latest.resultJson);
+    if (latestProvider && options.serviceSlug && !aiProviderMatchesServiceSlug(latestProvider, options.serviceSlug)) {
+      return null;
+    }
+  }
   // Restricted chat keeps its original retry authorization and delivery path.
   const [restrictedChat] = await db.select({ id: chatConversations.id }).from(chatConversations)
     .innerJoin(chatEndpoints, eq(chatEndpoints.id, chatConversations.endpointId))
     .where(and(eq(chatConversations.companyId, task.companyId), eq(chatConversations.issueId, task.id),
       eq(chatEndpoints.externalExecutionPolicy, "restricted"))).limit(1);
   if (restrictedChat) return null;
+  // Never reopen or retire an AI hold while unresolved first-class blockers remain.
+  const readiness = await issueService(db).getDependencyReadiness(task.id, db);
+  if (readiness.unresolvedBlockerCount > 0) return null;
   const recovery = await issueRecoveryActionService(db).getActiveForIssue(task.companyId, task.id);
   return recovery?.cause === "configuration_incomplete" && recovery.evidence.latestRunId === latest.id ? recovery : null;
 }
@@ -131,11 +164,12 @@ async function findAvailableConnection(db: Db, task: Task, intent: Intent, polic
 }
 
 export async function findSatisfiedConnection(db: Db, task: Task, intent: Intent, policyRunId?: string | null) {
-  const aiRepair = connectionIntentPayloadSchema.safeParse(intent.payload).data?.purpose === "ai";
+  const payload = connectionIntentPayloadSchema.safeParse(intent.payload).data;
+  const aiRepair = payload?.purpose === "ai";
   if (!["in_progress", "in_review"].includes(task.status) && !(aiRepair && task.status === "blocked")) return null;
   // Only the current repair may retire a card or restore a blocked task. Older
   // retired cards still recheck current access without owning the later block.
-  if (task.status === "blocked" && !await currentAiBlockedTaskRecovery(db, task, intent.sourceRunId)) return null;
+  if (task.status === "blocked" && !await currentAiBlockedTaskRecovery(db, task, intent.sourceRunId, { serviceSlug: payload?.serviceSlug })) return null;
   return findAvailableConnection(db, task, intent, policyRunId);
 }
 
@@ -234,7 +268,9 @@ export async function connectionContinuationPendingResponse(db: Db, task: Task, 
 export function satisfiedConnectionIntentService(db: Db, deps: { wakeup?: ProviderChoiceWakeup } = {}) {
   let afterId: string | null = null;
   let questionAfterId: string | null = null;
+  let drainMore = false;
   return {
+    hasMore: () => drainMore,
     async sweepPending() {
       const candidates = await db.select({ id: issueThreadInteractions.id, issueId: issues.id, companyId: issues.companyId })
         .from(issueThreadInteractions).innerJoin(issues, and(
@@ -324,7 +360,8 @@ export function satisfiedConnectionIntentService(db: Db, deps: { wakeup?: Provid
         }
       }
       const questions = await sweepProviderChoiceQuestions();
-      return { scanned: candidates.length + questions.scanned, satisfied: satisfied + questions.satisfied, superseded, failed: failed + questions.failed };
+      drainMore = candidates.length === 50 && (satisfied > 0 || superseded > 0);
+      return { scanned: candidates.length + questions.scanned, satisfied: satisfied + questions.satisfied, superseded, failed: failed + questions.failed, hasMore: drainMore };
     },
   };
 
