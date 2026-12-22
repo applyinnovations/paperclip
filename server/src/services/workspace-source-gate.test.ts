@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import { createProcessMetricsRegistry } from "../process-metrics.js";
 import { logger } from "../middleware/logger.js";
-import { withWorkspaceSourceLocks, workspaceSourceLockWaiters } from "./workspace-source-lock.js";
+import { withWorkspaceSweep, withWorkspaceSourceLocks, workspaceSourceLockWaiters } from "./workspace-source-lock.js";
 
 const { checkout, claim } = vi.hoisted(() => ({ checkout: vi.fn(), claim: vi.fn() }));
 vi.mock("@paperclipai/db", async importOriginal => ({
@@ -101,4 +101,45 @@ it("reports the blocked owner and queued waiter only while the gate is live", as
   expect(debug).toHaveBeenCalledWith(expect.objectContaining({ ...details, stage: "leased" }), "workspace source gate released");
   expect(await age()).not.toContain(key);
   expect(await waiters()).not.toContain(key);
+});
+
+it("counts quarantine once per sweep and signals once until a successful claim", async () => {
+  const db = {} as Db;
+  const registry = createProcessMetricsRegistry({ db });
+  const name = "paperclip_workspace_source_quarantine_persistent";
+  const metric = () => registry.getSingleMetricAsString(name);
+  const key = "managed_project_source:company:project";
+  const reason = "hold_record_unreadable";
+  const sample = name + `{key="${key}",reason="${reason}"}`;
+  const error = vi.spyOn(logger, "error");
+  const attempt = () => withWorkspaceSourceLocks(db, project, async () => "ok");
+  claim.mockResolvedValue({ claimed: false, previous: null, reason });
+  await expect(attempt()).rejects.toMatchObject({ reason });
+  const firstSeenAt = new Date().toISOString();
+  for (let sweeps = 1; sweeps <= 5; sweeps++) {
+    await withWorkspaceSweep(async () => {
+      await expect(attempt()).rejects.toMatchObject({ reason });
+      await expect(attempt()).rejects.toMatchObject({ reason });
+    });
+    if (sweeps < 3) {
+      expect(await metric()).not.toContain(name + "{");
+      expect(error).not.toHaveBeenCalled();
+    } else {
+      expect(await metric()).toContain(sample + " " + sweeps);
+      expect(error).toHaveBeenCalledExactlyOnceWith({
+        event: "workspace_source.quarantine_persistent", key, reason, sweeps: 3, firstSeenAt,
+      }, "workspace source quarantine persisted across sweeps");
+    }
+    await vi.advanceTimersByTimeAsync(1);
+  }
+  claim.mockResolvedValue({ claimed: true });
+  await expect(attempt()).resolves.toBe("ok");
+  expect(await metric()).not.toContain(name + "{");
+
+  claim.mockResolvedValue({ claimed: false, previous: null, reason });
+  for (let i = 0; i < 3; i++) {
+    await withWorkspaceSweep(async () => { await expect(attempt()).rejects.toMatchObject({ reason }); });
+  }
+  expect(await metric()).toContain(sample + " 3");
+  expect(error).toHaveBeenCalledTimes(2);
 });

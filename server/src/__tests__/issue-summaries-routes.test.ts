@@ -949,7 +949,7 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
     );
     expect(byId.get(plainBlocked!.id)?.blockerAttention).toMatchObject({ state: "needs_attention", reason: "attention_required" });
     expect(byId.get(activeRunBlocked!.id)?.blockerAttention).toMatchObject({ state: "covered", reason: null });
-    expect(byId.get(activeWakeBlocked!.id)?.blockerAttention).toMatchObject({ state: "covered", reason: null });
+    expect(byId.get(activeWakeBlocked!.id)?.blockerAttention).toMatchObject({ state: "needs_attention", reason: "attention_required" });
     expect(byId.get(staleWakeBlocked!.id)?.blockerAttention).toMatchObject({ state: "needs_attention", reason: "attention_required" });
     expect(byId.get(doneRelationBlocked!.id)?.blockerAttention).toMatchObject({ state: "needs_attention", reason: "attention_required" });
   });

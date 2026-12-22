@@ -312,6 +312,147 @@ export function agentOwnedIssueForUserCondition(userId: string) {
   )`;
 }
 
+/** Written atomically by `issueService.create`/`update` when `assigneeUserId` changes to a new human. */
+export const ISSUE_USER_HANDOFF_ACTION = "issue.user_handoff" as const;
+
+export type IssueHandoffFacts = {
+  /** Effective timestamp of the current human assignment (latest handoff row, else issue.created_at). */
+  assignedAt: SQL;
+  /** Effective human assigner (latest handoff row's assignedByUserId, else issue.created_by_user_id when created_by_agent_id is null). */
+  assignedByUserId: SQL;
+  /** Effective agent assigner (latest handoff row's agent_id, else issue.created_by_agent_id). */
+  assignedByAgentId?: SQL;
+};
+
+export type IssueHandoffSourceRef = {
+  issueId?: SQL;
+  assigneeUserId?: SQL;
+  createdAt?: SQL;
+  createdByUserId?: SQL;
+  createdByAgentId?: SQL;
+};
+
+/**
+ * Single canonical expression for an issue's effective human handoff:
+ * the latest `issue.user_handoff` activity row matching the current
+ * `assignee_user_id`, falling back to `created_at`, `created_by_user_id`
+ * (NULL when agent-created), and `created_by_agent_id` if no handoff row
+ * exists. Guarded on `assignee_user_id IS NOT NULL` so unassigned issues
+ * never probe `activity_log`.
+ */
+export function latestIssueUserHandoffLateralSql(
+  companyId: string,
+  ref: IssueHandoffSourceRef = {},
+) {
+  const issueId = ref.issueId ?? sql`${issues.id}`;
+  const assigneeUserId = ref.assigneeUserId ?? sql`${issues.assigneeUserId}`;
+  const createdAt = ref.createdAt ?? sql`${issues.createdAt}`;
+  const createdByUserId = ref.createdByUserId ?? sql`${issues.createdByUserId}`;
+  const createdByAgentId = ref.createdByAgentId ?? sql`${issues.createdByAgentId}`;
+  return sql`(
+    SELECT
+      COALESCE(handoff.created_at, ${createdAt}) AS assigned_at,
+      CASE
+        WHEN handoff.has_row THEN handoff.assigned_by_user_id
+        WHEN ${createdByAgentId} IS NULL THEN ${createdByUserId}
+        ELSE NULL
+      END AS assigned_by_user_id,
+      CASE
+        WHEN handoff.has_row THEN handoff.assigned_by_agent_id
+        ELSE ${createdByAgentId}
+      END AS assigned_by_agent_id
+    FROM (SELECT 1) AS _handoff_anchor
+    LEFT JOIN LATERAL (
+      SELECT
+        TRUE AS has_row,
+        ${activityLog.createdAt} AS created_at,
+        (${activityLog.details}->>'assignedByUserId') AS assigned_by_user_id,
+        ${activityLog.agentId} AS assigned_by_agent_id
+      FROM ${activityLog}
+      WHERE ${assigneeUserId} IS NOT NULL
+        AND ${activityLog.companyId} = ${companyId}
+        AND ${activityLog.entityType} = 'issue'
+        AND ${activityLog.entityId} = ${issueId}::text
+        AND ${activityLog.action} = 'issue.user_handoff'
+        AND (${activityLog.details}->>'assigneeUserId') = ${assigneeUserId}
+      ORDER BY ${activityLog.createdAt} DESC
+      LIMIT 1
+    ) handoff ON TRUE
+    WHERE ${assigneeUserId} IS NOT NULL
+  )`;
+}
+
+function effectiveHandoffCondition(
+  companyId: string,
+  userId: string,
+  predicate: (handoff: IssueHandoffFacts) => SQL<boolean>,
+  facts?: { handoff?: IssueHandoffFacts },
+  ref?: IssueHandoffSourceRef,
+): SQL<boolean> {
+  const assigneeUserId = ref?.assigneeUserId ?? sql`${issues.assigneeUserId}`;
+  if (facts?.handoff) {
+    return sql<boolean>`(
+      ${assigneeUserId} = ${userId}
+      AND ${facts.handoff.assignedAt} IS NOT NULL
+      AND ${predicate(facts.handoff)}
+    )`;
+  }
+  return sql<boolean>`(
+    ${assigneeUserId} = ${userId}
+    AND EXISTS (
+      SELECT 1
+      FROM ${latestIssueUserHandoffLateralSql(companyId, ref)} AS _handoff
+      WHERE _handoff.assigned_at IS NOT NULL
+        AND ${predicate({
+          assignedAt: sql`_handoff.assigned_at`,
+          assignedByUserId: sql`_handoff.assigned_by_user_id`,
+        })}
+    )
+  )`;
+}
+
+/**
+ * Someone other than this user (another person, an agent or the system) made
+ * them the human assignee. Such an assignment is a handoff, not their touch.
+ */
+export function handoffAssignedByOtherCondition(
+  companyId: string,
+  userId: string,
+  facts?: { handoff?: IssueHandoffFacts },
+  ref?: IssueHandoffSourceRef,
+): SQL<boolean> {
+  return effectiveHandoffCondition(
+    companyId,
+    userId,
+    (handoff) => sql<boolean>`${handoff.assignedByUserId} IS DISTINCT FROM ${userId}`,
+    facts,
+    ref,
+  );
+}
+
+/**
+ * Someone other than this user made them the human assignee strictly after
+ * `afterExpr` (used for both unread and inbox-archive resurfacing).
+ */
+export function handoffAssignedByOtherAfterCondition(
+  companyId: string,
+  userId: string,
+  afterExpr: SQL,
+  facts?: { handoff?: IssueHandoffFacts },
+  ref?: IssueHandoffSourceRef,
+): SQL<boolean> {
+  return effectiveHandoffCondition(
+    companyId,
+    userId,
+    (handoff) => sql<boolean>`(
+      ${handoff.assignedByUserId} IS DISTINCT FROM ${userId}
+      AND ${handoff.assignedAt} > ${afterExpr}
+    )`,
+    facts,
+    ref,
+  );
+}
+
 /** Written by a person, not by an agent, a run on an agent's behalf, or the system. */
 export function humanAuthoredCommentCondition() {
   return sql<boolean>`(

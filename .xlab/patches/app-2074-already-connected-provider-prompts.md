@@ -1,6 +1,6 @@
 # Suppress and auto-resolve Connect prompts for providers the agent already reaches
 
-- Branch: `APP-2074-suppress-and-auto-resolve-connect-prompts-for-already-connected-providers-openai-github-grafana` ([#234](https://github.com/applyinnovations/paperclip/pull/234)); APP-5696 follow-up `APP-5696-build-auto-retire-superseded-ai-provider-connection_intent-cards-on-agent-config-change-and-harden-github-app-p` ([#418](https://github.com/applyinnovations/paperclip/pull/418)); APP-7315 regression fix `APP-7315-fix-test-full-failure-on-xlab-4ed6a1b-ai-connections-recovery-delivery-tests-expect-pending-get-expired`
+- Branch: `APP-2074-suppress-and-auto-resolve-connect-prompts-for-already-connected-providers-openai-github-grafana` ([#234](https://github.com/applyinnovations/paperclip/pull/234)); APP-5696 follow-up `APP-5696-build-auto-retire-superseded-ai-provider-connection_intent-cards-on-agent-config-change-and-harden-github-app-p` ([#418](https://github.com/applyinnovations/paperclip/pull/418)); APP-7315 regression fix `APP-7315-fix-test-full-failure-on-xlab-4ed6a1b-ai-connections-recovery-delivery-tests-expect-pending-get-expired` ([#506](https://github.com/applyinnovations/paperclip/pull/506))
 - Upstream status: Not yet offered. The runtime-access half depends on fork code (`run-mcp-server-tokens.md`, `github-app-installation-credentials.md`); the AI-card sweep and provider-question expiry are generic and could be offered on their own.
 - Disposition: keep-minimal
 
@@ -20,3 +20,5 @@ APP-5696 follow-up (refined in APP-7315). Two gaps remained. First, an AI reconn
 - Tests: new `server/src/__tests__/already-connected-provider-prompts.test.ts`, `already-connected-openai-prompt.test.ts` and `superseded-ai-connection-intents.test.ts`; `github-app-installation-credentials.test.ts` (fork) covers `configured`; `server/src/__tests__/ai-connections.test.ts` (`other provider` case) asserts superseded expiry without `connectionId` or delivery.
 
 Drop the runtime-access half together with `run-mcp-server-tokens.md` and `github-app-installation-credentials.md`; drop the rest if upstream ships equivalent sweeping of AI and provider-choice prompts.
+
+Checkpoint `1aadbd1962a8` (APP-8149). Grafana is now in the built-in catalog. Check a single exact catalog tool match for usable run MCP access while preserving requested setup. Test catalog fallback for unavailable or out-of-scope servers and withdrawal of older provider questions.

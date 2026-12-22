@@ -63,6 +63,7 @@ const SOURCE_META: Record<AttentionSourceKind, SourceMeta> = {
   productivity_review: { label: "Task" },
   blocker_attention: { label: "Blocked dependency" },
   review: { label: "Review" },
+  assigned_issue: { label: "Assigned task" },
   failed_run: { label: "Failed run" },
   budget_alert: { label: "Budget" },
   agent_error_alert: { label: "Agent error" },
@@ -140,6 +141,7 @@ export function attentionKind(item: AttentionItem): AttentionKind {
     case "issue_thread_interaction":
     case "join_request":
     case "review":
+    case "assigned_issue":
     case "productivity_review":
     default:
       return "review";

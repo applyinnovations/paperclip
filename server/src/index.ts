@@ -36,6 +36,8 @@ import { registerHeartbeatRunEventRetentionWork } from "./services/heartbeat-run
 import { registerRunUsageReceiptRetentionWork } from "./services/run-usage-receipt-retention-work.js";
 import { heartbeatRunEventRetentionService } from "./services/heartbeat-run-event-retention.js";
 import { runUsageReceiptRetentionService } from "./services/run-usage-receipt-retention.js";
+import { registerPluginWebhookDeliveryRetentionWork } from "./services/plugin-webhook-delivery-retention-work.js";
+import { pluginWebhookDeliveryRetentionService } from "./services/plugin-webhook-delivery-retention.js";
 import { registerRunEvidenceMigrationWork } from "./services/run-evidence-migration-work.js";
 import { registerSkillVersionRetentionWork } from "./services/skill-version-retention-work.js";
 import { registerDatabaseBackupWork } from "./services/database-backup-work.js";
@@ -1703,6 +1705,21 @@ async function startServerWithDatabaseTeardown(
     trackHeartbeatSchedulerWork(runUsageReceiptRetentionWork.ready);
     server.on("close", runUsageReceiptRetentionWork.stop);
   }
+  const pluginWebhookDeliveryRetentionWork = config.pluginWebhookDeliveryRetentionEnabled
+    ? registerPluginWebhookDeliveryRetentionWork(
+      deliveryWork,
+      pluginWebhookDeliveryRetentionService(db as any, {
+        settledRetentionDays: config.pluginWebhookDeliverySettledRetentionDays,
+        failedRetentionDays: config.pluginWebhookDeliveryFailedRetentionDays,
+        dryRun: config.pluginWebhookDeliveryRetentionDryRun,
+      }),
+      () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby(),
+    )
+    : null;
+  if (pluginWebhookDeliveryRetentionWork) {
+    trackHeartbeatSchedulerWork(pluginWebhookDeliveryRetentionWork.ready);
+    server.on("close", pluginWebhookDeliveryRetentionWork.stop);
+  }
   const executionSchedule = executionControlSchedule(db);
   const workspaceRecoveryRuntime = environmentRuntimeService(db, { pluginWorkerManager });
   const nativeRunnerEvidenceRetentionWorker = config.nativeHarnessBackupExpirationEnabled
@@ -1793,7 +1810,7 @@ async function startServerWithDatabaseTeardown(
     retryMs: config.heartbeatSchedulerIntervalMs,
     run: () => service.sweepPending(),
     hasPending: () => service.hasPending(),
-    ...(queue === DELIVERY_QUEUES.connection ? { nextRunAt: connectionDeliveries.nextRunAt, pausePassiveMaintenance: true } : {}),
+    ...(queue === DELIVERY_QUEUES.connection ? { nextRunAt: connectionDeliveries.nextRunAt, onSettled: connectionDeliveries.onSettled, pausePassiveMaintenance: true } : {}),
   }));
   deliveryWorkers.push(registerQuestionResponseDeliveryWork(deliveryWork, questionResponseDeliveries,
     deploymentListenUrl ? undefined : config.heartbeatSchedulerIntervalMs));
@@ -2776,6 +2793,7 @@ async function startServerWithDatabaseTeardown(
     if (heartbeatRunRetentionWork) await preDrain.run("heartbeat_run_retention_stop", () => heartbeatRunRetentionWork.stop());
     if (heartbeatRunEventRetentionWork) await preDrain.run("heartbeat_run_event_retention_stop", () => heartbeatRunEventRetentionWork.stop());
     if (runUsageReceiptRetentionWork) await preDrain.run("run_usage_receipt_retention_stop", () => runUsageReceiptRetentionWork.stop());
+    if (pluginWebhookDeliveryRetentionWork) await preDrain.run("plugin_webhook_delivery_retention_stop", () => pluginWebhookDeliveryRetentionWork.stop());
     await preDrain.run("skill_version_retention_dispose", async () => {
       await skillVersionRetentionWorker?.dispose();
     });

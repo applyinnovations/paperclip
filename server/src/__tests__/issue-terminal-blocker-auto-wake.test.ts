@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agents, agentWakeupRequests, authUsers, companies, createDb, heartbeatRuns, issueRelations, issues, type Db,
+  activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueRelations, issues, type Db,
 } from "@paperclipai/db";
 import { ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON } from "@paperclipai/shared";
 import { attentionService } from "../services/attention.js";
@@ -14,6 +14,7 @@ import { terminalBlockerManagerWakeKey, wakeStrandedTerminalBlocker } from "../s
 import { createHeartbeatQueue, shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
 import { mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
+import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
@@ -193,6 +194,9 @@ const ago = (minutes: number) => new Date(Date.now() - minutes * MINUTE);
     const userId = `owner-${f.companyId}`;
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@paperclip.test`,
       createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({
+      companyId: f.companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner",
+    }).onConflictDoNothing();
     await db.update(companies).set({ defaultResponsibleUserId: userId }).where(eq(companies.id, f.companyId));
     // Keep the quiet window: updatedAt is what the gate measures.
     await db.update(issues).set({ responsibleUserId: userId, updatedAt: f.terminal.updatedAt }).where(eq(issues.id, f.terminal.id));
@@ -591,6 +595,228 @@ const ago = (minutes: number) => new Date(Date.now() - minutes * MINUTE);
         .where(eq(issues.id, f.terminal.id));
       expect(await blockerCard(f.companyId, f.terminal.id)).toEqual([]);
       expect(await summaryCount(f.companyId)).toBe(0);
+    });
+
+    // APP-2322: walk up the reportsTo chain when the direct manager is uninvokable.
+    it("walks up reportsTo past a paused direct manager to the next invokable manager, and falls back to board when none remain", async () => {
+      const f = await fixture({ terminalStatus: "todo", quietMinutes: 30, managerStatus: "paused", dependents: 2 });
+      const grandManager = randomUUID();
+      await db.insert(agents).values({
+        id: grandManager, companyId: f.companyId, name: "CEO", role: "ceo", status: "idle",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {}, reportsTo: null,
+      });
+      await db.update(agents).set({ reportsTo: grandManager }).where(eq(agents.id, f.manager));
+
+      const { calls, enqueueWakeup } = wakeRecorder(f.companyId);
+      // Exhaust both owner auto-wakes on the todo blocker.
+      await sweep(f, enqueueWakeup);
+      await endWakes(f.companyId, 16);
+      await sweep(f, enqueueWakeup);
+      await endWakes(f.companyId, 1);
+
+      const escalated = await sweep(f, enqueueWakeup, 0);
+      expect(escalated).toMatchObject({ exhausted: true, escalated: true, failed: false });
+      expect(calls).toHaveLength(3);
+      expect(calls[2]!.agentId).toBe(grandManager);
+      expect(calls[2]!.input.idempotencyKey).toBe(terminalBlockerManagerWakeKey(f.terminal.id, `todo.0.${f.reviewer}`));
+      expect(await blockerCard(f.companyId, f.terminal.id)).toEqual([]);
+      expect(await summaryCount(f.companyId)).toBe(0);
+
+      // Repeated sweeps and other blocked issues do not re-wake grandManager.
+      await sweep(f, enqueueWakeup, 1);
+      await endWakes(f.companyId, 1);
+      await sweep(f, enqueueWakeup, 0);
+      expect(calls).toHaveLength(3);
+
+      // When every manager in the chain becomes paused, the board card returns immediately.
+      await db.update(agents).set({ status: "paused" }).where(eq(agents.id, grandManager));
+      expect(await blockerCard(f.companyId, f.terminal.id)).toHaveLength(1);
+      expect(await summaryCount(f.companyId)).toBe(1);
+    });
+
+    // APP-2322: non-assignee manager escalation runs pass run-dispatch staleness without
+    // taking the blocker's execution lock, drop when the blocker moves on, and never block
+    // subsequent wakes for a reassigned owner.
+    it.each(["todo", "in_review"] as const)(
+      "dispatches a verified manager escalation wake on a %s blocker without taking executionRunId, and cancels if the blocker moves on",
+      async (terminalStatus) => {
+        const f = await fixture({ terminalStatus, quietMinutes: 30, managerStatus: "idle", reviewerStatus: "paused" });
+        await withResponsibleUser(f);
+        if (terminalStatus === "in_review") {
+          await db.update(issues).set({
+            executionState: {
+              status: "pending",
+              currentStageId: randomUUID(),
+              currentStageIndex: 0,
+              currentStageType: "review",
+              currentParticipant: { type: "agent", agentId: f.reviewer },
+              returnAssignee: { type: "agent", agentId: f.developer },
+              reviewRequest: null,
+              completedStageIds: [],
+              lastDecisionId: null,
+              lastDecisionOutcome: null,
+            },
+            updatedAt: f.terminal.updatedAt,
+          }).where(eq(issues.id, f.terminal.id));
+        }
+
+        const { queue } = realQueue(db);
+        const real = surfacing((agentId, input) => queue.enqueueWakeup(agentId, input as never));
+        const escalated = await sweep(f, real.wrapped as never);
+        expect(real.errors).toEqual([]);
+        expect(escalated).toMatchObject({ escalated: true, failed: false });
+
+        const [managerRun] = await db.select().from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, f.companyId),
+          eq(heartbeatRuns.agentId, f.manager),
+        ));
+        expect(managerRun).toBeDefined();
+        expect(managerRun!.status).toBe("queued");
+
+        // Blocker stays assigned to the owner with no execution lock or checkout.
+        const [blockerBefore] = await db.select().from(issues).where(eq(issues.id, f.terminal.id));
+        expect(blockerBefore).toMatchObject({
+          assigneeAgentId: f.reviewer,
+          executionRunId: null,
+          checkoutRunId: null,
+        });
+
+        const dispatch = createPostgresRunDispatchAdapter(db);
+        // Real pre-dispatch staleness check must NOT cancel the verified manager wake
+        // with issue_assignee_changed or issue_review_participant_changed.
+        expect(await dispatch.cancelStaleQueuedRun({
+          runId: managerRun!.id,
+          companyId: f.companyId,
+          expectedStatus: "queued",
+          now: new Date(),
+        })).toEqual({ outcome: "not_stale" });
+
+        // Simulate the manager run moving to running without holding issues.executionRunId,
+        // then reassigning the blocker to a new engineer: enqueueWakeup for the new engineer
+        // must NOT retroactively adopt the manager run onto issues.executionRunId.
+        await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, managerRun!.id));
+        const newOwner = randomUUID();
+        await db.insert(agents).values({
+          id: newOwner, companyId: f.companyId, name: "Engineer 2", role: "engineer", status: "idle",
+          adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {}, reportsTo: f.manager,
+        });
+        await db.update(issues).set({
+          status: "todo",
+          assigneeAgentId: newOwner,
+          statusVersion: 1,
+          executionState: null,
+        }).where(eq(issues.id, f.terminal.id));
+        const newOwnerRun = await queue.enqueueWakeup(newOwner, {
+          source: "assignment",
+          triggerDetail: "system",
+          reason: "issue_assigned",
+          payload: { issueId: f.terminal.id },
+          contextSnapshot: { issueId: f.terminal.id, wakeReason: "issue_assigned" },
+        });
+        expect(newOwnerRun).not.toBeNull();
+        const [blockerAfterReassign] = await db.select().from(issues).where(eq(issues.id, f.terminal.id));
+        expect(blockerAfterReassign!.executionRunId).toBeNull();
+        expect(blockerAfterReassign!.assigneeAgentId).toBe(newOwner);
+
+        // If a queued manager wake sees the blocker move on (even reassigned TO the manager)
+        // before it starts, cancelStaleQueuedRun drops it cleanly.
+        const [staleWake] = await db.insert(agentWakeupRequests).values({
+          companyId: f.companyId,
+          agentId: f.manager,
+          source: "automation",
+          triggerDetail: "system",
+          reason: ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON,
+          requestedByActorType: "system",
+          requestedByActorId: "issue-terminal-blocker-auto-wake",
+          payload: { issueId: f.terminal.id },
+          idempotencyKey: terminalBlockerManagerWakeKey(f.terminal.id, `${terminalStatus}.0.${f.reviewer}`),
+          status: "queued",
+        }).returning();
+        const [staleRun] = await db.insert(heartbeatRuns).values({
+          companyId: f.companyId,
+          agentId: f.manager,
+          status: "queued",
+          wakeupRequestId: staleWake!.id,
+          contextSnapshot: {
+            issueId: f.terminal.id,
+            wakeReason: ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON,
+            terminalBlockerStranded: {
+              terminalIssueId: f.terminal.id,
+              escalation: { ownerAgentId: f.reviewer, cause: "agent_unavailable", ownerWakeAttempts: 0 },
+            },
+          },
+        }).returning();
+        await db.update(agentWakeupRequests).set({ runId: staleRun!.id }).where(eq(agentWakeupRequests.id, staleWake!.id));
+        await db.update(issues).set({ assigneeAgentId: f.manager, statusVersion: 2 }).where(eq(issues.id, f.terminal.id));
+        expect(await dispatch.cancelStaleQueuedRun({
+          runId: staleRun!.id,
+          companyId: f.companyId,
+          expectedStatus: "queued",
+          now: new Date(),
+        })).toMatchObject({ outcome: "cancelled", errorCode: "issue_assignee_changed" });
+      },
+    );
+
+    it("authorizes already-queued previous-release manager wakes and rejects spoofed non-assignee wakes", async () => {
+      const f = await fixture({ terminalStatus: "todo", quietMinutes: 30, managerStatus: "idle", reviewerStatus: "paused" });
+      const dispatch = createPostgresRunDispatchAdapter(db);
+
+      // Previous-release queued manager wake (pre-APP-2322 receipt shape, no extra fields).
+      const [legacyWake] = await db.insert(agentWakeupRequests).values({
+        companyId: f.companyId,
+        agentId: f.manager,
+        source: "automation",
+        triggerDetail: "system",
+        reason: ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON,
+        requestedByActorType: "system",
+        requestedByActorId: "issue-terminal-blocker-auto-wake",
+        payload: { issueId: f.terminal.id },
+        idempotencyKey: terminalBlockerManagerWakeKey(f.terminal.id, `todo.0.${f.reviewer}`),
+        status: "queued",
+      }).returning();
+      const [legacyRun] = await db.insert(heartbeatRuns).values({
+        companyId: f.companyId,
+        agentId: f.manager,
+        status: "queued",
+        wakeupRequestId: legacyWake!.id,
+        contextSnapshot: {
+          issueId: f.terminal.id,
+          wakeReason: ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON,
+          terminalBlockerStranded: {
+            terminalIssueId: f.terminal.id,
+            escalation: { ownerAgentId: f.reviewer, cause: "auto_wake_exhausted", ownerWakeAttempts: 2 },
+          },
+        },
+      }).returning();
+      await db.update(agentWakeupRequests).set({ runId: legacyRun!.id }).where(eq(agentWakeupRequests.id, legacyWake!.id));
+      expect(await dispatch.cancelStaleQueuedRun({
+        runId: legacyRun!.id,
+        companyId: f.companyId,
+        expectedStatus: "queued",
+        now: new Date(),
+      })).toEqual({ outcome: "not_stale" });
+
+      // Spoofed wake without a valid system manager receipt is cancelled as issue_assignee_changed.
+      const [spoofedRun] = await db.insert(heartbeatRuns).values({
+        companyId: f.companyId,
+        agentId: f.manager,
+        status: "queued",
+        wakeupRequestId: null,
+        contextSnapshot: {
+          issueId: f.terminal.id,
+          wakeReason: ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON,
+          terminalBlockerStranded: {
+            terminalIssueId: f.terminal.id,
+            escalation: { ownerAgentId: f.reviewer, cause: "auto_wake_exhausted", ownerWakeAttempts: 2 },
+          },
+        },
+      }).returning();
+      expect(await dispatch.cancelStaleQueuedRun({
+        runId: spoofedRun!.id,
+        companyId: f.companyId,
+        expectedStatus: "queued",
+        now: new Date(),
+      })).toMatchObject({ outcome: "cancelled", errorCode: "issue_assignee_changed" });
     });
   });
 });

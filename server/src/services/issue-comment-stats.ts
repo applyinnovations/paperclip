@@ -1,6 +1,10 @@
 import { sql, type SQL } from "drizzle-orm";
 import { issueComments, issueReadStates, issues } from "@paperclipai/db";
-import { directHumanCommentCondition } from "./issue-participation.js";
+import {
+  directHumanCommentCondition,
+  latestIssueUserHandoffLateralSql,
+  type IssueHandoffFacts,
+} from "./issue-participation.js";
 
 /**
  * Cap concurrent chunked DB queries per batch helper so unbounded callers
@@ -47,6 +51,8 @@ export type IssueUserCommentStat = {
   myLastCommentAt: Date | null;
   lastExternalCommentAt: Date | null;
   myLastReadAt: Date | null;
+  assigneeUserAssignedAt: Date | null;
+  assigneeUserAssignedByUserId: string | null;
   isUnreadForMe: boolean;
 };
 
@@ -55,6 +61,7 @@ export type BuildUnreadForUserCondition = (
     lastCommentAt: SQL;
     lastReadAt: SQL;
     lastExternalCommentAt: SQL;
+    handoff?: IssueHandoffFacts;
   },
   options: {
     scopedIssueIds: string[];
@@ -91,6 +98,10 @@ export async function readUserCommentStatsForIssues(
           lastCommentAt: sql`mc.last_comment_at`,
           lastReadAt: sql`rs.last_read_at`,
           lastExternalCommentAt: sql`ext_c.last_external_comment_at`,
+          handoff: {
+            assignedAt: sql`_handoff.assigned_at`,
+            assignedByUserId: sql`_handoff.assigned_by_user_id`,
+          },
         },
         {
           scopedIssueIds: issueIdChunk,
@@ -102,6 +113,8 @@ export async function readUserCommentStatsForIssues(
         myLastCommentAt: Date | string | null;
         lastExternalCommentAt: Date | string | null;
         myLastReadAt: Date | string | null;
+        assigneeUserAssignedAt: Date | string | null;
+        assigneeUserAssignedByUserId: string | null;
         isUnreadForMe: boolean;
       }>`
         WITH my_direct_comments AS MATERIALIZED (
@@ -120,6 +133,8 @@ export async function readUserCommentStatsForIssues(
           mc.last_comment_at AS "myLastCommentAt",
           ext_c.last_external_comment_at AS "lastExternalCommentAt",
           rs.last_read_at AS "myLastReadAt",
+          _handoff.assigned_at AS "assigneeUserAssignedAt",
+          _handoff.assigned_by_user_id AS "assigneeUserAssignedByUserId",
           COALESCE(${unread}, false) AS "isUnreadForMe"
         FROM ${issues}
         LEFT JOIN my_direct_comments mc ON mc.id = ${issues.id}
@@ -133,6 +148,7 @@ export async function readUserCommentStatsForIssues(
           ORDER BY ${issueComments.createdAt} DESC
           LIMIT 1
         ) ext_c ON TRUE
+        LEFT JOIN LATERAL ${latestIssueUserHandoffLateralSql(companyId)} _handoff ON TRUE
         LEFT JOIN ${issueReadStates} rs
           ON rs.company_id = ${companyId}
           AND rs.issue_id = ${issues.id}
@@ -148,6 +164,8 @@ export async function readUserCommentStatsForIssues(
         myLastCommentAt: Date | string | null;
         lastExternalCommentAt: Date | string | null;
         myLastReadAt: Date | string | null;
+        assigneeUserAssignedAt: Date | string | null;
+        assigneeUserAssignedByUserId: string | null;
         isUnreadForMe: boolean;
       }>;
       const byIssueId = new Map(rows.map((row) => [row.issueId, row]));
@@ -158,6 +176,8 @@ export async function readUserCommentStatsForIssues(
           myLastCommentAt: parseSqlTimestamp(row?.myLastCommentAt ?? null),
           lastExternalCommentAt: parseSqlTimestamp(row?.lastExternalCommentAt ?? null),
           myLastReadAt: parseSqlTimestamp(row?.myLastReadAt ?? null),
+          assigneeUserAssignedAt: parseSqlTimestamp(row?.assigneeUserAssignedAt ?? null),
+          assigneeUserAssignedByUserId: row?.assigneeUserAssignedByUserId ?? null,
           isUnreadForMe: row?.isUnreadForMe === true,
         };
       });

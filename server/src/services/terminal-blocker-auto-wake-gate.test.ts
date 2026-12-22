@@ -3,6 +3,8 @@ import {
   decideTerminalBlockerAutoWake,
   DEFAULT_BLOCKER_MANAGER_ESCALATION_SLA_MS,
   hasUnresolvedUpstreamTerminalBlocker,
+  isTerminalBlockerManagerWakeContext,
+  reachableManager,
   resolveBlockerManagerEscalationSlaMs,
   TERMINAL_BLOCKER_AUTO_WAKE,
   terminalBlockerAutoWakeHoldsCard,
@@ -169,5 +171,73 @@ describe("terminal blocker routing", () => {
     expect(hasUnresolvedUpstreamTerminalBlocker("issue-1", { terminalBlockerIssueId: null })).toBe(false);
     expect(hasUnresolvedUpstreamTerminalBlocker("issue-1", { terminalBlockerIssueId: "issue-1" })).toBe(false);
     expect(hasUnresolvedUpstreamTerminalBlocker("issue-1", { terminalBlockerIssueId: "root-1" })).toBe(true);
+  });
+
+  // APP-2322: walk up reportsTo to the first invokable manager, stopping on cycles/company boundaries.
+  it("walks up reportsTo skipping non-invokable or wake-disabled managers and stops on cycles or cross-company links", () => {
+    const companyA = "company-a";
+    const companyB = "company-b";
+    const mk = (
+      id: string,
+      status: string,
+      reportsTo: string | null,
+      options: { wakeOnDemand?: boolean; companyId?: string } = {},
+    ) => ({
+      id,
+      status,
+      reportsTo,
+      companyId: options.companyId ?? companyA,
+      runtimeConfig: options.wakeOnDemand === false ? { heartbeat: { wakeOnDemand: false } } : {},
+    });
+
+    const lead = mk("lead", "paused", "vp");
+    const vp = mk("vp", "idle", "cto", { wakeOnDemand: false });
+    const cto = mk("cto", "idle", null);
+    const owner = { id: "eng", companyId: companyA, reportsTo: "lead" };
+    const map = new Map([lead, vp, cto].map(agent => [agent.id, agent]));
+    expect(reachableManager(owner, map)?.id).toBe("cto");
+
+    // Terminated and errored intermediates are skipped too.
+    const erroredMap = new Map([
+      mk("lead", "error", "vp"),
+      mk("vp", "terminated", "cto"),
+      cto,
+    ].map(agent => [agent.id, agent]));
+    expect(reachableManager(owner, erroredMap)?.id).toBe("cto");
+
+    // Cycle terminates cleanly with null.
+    const cycleMap = new Map([
+      mk("lead", "paused", "vp"),
+      mk("vp", "paused", "lead"),
+    ].map(agent => [agent.id, agent]));
+    expect(reachableManager(owner, cycleMap)).toBeNull();
+
+    // Self-link terminates with null.
+    expect(reachableManager({ id: "self", companyId: companyA, reportsTo: "self" }, new Map([["self", mk("self", "idle", "self")]]))).toBeNull();
+
+    // Cross-company manager stops walking and never returns another company's agent.
+    const foreignMap = new Map([
+      mk("lead", "paused", "foreign-cto"),
+      mk("foreign-cto", "idle", null, { companyId: companyB }),
+    ].map(agent => [agent.id, agent]));
+    expect(reachableManager(owner, foreignMap)).toBeNull();
+  });
+
+  it("distinguishes manager escalation wake context from owner auto-wake context", () => {
+    expect(isTerminalBlockerManagerWakeContext({
+      wakeReason: "issue_terminal_blocker_stranded",
+      terminalBlockerStranded: {
+        terminalIssueId: "issue-1",
+        escalation: { ownerAgentId: agentId, cause: "auto_wake_exhausted", ownerWakeAttempts: 2 },
+      },
+    })).toBe(true);
+    expect(isTerminalBlockerManagerWakeContext({
+      wakeReason: "issue_terminal_blocker_stranded",
+      terminalBlockerStranded: { terminalIssueId: "issue-1", attempt: 1, maxAttempts: 2 },
+    })).toBe(false);
+    expect(isTerminalBlockerManagerWakeContext({
+      wakeReason: "issue_assigned",
+      terminalBlockerStranded: { escalation: { ownerAgentId: agentId } },
+    })).toBe(false);
   });
 });

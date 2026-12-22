@@ -16,7 +16,7 @@ sys.path.insert(0, str(HERE))
 import fork_guard  # noqa: E402
 from gitfixture import fixture_dir, git_env  # noqa: E402
 
-ENV = git_env(os.environ)
+ENV = git_env({**os.environ, "GIT_COMMITTER_DATE": "2024-01-01T23:30:00-0800"})
 MIG = "packages/db/src/migrations"
 
 
@@ -68,10 +68,6 @@ class MigratedPatchesTest(unittest.TestCase):
             path = f".xlab/patches/{file.name}"
             text = file.read_text()
             problems = fork_guard.patch_file_problems(path, text)
-            if not fork_guard.parse_patch(text)[3]:
-                # Not backfilled yet (APP-1766); fork-guard only requires the
-                # line on records a PR adds or edits.
-                problems = [p for p in problems if "needs exactly one '- Disposition:" not in p]
             self.assertEqual(problems, [], path)
 
 
@@ -173,6 +169,160 @@ class ForkGuardTest(unittest.TestCase):
         self.record("existing", patch_file("Existing change", why="Now also sets a to 2."))
         self.commit(self.fork, "patch")
         self.assertPasses(self.check())
+
+    def seed_patches(self, count):
+        # existing.md is already on xlab.
+        for i in range(1, count):
+            self.record(f"seed-{i}")
+        self.commit(self.fork, "seed")
+        git(self.fork, "branch", "-f", "xlab", "HEAD")
+
+    def reviewed(self, review="2024-03-31", disposition="keep-minimal"):
+        return (patch_file("New", disposition=disposition) + f"- Review-by: {review}\n"
+                "- Why-not-Layer-0: No plugin hook or existing patch covers dispatch.\n")
+
+    def test_ceiling_and_growth_warning(self):
+        self.seed_patches(184)
+        self.record("last", self.reviewed())
+        self.commit(self.fork, "at ceiling")
+        result = self.check()
+        self.assertPasses(result)
+        self.assertIn("WARN", result.stdout)
+        self.record("extra", self.reviewed())
+        self.commit(self.fork, "over ceiling")
+        result = self.check()
+        self.assertFails(result, "patch record", "base_count=184")
+        for word in ("head_count=186", "ceiling=185", "target=15", ".xlab/patches/<slug>.md", "drop-on-upstream"):
+            self.assertIn(word, result.stdout)
+
+    def test_replacement_and_reduction_above_ceiling(self):
+        self.seed_patches(187)
+        git(self.fork, "rm", "--quiet", ".xlab/patches/seed-1.md")
+        self.record("replacement", self.reviewed())
+        self.commit(self.fork, "replace")
+        result = self.check()
+        self.assertPasses(result)
+        self.assertNotIn("WARN", result.stdout)
+        git(self.fork, "rm", "--quiet", ".xlab/patches/seed-2.md")
+        self.commit(self.fork, "reduce")
+        self.assertPasses(self.check())
+
+    def test_concurrent_deletions_do_not_block_edits_or_smaller_reductions(self):
+        self.seed_patches(188)
+        git(self.fork, "rm", "--quiet", ".xlab/patches/seed-1.md", ".xlab/patches/seed-2.md")
+        self.commit(self.fork, "parallel reduction")
+        git(self.fork, "branch", "-f", "xlab", "HEAD")
+        git(self.fork, "checkout", "--quiet", "-B", "pr", "HEAD~1")
+        self.record("existing")
+        self.commit(self.fork, "our edit")
+        result = self.check()
+        self.assertPasses(result)
+        self.assertNotIn("WARN", result.stdout)
+        git(self.fork, "rm", "--quiet", ".xlab/patches/seed-3.md")
+        self.commit(self.fork, "our reduction")
+        result = self.check()
+        self.assertPasses(result)
+        self.assertNotIn("WARN", result.stdout)
+
+    def test_concurrent_addition_does_not_mask_growth_above_ceiling(self):
+        self.seed_patches(185)
+        self.record("parallel", self.reviewed())
+        self.commit(self.fork, "parallel addition")
+        git(self.fork, "branch", "-f", "xlab", "HEAD")
+        git(self.fork, "checkout", "--quiet", "-B", "pr", "HEAD~1")
+        self.record("ours", self.reviewed())
+        self.commit(self.fork, "our addition")
+        result = self.check()
+        self.assertFails(result, "patch record", "base_count=185, head_count=186")
+        self.assertIn("WARN", result.stdout)
+
+    def test_target_and_required_fields(self):
+        self.seed_patches(14)
+        self.record("last")
+        self.commit(self.fork, "at target")
+        result = self.check()
+        self.assertPasses(result)
+        self.assertNotIn("WARN", result.stdout)
+        git(self.fork, "branch", "-f", "xlab", "HEAD")
+        self.record("missing", patch_file("Example", why="```\n" + self.reviewed() + "```"))
+        self.record("empty", self.reviewed().split("Layer-0:")[0] + "Layer-0:  \n")
+        self.record("duplicate", self.reviewed() + "- Review-by: 2024-02-01\n- Why-not-Layer-0: More\n")
+        self.commit(self.fork, "invalid metadata")
+        result = self.check()
+        self.assertFails(result, "patch record", "missing.md")
+        for slug, field in (("missing", "Review-by"), ("missing", "Why-not-Layer-0"),
+                            ("empty", "Why-not-Layer-0"), ("duplicate", "Review-by"),
+                            ("duplicate", "Why-not-Layer-0")):
+            self.assertRegex(result.stdout, rf"{slug}\.md: .*{field}")
+
+    def test_review_windows_use_head_commit_date(self):
+        self.seed_patches(15)
+        drop = "`drop-on-upstream` — temporary"
+        self.record("same-day", self.reviewed("2024-01-01"))
+        self.record("thirty", self.reviewed("2024-01-31", drop))
+        self.record("ninety", self.reviewed("2024-03-31"))
+        self.commit(self.fork, "inclusive limits")
+        self.assertPasses(self.check())
+        self.record("past", self.reviewed("2023-12-31"))
+        self.record("invalid", self.reviewed("2024-02-30"))
+        self.record("compact", self.reviewed("20240102"))
+        self.record("late-drop", self.reviewed("2024-02-01", drop))
+        self.record("late", self.reviewed("2024-04-01"))
+        self.commit(self.fork, "outside limits")
+        result = self.check()
+        self.assertFails(result, "patch record", "Review-by")
+        for slug in ("past", "invalid", "compact", "late-drop", "late"):
+            self.assertRegex(result.stdout, rf"{slug}\.md: .*Review-by")
+
+    def test_edited_patch_only_checks_date_format(self):
+        self.seed_patches(186)
+        self.record("existing")
+        self.commit(self.fork, "edit")
+        self.assertPasses(self.check())
+        self.record("existing", patch_file("Edit") + "- Review-by: 2020-01-01\n")
+        self.commit(self.fork, "old date")
+        self.assertPasses(self.check())
+        self.record("existing", patch_file("Edit") + "- Review-by: 2024-13-01\n")
+        self.commit(self.fork, "invalid date")
+        self.assertFails(self.check(), "patch record", "Review-by")
+
+    def test_intake_with_new_record_exempt_even_without_migration_or_name_hit(self):
+        self.seed_patches(185)
+        git(self.up, "checkout", "--quiet", "-b", "hotfix", "v1.0.0")
+        self.write(self.up, "src/app.ts", "export const a = 2;\n")
+        self.commit(self.up, "hotfix")
+        git(self.up, "tag", "v1.0.1")
+        git(self.fork, "fetch", "--quiet", str(self.up), "refs/tags/v1.0.1:refs/tags/v1.0.1")
+        git(self.fork, "merge", "--quiet", "--no-edit", "v1.0.1")
+        self.record("resolution")
+        self.commit(self.fork, "record")
+        result = self.check()
+        self.assertPasses(result)
+        self.assertIn("upstream intake", result.stdout)
+        self.assertNotIn("WARN", result.stdout)
+
+    def test_stats_at_revision(self):
+        self.record("z", self.reviewed("2024-01-01", "drop-on-upstream"))
+        self.record("a", self.reviewed("2024-02-01", "`drop-on-upstream` — temporary"))
+        self.record("future", self.reviewed())
+        self.commit(self.fork, "inventory")
+        self.record("later")
+        self.commit(self.fork, "later")
+        args = ("stats", "HEAD~1", "--as-of", "2024-02-01")
+        result = self.run_guard(*args, "--json")
+        self.assertPasses(result)
+        self.assertEqual(json.loads(result.stdout), {
+            "rev": "HEAD~1", "carried_patches": 4, "ceiling": 185, "target": 15,
+            "by_disposition": {"drop-on-upstream": 2, "upstream-pr": 0, "decouple-plugin": 0,
+                               "keep-minimal": 1, "missing": 1},
+            "drop_on_upstream_files": ["a", "z"], "missing_review_by_count": 1,
+            "overdue_review_by": [{"slug": "z", "review_by": "2024-01-01"}],
+        })
+        result = self.run_guard(*args)
+        self.assertPasses(result)
+        for text in ("HEAD~1", "4 carried patches", "drop-on-upstream", "a, z", "z (2024-01-01)"):
+            self.assertIn(text, result.stdout)
+        self.assertEqual(self.run_guard("stats", "--as-of", "2024-02-31").returncode, 2)
 
     def test_deleted_patch_file_passes(self):
         # Upstream shipped it: ours goes, and so does its record.

@@ -66,7 +66,7 @@ const inboxFolders: ReadonlyArray<{ value: "needs" | "waiting" | "history"; labe
 
 /** Rule 7: a card that cannot answer inline links to the exact control, named by its verb. */
 function openLabel(item: AttentionItem) {
-  return (item.decisionVerbs ?? []).find((verb) => verb.id === "open_recovery" || verb.id === "inspect")?.label ?? "Open to review";
+  return (item.decisionVerbs ?? []).find((verb) => verb.id === "open_recovery" || verb.id === "inspect" || verb.id === "open")?.label ?? "Open to review";
 }
 
 /** Say each thing once (IA4): a quoted excerpt of the title is not a second line. */

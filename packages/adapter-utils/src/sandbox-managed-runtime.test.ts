@@ -3071,7 +3071,7 @@ describe("sandbox managed runtime", () => {
         );
       }
 
-      // Every case here synthesizes BOTH scan operations at the executor seam
+      // Every case here synthesizes all scan operations at the executor seam
       // instead of spawning real `git` — the property under test is the
       // retry's own timing and attempt count, and a fake-timer-driven test
       // must not also depend on a real child process's independent, real-time
@@ -3086,6 +3086,7 @@ describe("sandbox managed runtime", () => {
           if (input.operation === "referenced_source.toplevel") {
             return { stdout: `${repo}\n`, stderr: "" };
           }
+          if (input.operation === "adapter_sync.tracked_names") return { stdout: "", stderr: "" };
           ignoredCallCount += 1;
           if (ignoredCallCount <= 2) throwSaturated();
           return { stdout: "", stderr: "" };
@@ -3193,6 +3194,20 @@ describe("sandbox managed runtime", () => {
     const stagedDir = prepared.additionalSourceDirs["proj"]!;
     await expect(readFile(path.join(stagedDir, "secret[1].txt"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
     await expect(readFile(path.join(stagedDir, "secret1.txt"), "utf8")).resolves.toBe("must stay\n");
+  });
+
+  it("stages tracked vendor source in referenced projects without ignored neighbors", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-reference-"));
+    cleanupDirs.push(root);
+    const repo = path.join(root, "repo");
+    await initGitRepo(repo);
+    await mkdir(path.join(repo, "vendor"));
+    await writeFile(path.join(repo, "vendor/index.ts"), "tracked");
+    await git(repo, ["add", "vendor/index.ts"]);
+    await writeFile(path.join(repo, ".gitignore"), "*.secret\n");
+    await writeFile(path.join(repo, "vendor/key.secret"), "private");
+    const prepared = await stageOneReferencedProject(repo, await resolveReferencedSourceIgnore(repo));
+    expect(await readdir(path.join(prepared.additionalSourceDirs["proj"]!, "vendor"))).toEqual(["index.ts"]);
   });
 
   it("never ships a Git-ignored secret in a referenced project's staged tree", async () => {
@@ -4367,6 +4382,60 @@ describe("sandbox git-bundle export transport", () => {
     await git(sourceRepoDir, ["worktree", "add", "-b", "work", localWorkspaceDir, "HEAD"]);
     return { localWorkspaceDir, remoteWorkspaceDir };
   }
+
+  it.each(["commit", "edit", "checkpoint"])("round-trips tracked vendor files through a sandbox %s", async (action) => {
+    const { localWorkspaceDir: host, remoteWorkspaceDir: remote } = await setupGitBackedWorkspace("paperclip-vendor-");
+    const checkpoint = action === "checkpoint";
+    const client = makeTransportClient(checkpoint, { syncOutOperations: [], readFilePaths: [] });
+    const vendor = "server/src/vendor/paperclip-runner";
+    const index = `${vendor}/index.ts`;
+    const added = `${vendor}/live/linux-process-start.ts`;
+    await mkdir(path.join(host, vendor), { recursive: true });
+    await mkdir(path.join(host, "build"));
+    await writeFile(path.join(host, index), "A\n");
+    await writeFile(path.join(host, "build/old"), "obsolete\n");
+    await git(host, ["add", "."]);
+    await git(host, ["commit", "-m", "A"]);
+    if (action === "edit") await writeFile(path.join(host, index), "host edit\n");
+
+    if (checkpoint) {
+      await writeFile(path.join(host, ".gitignore"), "out/\n");
+      await mkdir(path.join(host, "out"));
+      await writeFile(path.join(host, "out/cache"), "private");
+    }
+    const onWorkspaceCheckpoint = vi.fn().mockResolvedValue(undefined);
+    const prepared = await prepareSandboxManagedRuntime({
+      ...sandboxRuntimeInput(gitSpec(remote), "test-adapter", client, host),
+      workspaceCheckpoint: checkpoint, onWorkspaceCheckpoint,
+    });
+    expect(await readFile(path.join(remote, index), "utf8")).toBe(action === "edit" ? "host edit\n" : "A\n");
+    await writeFile(path.join(remote, index), "B\n");
+    if (action !== "edit") {
+      await mkdir(path.dirname(path.join(remote, added)));
+      await writeFile(path.join(remote, added), "new\n");
+      await git(remote, ["rm", "build/old"]);
+      if (checkpoint) await git(remote, ["add", ".gitignore"]);
+      await mkdir(path.join(remote, "out"));
+      await writeFile(path.join(remote, "out/first"), "first\n");
+      await git(remote, ["add", "-f", index, added, "out/first"]);
+      await git(remote, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "B"]);
+    }
+    const head = await git(remote, ["rev-parse", "HEAD"]);
+    await prepared.restoreWorkspace();
+
+    if (checkpoint) {
+      expect(onWorkspaceCheckpoint).toHaveBeenCalledWith(expect.objectContaining({ mode: "sparse" }));
+      expect(await readFile(path.join(host, "out/cache"), "utf8")).toBe("private");
+    }
+    expect(await git(host, ["rev-parse", "HEAD"])).toBe(head);
+    expect(await git(host, ["status", "--porcelain"])).toBe(action === "edit" ? `M ${index}` : "");
+    expect(await readFile(path.join(host, index), "utf8")).toBe("B\n");
+    if (action !== "edit") {
+      expect(await readFile(path.join(host, added), "utf8")).toBe("new\n");
+      expect(await readFile(path.join(host, "out/first"), "utf8")).toBe("first\n");
+      await expect(readFile(path.join(host, "build/old"))).rejects.toMatchObject({ code: "ENOENT" });
+    }
+  });
 
   // Advance the sandbox history by one commit that also adds a new file. The
   // caller runs the restore after this, so the export moves this new history.

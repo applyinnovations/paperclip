@@ -274,12 +274,17 @@ const support = await getEmbeddedPostgresTestSupport();
   });
 
   describe("Grafana provider choice (connection-provider:grafana question)", () => {
-    it("still asks for a provider when Grafana really is not reachable", async () => {
+    function expectGrafanaSetup(search: Awaited<ReturnType<ReturnType<typeof connectionIntentService>["search"]>>) {
+      expect(search.providerQuestion).toBeUndefined();
+      expect(search.results).toContainEqual(expect.objectContaining({ service: "grafana", source: "catalog", state: "available" }));
+    }
+
+    it("offers built-in setup when Grafana really is not reachable", async () => {
       for (const configured of [false, true]) {
         grafanaServer = configured;
         grafanaToken = false; // configured but the operator credential is broken: not usable
         const search = await connectionIntentService(db).search(claims, "Grafana");
-        expect(search.providerQuestion?.id).toBe("connection-provider:grafana");
+        expectGrafanaSetup(search);
       }
       expect((await createQuestion()).status).toBe("pending");
       expect(await suppressed()).toHaveLength(0);
@@ -300,7 +305,7 @@ const support = await getEmbeddedPostgresTestSupport();
     it("does not suppress the server for an agent it is not configured for", async () => {
       grafanaServer = true;
       await db.update(agents).set({ name: "Code Reviewer" }).where(eq(agents.id, agentId));
-      expect((await connectionIntentService(db).search(claims, "Grafana")).providerQuestion?.id).toBe("connection-provider:grafana");
+      expectGrafanaSetup(await connectionIntentService(db).search(claims, "Grafana"));
       expect((await createQuestion()).status).toBe("pending");
     });
 
@@ -323,7 +328,7 @@ const support = await getEmbeddedPostgresTestSupport();
       grafanaServer = false;
       const search = await connectionIntentService(db).search(claims, "Grafana");
       expect(search.instruction).not.toContain("declined");
-      expect(search.providerQuestion?.id).toBe("connection-provider:grafana");
+      expectGrafanaSetup(search);
     });
 
     // A native request_human_input question keeps its run waiting for the answer.

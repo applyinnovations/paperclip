@@ -368,7 +368,7 @@ cmd_pr_check() {
       rm -f "$pr_check_stamp_file"; log "pr-check FAILED at fork-guard"; return 1
     fi
     log "pr-check [2/5]: .xlab Python unit tests"
-    if ! run_with_native_git env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .xlab -p 'test_*.py'; then
+    if ! run_with_native_git env PYTHONDONTWRITEBYTECODE=1 python3 "$root/.xlab/run_xlab_tests.py"; then
       rm -f "$pr_check_stamp_file"; log "pr-check FAILED at .xlab Python unit tests"; return 1
     fi
     # Same pin gate as CI's test-affected check (APP-6685), without the

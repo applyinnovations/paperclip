@@ -164,6 +164,11 @@ import { logger } from "../middleware/logger.js";
 import { withoutServerProcessEnv } from "./remote-command-env.js";
 import { getSandboxTransferLimiter } from "./sandbox-transfer-limiter.js";
 import { resolvePluginSandboxSyncDefaultTimeoutMs } from "./plugin-sandbox-sync-deadline.js";
+import {
+  classifyEnvironmentAcquireFailureOutcome,
+  recordEnvironmentAcquireDuration,
+  resolveEnvironmentAcquireProvider,
+} from "./environment-acquire-metrics.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 
 // The constant error kind for the durable orphan-cleanup-write-failed log. The
@@ -4761,31 +4766,47 @@ export function environmentRuntimeService(
         persistedExecutionWorkspace: input.persistedExecutionWorkspace,
       });
       const driver = requireDriver(input.environment);
-      const lease = await driver.acquireRunLease({
-        companyId: input.companyId,
-        environment: input.environment,
-        configuredEnvironment: input.configuredEnvironment,
-        issueId: input.issueId,
-        agentId: input.agentId ?? null,
-        heartbeatRunId: input.heartbeatRunId,
-        executionWorkspaceId: leaseContext.executionWorkspaceId,
-        executionWorkspaceMode: leaseContext.executionWorkspaceMode,
-        executionWorkspaceSettings: input.executionWorkspaceSettings ?? null,
-        runnerTaskProjectIds: input.runnerTaskProjectIds,
-        runnerTaskResumeSessionId: input.runnerTaskResumeSessionId,
-        replacementWorkspaceCreation: input.replacementWorkspaceCreation,
-        purpose: input.purpose,
-        loginCommandKey: input.loginCommandKey,
-        adapterType: input.adapterType ?? null,
-        newRunHarness: input.newRunHarness,
-        ...(input.adapterConfig !== undefined ? { adapterConfig: input.adapterConfig } : {}),
-        resolveSnapshotIdentity: input.resolveSnapshotIdentity,
-        applyCustomImageTemplate: input.applyCustomImageTemplate ?? false,
-        requestedExpiresAt: input.requestedExpiresAt ?? null,
-        assertCompanyBinding: input.assertCompanyBinding,
-        ...(input.warmRunnerIdleTimeoutMs !== undefined ? { warmRunnerIdleTimeoutMs: input.warmRunnerIdleTimeoutMs } : {}),
-        ...(input.runnerReconnectGraceMs !== undefined ? { runnerReconnectGraceMs: input.runnerReconnectGraceMs } : {}),
-      });
+      const metricsProvider = resolveEnvironmentAcquireProvider(input.environment);
+      const startedAtNs = process.hrtime.bigint();
+      let lease: EnvironmentLease;
+      try {
+        lease = await driver.acquireRunLease({
+          companyId: input.companyId,
+          environment: input.environment,
+          configuredEnvironment: input.configuredEnvironment,
+          issueId: input.issueId,
+          agentId: input.agentId ?? null,
+          heartbeatRunId: input.heartbeatRunId,
+          executionWorkspaceId: leaseContext.executionWorkspaceId,
+          executionWorkspaceMode: leaseContext.executionWorkspaceMode,
+          executionWorkspaceSettings: input.executionWorkspaceSettings ?? null,
+          runnerTaskProjectIds: input.runnerTaskProjectIds,
+          runnerTaskResumeSessionId: input.runnerTaskResumeSessionId,
+          replacementWorkspaceCreation: input.replacementWorkspaceCreation,
+          purpose: input.purpose,
+          loginCommandKey: input.loginCommandKey,
+          adapterType: input.adapterType ?? null,
+          newRunHarness: input.newRunHarness,
+          ...(input.adapterConfig !== undefined ? { adapterConfig: input.adapterConfig } : {}),
+          resolveSnapshotIdentity: input.resolveSnapshotIdentity,
+          applyCustomImageTemplate: input.applyCustomImageTemplate ?? false,
+          requestedExpiresAt: input.requestedExpiresAt ?? null,
+          assertCompanyBinding: input.assertCompanyBinding,
+          ...(input.warmRunnerIdleTimeoutMs !== undefined ? { warmRunnerIdleTimeoutMs: input.warmRunnerIdleTimeoutMs } : {}),
+          ...(input.runnerReconnectGraceMs !== undefined ? { runnerReconnectGraceMs: input.runnerReconnectGraceMs } : {}),
+        });
+      } catch (error) {
+        const durationSeconds = Number(process.hrtime.bigint() - startedAtNs) / 1e9;
+        const outcome = classifyEnvironmentAcquireFailureOutcome(
+          error,
+          input.heartbeatRunId ? { id: input.heartbeatRunId, companyId: input.companyId } : undefined,
+        );
+        recordEnvironmentAcquireDuration(metricsProvider, outcome, durationSeconds);
+        throw error;
+      }
+
+      const durationSeconds = Number(process.hrtime.bigint() - startedAtNs) / 1e9;
+      recordEnvironmentAcquireDuration(metricsProvider, "succeeded", durationSeconds);
 
       return {
         environment: input.environment,

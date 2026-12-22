@@ -45,13 +45,22 @@ follow-up to offer it.
 1. Branch from `xlab` as `feat/<topic>` or `fix/<topic>`; keep one concern per
    branch.
 2. Open a PR into `xlab`. `.tekton/pull-request.yaml` runs `.xlab/ci.sh`
-   (`CI_TEST_SCOPE=changed`), which uses [ci_scope.py](ci_scope.py) to scope
-   PR work to what changed since the merge base with `xlab`: docs and
-   fork-meta-only PRs run `.xlab` unit tests and `ci-test-map.txt` validation
-   and fast-skip install/typecheck/build/vitest; code PRs run frozen install,
-   low-memory typecheck and emit-only build for the changed packages and their
-   transitive workspace dependents (skipping unchanged Rust builds), plus the
-   test files the PR adds or changes and the suites
+   (`CI_TEST_SCOPE=changed`) in the lean `path:./.xlab#js` shell unless a
+   changed path may need cargo (then the full shell; `ci.sh` re-enters it if
+   its plan says so after all). `ci.sh` uses [ci_scope.py](ci_scope.py) to
+   scope PR work to what changed since the merge base with `xlab`: the `.xlab`
+   unit tests run (in parallel, [run_xlab_tests.py](run_xlab_tests.py)) when
+   the PR touches `.xlab/`, `.tekton/` or a path they read; every PR validates
+   `ci-test-map.txt` and the pnpm pin; docs and fork-meta-only PRs then
+   fast-skip install/typecheck/build/vitest; code PRs run frozen install,
+   typecheck (two checkers on a `>= 16 GiB` cgroup) and emit-only build for
+   the changed packages and their transitive workspace dependents (skipping
+   unchanged Rust builds), plus the test files the PR adds or changes (server
+   files two at a time on a `>= 16 GiB` cgroup; ci.sh reads the tightest
+   `memory.max` on the way up from its own cgroup in `/proc/self/cgroup`,
+   since nix-v1's privileged run step sees the node's root at
+   `/sys/fs/cgroup`, and logs it as `::: memory: cgroup memory limit ...`)
+   and the suites
    [ci-test-map.txt](ci-test-map.txt) lists for high-fan-out sources (such as
    `authorization.ts`; a stale rule fails the check). The full suite takes
    hours on one pod, so
@@ -94,6 +103,8 @@ follow-up to offer it.
    - Branch: `fix/<topic>` ([#<n>](https://github.com/applyinnovations/paperclip/pull/<n>))
    - Upstream status: <Not yet offered | link to the upstream PR | Fork-only, never upstreamed>
    - Disposition: <drop-on-upstream | upstream-pr | decouple-plugin | keep-minimal>
+   - Review-by: YYYY-MM-DD
+   - Why-not-Layer-0: <Why this needs a new fork patch>
 
    <Why we carry it, as prose. Name related changes by their file, e.g.
    "Extends `per-company-github-apps.md`".>
@@ -162,10 +173,38 @@ Relative to the PR's merge base with `xlab`, it fails when the PR:
    whose value is `drop-on-upstream`, `upstream-pr`, `decouple-plugin` or
    `keep-minimal` (optionally in backticks, optionally followed by a
    rationale), and when it brings back the retired
-   `.xlab/PATCHES.md` (see the recipe below). Records the PR does not add or
-   edit are not checked, so a record from before the `Disposition:` line
-   needs one only when a PR next edits it. Patch files are read with
-   `git show` as data and never executed.
+   `.xlab/PATCHES.md` (see the recipe below). The unit suite checks every carried
+   record for a valid disposition. The guard reads files as data with
+   `git show` and never executes them.
+
+4. **Grows the patch inventory past the ceiling.** Outside upstream intakes,
+   the guard counts `.xlab/patches/*.md` at the merge base of `BASE` and
+   `HEAD` and compares that count with `HEAD`. This isolates the PR's
+   changes from additions and deletions that landed on the target branch
+   after the PR diverged. Growth above the target of 15 prints a warning. Growth
+   above the ceiling of 185 fails. An unchanged or smaller count always
+   passes this rule, even if the base already exceeds the ceiling. Extend
+   the existing logical record or retire a superseded `drop-on-upstream`
+   patch in the same PR. After each weekly reduction, lower
+   `PATCH_COUNT_CEILING` in `fork_guard.py` toward `PATCH_COUNT_TARGET`.
+   No shared counter needs updating.
+
+5. **Adds a record without a review date or justification.** When `HEAD`
+   carries more than 15 patches, each new record in the PR diff needs both
+   fields below exactly once, even when another record is removed. Upstream
+   intakes are exempt.
+
+   - `Review-by` must be a calendar date in `YYYY-MM-DD` format. The window
+     starts on the commit date of `HEAD` (`git show -s --format=%cs HEAD`)
+     and ends 30 days later for `drop-on-upstream` or 90 days later for
+     other dispositions. Both endpoints count.
+   - `Why-not-Layer-0` must explain why a plugin, `deployments`,
+     `xlab-containers`, configuration or an existing patch cannot cover
+     the change.
+
+   On edits both fields are optional. If supplied, use a single valid date
+   and a non-empty rationale. The date window only applies to new records
+   above target, so an overdue date does not block an edit.
 
 Run it locally before opening the PR (it fetches upstream's tags and `master`
 into `refs/fork-guard/`; `FORK_GUARD_NO_FETCH=1` skips that):
@@ -188,6 +227,17 @@ upstream reference that revision is based on. It never fails on content:
 
 ```sh
 python3 .xlab/fork_guard.py patches origin/xlab
+```
+
+Use `stats [REV] [--json] [--as-of YYYY-MM-DD]` to inspect the inventory
+at a revision (default `HEAD`) without fetching upstream. It reports the
+total, ceiling, target, disposition counts, sorted `drop-on-upstream` slugs,
+the count without a usable review date and overdue records. A review is
+overdue only if its date precedes today or the supplied date.
+
+```sh
+python3 .xlab/fork_guard.py stats
+python3 .xlab/fork_guard.py stats origin/xlab --json --as-of 2026-12-14
 ```
 
 Tests: `.xlab/test_fork_guard.py` (run with the other `.xlab` tests in every
@@ -354,8 +404,8 @@ steps push and open the PR. `lookup`, `push`, and `pull-request` run their
 scripts, and read the pin, from a separate read-only `trusted` checkout of
 `/.xlab/` at the run's revision. The `plan` step mounts neither credentials nor
 `trusted`, so nothing `plan` ran can change them. Their tests run in every
-pull request's checks:
-`python3 -m unittest discover -s .xlab -p 'test_*.py'`.
+pull request's checks that touches `.xlab/` or `.tekton/`, and in every
+nightly run: `python3 .xlab/run_xlab_tests.py`.
 
 The publish task pushes `master` and `intake/checkpoint-*` over SSH with
 `paperclip-intake-deploy-key` (tekton-buildkit), a write deploy key for this
@@ -438,8 +488,9 @@ Edit -> .xlab/dev.sh test <file> -> .xlab/dev.sh pr-check -> loop .xlab/dev.sh r
    The gate mirrors Tekton's PR checks:
    - runs `python3 -I .xlab/fork_guard.py check <base> HEAD` (and warns if the
      working tree is dirty);
-   - runs `.xlab` Python unit tests
-     (`python3 -m unittest discover -s .xlab -p 'test_*.py'`);
+   - runs `.xlab` Python unit tests, one module per process, up to
+     `XLAB_TESTS_WORKERS` (default `min(4, CPUs)`) at a time
+     (`python3 .xlab/run_xlab_tests.py`);
    - selects the exact affected test files via `git diff`,
      `.xlab/ci_test_map.py`, working-tree `*.test.*` files, and
      `.xlab/ci_scope.py plan`;

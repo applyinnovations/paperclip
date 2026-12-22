@@ -584,18 +584,110 @@ describe("the controller consumer with provider-started turn sequences", () => {
     }
   });
 
-  it.each([false, true])("ends a resumed wait at once through the no-result path when its limit passed before the restart (without interrupt: %s)", async (withoutInterrupt) => {
+  const freshTurn = () => [
+    event("turn-fresh", "turn.started", { status: "inProgress" }),
+    event("turn-fresh", "item.completed", usage),
+    event("turn-fresh", "run.result.proposed", result as unknown as Record<string, unknown>),
+    event("turn-fresh", "turn.completed", { status: "completed", error: null }),
+  ];
+  const waitEndedContinuations = (startTurn: ReturnType<typeof harness>["startTurn"]) =>
+    startTurn.mock.calls.filter(([value]) => value.message.text.includes("Paperclip has ended that wait"));
+  const waitEnded = (cause?: string) => event("turn-1", "item.completed", { kind: "interrupt_acknowledgement",
+    status: "provider_turn_wait_ended", ...(cause ? { cause } : {}) });
+  const endsWait = (value: PrpEvent) => value.payload.status === "provider_turn_wait_ended";
+
+  // A wait whose limit already passed cannot produce the provider's own turn
+  // any more. Resuming it would only end it again at once and spend the retry
+  // on the same missing result, so recovery starts a real turn instead.
+  it.each([false, true])("starts a real continuation turn instead of resuming a wait whose limit passed before the restart (without interrupt: %s)", async (withoutInterrupt) => {
+    const turn = freshTurn();
     const outcome = await run({
       stream: [], restart: { recovery: afterTerminalRecovery() }, turnTimeoutMs: 10_000, withoutInterrupt,
       providerTurnWait: { startedAtMs: Date.now() - 700_000 },
+      after: async (control) => {
+        await waitFor(() => control.startTurn.mock.calls.length === 1);
+        control.push(...turn);
+      },
+    });
+    expect(outcome.startTurn).toHaveBeenCalledOnce();
+    expect(waitEndedContinuations(outcome.startTurn)).toHaveLength(1);
+    expect(outcome.startTurn.mock.calls[0]![0]).toMatchObject({ continuation: true });
+    expect(dispositionRequests(outcome.startTurn)).toBe(0);
+    expect(outcome.interrupt).not.toHaveBeenCalled();
+    expect(outcome.resolveMissingResult).not.toHaveBeenCalled();
+    expect(outcome.outcome).toBe("finalized");
+    expect(outcome.returned).toMatchObject({ result, turnId: "turn-fresh" });
+    expect(appendedOf(outcome.appended, turn)).toEqual(ids(turn));
+  });
+
+  // The two production sequences: attempt 1's turn completes awaiting the
+  // provider's own next turn, the wait ends (at its limit, or because the
+  // Runner ended the run before suspending), and attempt 1 has no result.
+  // Older releases persisted the awaiting flag. Simulate that checkpoint with the same replay.
+  it.each([
+    { cause: "cap" as const, capMs: 100 },
+    { cause: "run_terminal" as const, capMs: 60_000 },
+  ])("after the wait ends by $cause, the retry starts one real turn instead of a passive wait and settles its result", async ({ cause, capMs }) => {
+    const waitStartedAtMs = Date.now();
+    const first = await run({
+      stream: turnOne(true), providerTurnWait: { capMs },
+      ...(cause === "run_terminal" ? {
+        after: async (control: ReturnType<typeof harness>, appended: PrpEvent[]) => {
+          await waitFor(() => appended.some(value => value.payload.awaitingProviderTurn === true));
+          control.push(waitEnded("run_terminal"));
+        },
+      } : {}),
+    });
+    expect(first.outcome).toContain("native_finalization_missing");
+    expect(first.interrupt).toHaveBeenCalledTimes(cause === "cap" ? 1 : 0);
+    expect(first.appended.filter(endsWait)).toHaveLength(1);
+    expect(first.checkpoints.at(-1)).toMatchObject({ activeTurnId: null });
+    expect(first.checkpoints.at(-1)?.awaitingProviderTurn).toBeUndefined();
+
+    const turn = freshTurn();
+    const second = await run({
+      stream: [], turnTimeoutMs: 10_000,
+      restart: { recovery: { ...afterTerminalRecovery(), replay: first.appended } },
+      // The control plane anchors the wait at attempt 1's awaiting terminal.
+      // A run terminal can end the wait well inside its limit.
+      providerTurnWait: { capMs, startedAtMs: waitStartedAtMs },
+      after: async (control) => {
+        await waitFor(() => control.startTurn.mock.calls.length === 1);
+        control.push(...turn);
+      },
+    });
+    // No passive wait: nothing is interrupted and no second missing result.
+    expect(second.interrupt).not.toHaveBeenCalled();
+    expect(second.appended.filter(endsWait)).toEqual([]);
+    expect(second.resolveMissingResult).not.toHaveBeenCalled();
+    expect(second.startTurn).toHaveBeenCalledOnce();
+    expect(waitEndedContinuations(second.startTurn)).toHaveLength(1);
+    expect(dispositionRequests(second.startTurn)).toBe(0);
+    const prompt = JSON.parse(second.startTurn.mock.calls[0]![0].message.text) as { schema: string; events: string };
+    expect(prompt.schema).toBe("paperclip.native-continuation.v1");
+    expect(prompt.events).toContain("background processes started in earlier turns may no longer be running");
+    expect(prompt.events).toContain("Do not wait passively");
+    expect(prompt.events).toContain("paperclip_finish or paperclip_block");
+    expect(second.outcome).toBe("finalized");
+    expect(second.completeRun).toHaveBeenCalledOnce();
+    expect(second.returned).toMatchObject({ result, turnId: "turn-fresh" });
+    expect(second.elapsedMs).toBeLessThan(2_000);
+  });
+
+  it("still resumes a live wait when the only ended wait in replay precedes the awaited terminal", async () => {
+    const turn = providerTurn("provider-1", { result: true });
+    const outcome = await run({
+      stream: [], turnTimeoutMs: 10_000,
+      restart: { recovery: afterTerminalRecovery({ replay: [waitEnded(), ...turnOne(true)] }) },
+      providerTurnWait: { startedAtMs: Date.now() - 1_000 },
+      after: async (control) => {
+        await new Promise(resolve => setTimeout(resolve, 200));
+        control.push(...turn);
+      },
     });
     expect(outcome.startTurn).not.toHaveBeenCalled();
-    expect(outcome.outcome).toContain("native_finalization_missing");
-    expect(outcome.interrupt).toHaveBeenCalledTimes(withoutInterrupt ? 0 : 1);
-    expect(outcome.resolveMissingResult).toHaveBeenCalledOnce();
-    expect(outcome.resolveMissingResult).toHaveBeenCalledWith(expect.objectContaining({ turnId: "turn-1",
-      terminalEvent: expect.objectContaining({ payload: expect.objectContaining({ awaitingProviderTurn: true }) }) }));
-    expect(outcome.elapsedMs).toBeLessThan(1_000);
+    expect(outcome.outcome).toBe("finalized");
+    expect(outcome.returned).toMatchObject({ result, turnId: "provider-1" });
   });
 
   it.each([
@@ -735,7 +827,7 @@ describe("the controller consumer with provider-started turn sequences", () => {
     expect(second.returned).toMatchObject({ result, turnId: "turn-fresh" });
   });
 
-  it("submits the disposition-only recovery turn when an older checkpoint kept awaitingProviderTurn after provider_turn_wait_ended was replayed", async () => {
+  it("starts a continuation when an older checkpoint kept awaitingProviderTurn after provider_turn_wait_ended was replayed", async () => {
     const endedReplay = [
       ...turnOne(true),
       event("turn-1", "item.completed", { kind: "interrupt_acknowledgement", status: "provider_turn_wait_ended" }),
@@ -750,14 +842,15 @@ describe("the controller consumer with provider-started turn sequences", () => {
       stream: [],
       restart: { recovery },
       turnTimeoutMs: 10_000,
-      providerTurnWait: { startedAtMs: Date.now() - 700_000 },
+      providerTurnWait: { startedAtMs: Date.now() - 1_000 },
       after: async (control) => {
         await waitFor(() => control.startTurn.mock.calls.length === 1);
         control.push(...fresh);
       },
     });
     expect(outcome.startTurn).toHaveBeenCalledOnce();
-    expect(dispositionRequests(outcome.startTurn)).toBe(1);
+    expect(dispositionRequests(outcome.startTurn)).toBe(0);
+    expect(waitEndedContinuations(outcome.startTurn)).toHaveLength(1);
     expect(outcome.interrupt).not.toHaveBeenCalled();
     expect(outcome.outcome).toBe("finalized");
     expect(outcome.returned).toMatchObject({ result, turnId: "turn-fresh" });

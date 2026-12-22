@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
   approvals,
   createDb,
@@ -385,29 +385,39 @@ describeAttentionEmbeddedPostgres("attention service: failed runs", () => {
     const events: Array<Record<string, unknown>> = [], now = Date.now();
     const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
     installDatabaseResponseCapture(db, { heartbeatRuns }, capture);
+    const statements = vi.spyOn(db.$client, "unsafe");
     try {
       const feed = await attentionService(db).list(companyId, {
         includeDismissed: true, all: true, allowUnscopedAll: true,
       });
       expect(feed.items.filter((item) => item.sourceKind === "failed_run").map((item) => item.subject.id).sort())
         .toEqual([...keptIds].sort());
-    } finally { capture.flush(); }
+      // Count the unkeyed lateral probe independently from the feed's other reads.
+      const probes = statements.mock.calls.filter(([query]) => query.includes("probe(agent_id, oldest_created_at)"));
+      expect(probes).toHaveLength(1);
+      expect(probes[0]![1]?.[0]).toHaveLength(2);
+    } finally {
+      statements.mockRestore();
+      capture.flush();
+    }
     const reads = events.filter(event => event.event === "paperclip.test_db_response_capture.entry.v1"
       && event.table === "heartbeat_runs" && (event.operation === "select" || event.operation === "execute"));
     expect(reads.reduce((sum, event) => sum + Number(event.calls), 0)).toBeGreaterThan(0);
-    expect(reads.reduce((sum, event) => sum + Number(event.calls), 0)).toBeLessThan(4);
+    expect(reads.reduce((sum, event) => sum + Number(event.calls), 0)).toBeLessThanOrEqual(4);
   }, 180_000);
 
   it("checks more failed runs for a newer run than one statement can bind", async () => {
     const { companyId, workerId, reviewerId } = await seedCompany("ATQ");
     const issueId = await insertIssue({ companyId, identifier: "ATQ-1", title: "Keyed retained failures", status: "in_progress" });
+    // A success supersedes failures from every agent on its issue (APP-2069).
+    const retainedIssueId = await insertIssue({ companyId, identifier: "ATQ-2", title: "No successful handoff", status: "in_progress" });
     const failedAt = new Date("2026-07-09T12:00:00.000Z");
     const laterAt = new Date("2026-07-09T12:01:00.000Z");
     const hiddenIds = Array.from({ length: 16_390 }, () => randomUUID());
     const keptIds = Array.from({ length: 10 }, () => randomUUID());
     const failure = (id: string, agentId: string) => ({
       id, companyId, agentId, invocationSource: "automation", status: "failed", error: "adapter failed",
-      contextSnapshot: { issueId }, createdAt: failedAt, updatedAt: failedAt, finishedAt: failedAt,
+      contextSnapshot: { issueId: agentId === reviewerId ? retainedIssueId : issueId }, createdAt: failedAt, updatedAt: failedAt, finishedAt: failedAt,
     });
     const failures = hiddenIds.map((id) => failure(id, workerId));
     keptIds.forEach((id, index) => failures.splice(index * 1_700, 0, failure(id, reviewerId)));
@@ -468,7 +478,9 @@ describeAttentionEmbeddedPostgres("attention service: failed runs", () => {
     const chainMidAt = new Date("2026-07-09T13:00:01.000Z");
     const chainNewAt = new Date("2026-07-09T13:00:02.000Z");
 
-    // Same-millisecond tie on (reviewerId, issueC): +400us failed vs +600us succeeded -> NOT newer.
+    // Keep the tie separate so its success does not supersede the issueC chain.
+    const tieIssue = await insertIssue({ companyId, identifier: "ATD-5", title: "Timestamp tie", status: "in_progress" });
+    // Same-millisecond tie on (reviewerId, tieIssue): +400us failed vs +600us succeeded -> NOT newer.
     const tieFailedId = randomUUID();
     const tieLaterUsId = randomUUID();
     const tieAt = new Date("2026-07-09T13:05:00.000Z");
@@ -496,8 +508,8 @@ describeAttentionEmbeddedPostgres("attention service: failed runs", () => {
       run(chainOldId, workerId, "failed", { issueId: issueC }, chainOldAt),
       run(chainMidId, workerId, "failed", { issueId: issueC }, chainMidAt),
       run(chainNewId, workerId, "failed", { issueId: issueC }, chainNewAt),
-      run(tieFailedId, reviewerId, "failed", { issueId: issueC }, tieAt),
-      run(tieLaterUsId, reviewerId, "succeeded", { issueId: issueC }, tieAt),
+      run(tieFailedId, reviewerId, "failed", { issueId: tieIssue }, tieAt),
+      run(tieLaterUsId, reviewerId, "succeeded", { issueId: tieIssue }, tieAt),
       run(plus1msFailedId, reviewerId, "failed", { taskId: issueB }, plus1msAt),
       run(plus1msLaterId, reviewerId, "succeeded", { issueId: null, taskId: issueB }, new Date(plus1msAt.getTime() + 1)),
       run(emptyGuardFailedId, workerId, "failed", { taskId: issueB }, emptyGuardAt),
@@ -518,7 +530,7 @@ describeAttentionEmbeddedPostgres("attention service: failed runs", () => {
       { id: chainOldId, agentId: workerId, issueId: issueC, createdAt: chainOldAt },
       { id: chainMidId, agentId: workerId, issueId: issueC, createdAt: chainMidAt },
       { id: chainNewId, agentId: workerId, issueId: issueC, createdAt: chainNewAt },
-      { id: tieFailedId, agentId: reviewerId, issueId: issueC, createdAt: tieAt },
+      { id: tieFailedId, agentId: reviewerId, issueId: tieIssue, createdAt: tieAt },
       { id: plus1msFailedId, agentId: reviewerId, issueId: issueB, createdAt: plus1msAt },
       { id: emptyGuardFailedId, agentId: workerId, issueId: issueB, createdAt: emptyGuardAt },
     ];

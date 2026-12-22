@@ -34,6 +34,8 @@ import { hasPendingAgentExecutionStage, isActiveAgentReviewStage, REVIEW_STAGE_R
 import { PERMANENT_FAILURE_CODES, RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
 import { PROVIDER_ARTIFACT_WAIT_KEY, PROVIDER_ARTIFACT_WAIT_RETRY_REASON } from "./provider-artifact-wait.js";
+import { blockIssueForRepeatedRecoveryFailure, readConsecutiveDeterministicRecoveryFailure }
+  from "./recovery/deterministic-recovery-loop-breaker.js";
 import {
   FRESH_CONTINUATION_SCHEMA,
   consecutiveFreshContinuationCount,
@@ -160,6 +162,7 @@ export type FreshContinuationResult =
   | { kind: "successor_exists" }
   | { kind: "dependency_wait" }
   | { kind: "person_owned"; reason: string }
+  | { kind: "repeated_failure_blocked"; recoveryActionId: string | null; errorCode: string; count: number; runIds: string[] }
   | { kind: "backoff"; retryAt: Date }
   | { kind: "exact_recovery_pending"; reason: string; retryAt: Date; progressAt?: number; savedWorkSignature?: string }
   | { kind: "not_applicable"; reason: string };
@@ -734,6 +737,15 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     if (readiness.get(issue.id)?.isDependencyReady === false) return { kind: "dependency_wait" };
   }
 
+  if (!input.explicitWake) {
+    const repeated = await readConsecutiveDeterministicRecoveryFailure(tx, { companyId, issueId: issue.id });
+    if (repeated.tripped) {
+      const blocked = await blockIssueForRepeatedRecoveryFailure(tx, { companyId, issueId: issue.id, streak: repeated, now });
+      return { kind: "repeated_failure_blocked", recoveryActionId: blocked.recoveryActionId,
+        errorCode: repeated.errorCode, count: repeated.count, runIds: repeated.runIds };
+    }
+  }
+
   // (c) Bounded per task: hard consecutive non-progressing cap across hours and
   // cadences, plus the restart lane's rolling hourly cap with backoff.
   const consecutive = await consecutiveFreshContinuationCount(tx, companyId, issue.id, FRESH_CONTINUATION_MAX_CONSECUTIVE);
@@ -1085,7 +1097,8 @@ export async function continueHeldExecutions(db: Db, now = new Date(), limit = B
       const result = await db.transaction(async tx => {
         const decided = await continueFreshInTransaction(tx as unknown as Db, { companyId: candidate.companyId, runId: candidate.runId,
           trigger: "held_recovery", now });
-        await recordFreshContinuationCheck(tx as unknown as Db, { companyId: candidate.companyId, actionId: candidate.id }, decided, now);
+        if (decided.kind !== "repeated_failure_blocked")
+          await recordFreshContinuationCheck(tx as unknown as Db, { companyId: candidate.companyId, actionId: candidate.id }, decided, now);
         return decided;
       });
       if (result.kind === "continued") continued += 1;

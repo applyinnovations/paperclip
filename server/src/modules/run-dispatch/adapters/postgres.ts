@@ -50,6 +50,7 @@ import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-
 import { isVerifiedDependencyInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { agentBlockingQuestionState } from "../../../services/blocked-question-answer.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
+import { verifyTerminalBlockerManagerWake } from "../../../services/attention-source-eligibility.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
 import { connectionContinuationPendingResponse } from "../../../services/satisfied-connection-intents.js";
@@ -133,6 +134,7 @@ type LoadStalenessFactsInput = {
   issueId: string;
   contextSnapshot: Record<string, unknown>;
   scheduledRetryReason: string | null;
+  wakeupRequestId?: string | null;
   runCreatedAt?: Date | null;
 };
 type CancelSuppressedRetryInput = {
@@ -478,6 +480,7 @@ export function createPostgresRunDispatchAdapter(
         companyId: issues.companyId,
         projectId: issues.projectId,
         status: issues.status,
+        statusVersion: issues.statusVersion,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
         responsibleUserId: issues.responsibleUserId,
@@ -507,6 +510,16 @@ export function createPostgresRunDispatchAdapter(
     facts.issueAssigneeAgentId = issue.assigneeAgentId;
     facts.issueExecutionRunId = issue.executionRunId;
     facts.issueCheckoutRunId = issue.checkoutRunId;
+    const managerWakeGate = await verifyTerminalBlockerManagerWake(dbOrTx, {
+      companyId: input.companyId,
+      issueId,
+      agentId: input.agentId,
+      runId: input.runId,
+      wakeupRequestId: input.wakeupRequestId,
+      contextSnapshot: input.contextSnapshot,
+      currentIssue: issue,
+    });
+    facts.terminalBlockerManagerWake = managerWakeGate === "not_applicable" ? null : managerWakeGate;
     if (input.conversationContinuation || retryReason === "interrupted_preparation") {
       facts.pendingResponse = await connectionContinuationPendingResponse(dbOrTx as unknown as Db,
         issue, input.responsibleUserId, input.runId);
@@ -723,6 +736,7 @@ export function createPostgresRunDispatchAdapter(
       assigneeUserId: string | null;
       responsibleUserId: string | null;
       status: string;
+      statusVersion: number;
       assigneeAgentId: string | null;
       executionRunId: string | null;
       checkoutRunId: string | null;
@@ -747,6 +761,7 @@ export function createPostgresRunDispatchAdapter(
                 assigneeUserId: issues.assigneeUserId,
                 responsibleUserId: issues.responsibleUserId,
                 status: issues.status,
+                statusVersion: issues.statusVersion,
                 assigneeAgentId: issues.assigneeAgentId,
                 executionRunId: issues.executionRunId,
                 checkoutRunId: issues.checkoutRunId,
@@ -813,6 +828,17 @@ export function createPostgresRunDispatchAdapter(
             .limit(1)
             .then((rows) => Boolean(rows[0]))
         : false;
+    const managerWakeVerification = issue
+      ? await verifyTerminalBlockerManagerWake(dbOrTx, {
+          companyId: input.companyId,
+          issueId: issue.id,
+          agentId: input.agentId,
+          runId: input.runId,
+          wakeupRequestId: input.wakeupRequestId,
+          contextSnapshot: context,
+          currentIssue: issue,
+        })
+      : "not_applicable";
 
     const retryReasonKind = classifyRetryReasonKind(retryReason);
     // Dependency edges can change after scheduled promotion without changing
@@ -873,6 +899,7 @@ export function createPostgresRunDispatchAdapter(
         || context.source === "connection_tools.refreshed",
       isInteractionWake,
       isAuthorizedSourceScopedRecovery,
+      terminalBlockerManagerWake: managerWakeVerification === "not_applicable" ? null : managerWakeVerification,
       isNonAssigneeWorkspaceBusyRetry: isNonAssigneeWorkspaceBusyRetry(retryReason, context),
       resumeIntent,
       wakeCommentIdPresent: Boolean(wakeCommentId),
@@ -1437,6 +1464,7 @@ export function createPostgresRunDispatchAdapter(
     assigneeUserId: string | null;
     responsibleUserId: string | null;
     status: string;
+    statusVersion: number;
     assigneeAgentId: string | null;
     executionRunId: string | null;
     checkoutRunId: string | null;
@@ -1487,6 +1515,7 @@ export function createPostgresRunDispatchAdapter(
           issueId,
           contextSnapshot,
           scheduledRetryReason: run.scheduledRetryReason,
+          wakeupRequestId: run.wakeupRequestId,
           runCreatedAt: run.createdAt,
         },
         now,
@@ -1610,6 +1639,7 @@ export function createPostgresRunDispatchAdapter(
                   assigneeUserId: issues.assigneeUserId,
                   responsibleUserId: issues.responsibleUserId,
                   status: issues.status,
+                  statusVersion: issues.statusVersion,
                   assigneeAgentId: issues.assigneeAgentId,
                   executionRunId: issues.executionRunId,
                   checkoutRunId: issues.checkoutRunId,
@@ -1714,7 +1744,7 @@ export function createPostgresRunDispatchAdapter(
         return { dispatched: false as const, cancellation: { outcome: "lost_race" as const } };
       }
       if (!stopRecovery && input.enforceContinuationOwnership !== false) {
-        const { issueId, decision: initialDecision } = await decideCurrentRunStaleness(
+        const { issueId, facts, decision: initialDecision } = await decideCurrentRunStaleness(
           tx,
           run,
           input.now,
@@ -1728,7 +1758,8 @@ export function createPostgresRunDispatchAdapter(
                 .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
                 .then((rows) => rows[0] ?? null)
                 .then((issue) =>
-                  issue?.executionRunId === run.id
+                  issue?.executionRunId === run.id ||
+                  (facts?.terminalBlockerManagerWake === "authorized" && issue?.executionRunId == null)
                     ? initialDecision
                     : {
                         stale: true as const,
@@ -1832,9 +1863,11 @@ export function createPostgresRunDispatchAdapter(
           const facts = await loadStalenessFacts({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
             responsibleUserId: run.responsibleUserId,
             conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
-            issueId, contextSnapshot, scheduledRetryReason: run.scheduledRetryReason, runCreatedAt: run.createdAt }, input.now, tx);
+            issueId, contextSnapshot, scheduledRetryReason: run.scheduledRetryReason, wakeupRequestId: run.wakeupRequestId,
+            runCreatedAt: run.createdAt }, input.now, tx);
           const semantic = decideQueuedRunStaleness(facts, input.now);
-          const decision = semantic.stale || facts.issueExecutionRunId === run.id ? semantic : {
+          const decision = semantic.stale || facts.issueExecutionRunId === run.id ||
+            (facts.terminalBlockerManagerWake === "authorized" && facts.issueExecutionRunId == null) ? semantic : {
             stale: true as const, errorCode: "issue_execution_lock_changed" as const,
             reason: "Cancelled because continuation no longer owns the issue execution lock before adapter dispatch",
             details: { issueId, expectedExecutionRunId: run.id, currentExecutionRunId: facts.issueExecutionRunId },

@@ -3836,6 +3836,45 @@ export function issueThreadInteractionService(
           (!payload.agentSetup || candidate.sourceRunId === input.sourceRunId)
           && connectionIntentPayloadSchema.parse(candidate.payload).serviceSlug === payload.serviceSlug && connectionIntentPayloadSchema.parse(candidate.payload).purpose === payload.purpose && sameSavedSetup(connectionIntentPayloadSchema.parse(candidate.payload)) && isDeepStrictEqual(connectionIntentPayloadSchema.parse(candidate.payload).accessRequest, payload.accessRequest));
         if (reusable) {
+          if (payload.purpose === "ai" && !payload.agentSetup && reusable.sourceRunId !== input.sourceRunId) {
+            const [sourceRun] = await tx
+              .select({ context: heartbeatRuns.contextSnapshot, createdAt: heartbeatRuns.createdAt })
+              .from(heartbeatRuns)
+              .where(and(eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.companyId, issue.companyId)));
+            if (!sourceRun) throw unprocessable("Interaction source run is unavailable");
+            const [previousSourceRun] = reusable.sourceRunId
+              ? await tx
+                  .select({ createdAt: heartbeatRuns.createdAt })
+                  .from(heartbeatRuns)
+                  .where(and(eq(heartbeatRuns.id, reusable.sourceRunId), eq(heartbeatRuns.companyId, issue.companyId)))
+              : [];
+            if (!previousSourceRun || sourceRun.createdAt.getTime() >= previousSourceRun.createdAt.getTime()) {
+              const originCommentIds = await currentContinuationOrigins(
+                tx as unknown as Db,
+                issue.companyId,
+                issue.id,
+                sourceRun.context,
+              );
+              const [updatedReusable] = await tx
+                .update(issueThreadInteractions)
+                .set({
+                  sourceRunId: input.sourceRunId,
+                  sourceIdentityContextId: input.sourceIdentityContextId ?? reusable.sourceIdentityContextId,
+                  originCommentIds,
+                  updatedAt: now(),
+                })
+                .where(and(
+                  eq(issueThreadInteractions.id, reusable.id),
+                  eq(issueThreadInteractions.companyId, issue.companyId),
+                  eq(issueThreadInteractions.status, "pending"),
+                ))
+                .returning();
+              if (updatedReusable) {
+                await enqueueIssueInteractionChatPublications(tx as unknown as Db, hydrateInteraction(updatedReusable));
+                return updatedReusable;
+              }
+            }
+          }
           await enqueueIssueInteractionChatPublications(tx as unknown as Db, hydrateInteraction(reusable));
           return reusable;
         }

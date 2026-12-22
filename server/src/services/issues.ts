@@ -55,7 +55,7 @@ import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
-import { agentOwnedIssueForUserCondition, automaticReadRecoveryCleanupCondition, commentMentionsUserCondition, directHumanCommentCondition, humanAuthoredCommentCondition, humanCreatedIssueCondition, inboxActiveForUserCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
+import { ISSUE_USER_HANDOFF_ACTION, agentOwnedIssueForUserCondition, automaticReadRecoveryCleanupCondition, commentMentionsUserCondition, directHumanCommentCondition, handoffAssignedByOtherAfterCondition, handoffAssignedByOtherCondition, humanAuthoredCommentCondition, humanCreatedIssueCondition, inboxActiveForUserCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition, type IssueHandoffFacts } from "./issue-participation.js";
 import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS, inboxArchiveReactivatedCondition } from "./issue-participation-candidates.js";
 import { selectIssueListCandidatePage } from "./issue-list-candidates.js";
 import {
@@ -2152,6 +2152,8 @@ type IssueUserCommentStats = {
   myLastCommentAt: Date | null;
   myLastReadAt: Date | null;
   lastExternalCommentAt: Date | null;
+  assigneeUserAssignedAt: Date | null;
+  assigneeUserAssignedByUserId: string | null;
 };
 type IssueReadStat = {
   issueId: string;
@@ -2193,6 +2195,7 @@ type IssueUserContextInput = {
   originKind?: string | null;
   createdByUserId: string | null;
   assigneeUserId: string | null;
+  status?: string;
   createdAt: Date | string;
   updatedAt: Date | string;
 };
@@ -3692,9 +3695,29 @@ function myLastTouchAtExpr(companyId: string, userId: string, facts?: UnreadComm
       COALESCE(${myLastCommentAt}, to_timestamp(0)),
       COALESCE(${myLastReadAt}, to_timestamp(0)),
       COALESCE(CASE WHEN ${issues.createdByUserId} = ${userId} AND ${humanCreatedIssueCondition()} THEN ${issues.createdAt} ELSE NULL END, to_timestamp(0)),
-      COALESCE(CASE WHEN ${issues.assigneeUserId} = ${userId} THEN ${issues.createdAt} ELSE NULL END, to_timestamp(0))
+      COALESCE(CASE WHEN ${issues.assigneeUserId} = ${userId} AND NOT ${handoffAssignedByOtherCondition(companyId, userId, facts)} THEN ${issues.createdAt} ELSE NULL END, to_timestamp(0))
     )
   `;
+}
+
+/**
+ * A handoff to this user on an open issue that they have not read, commented
+ * on or archived from their inbox since (APP-3845). The TS twin is in
+ * `deriveIssueUserContext`. A handoff newer than the archive resurfaces the
+ * issue through `inboxVisibleForUserCondition`.
+ */
+function unreadHandoffForUserCondition(
+  companyId: string,
+  userId: string,
+  myLastReadOrCommentAt: SQL,
+  facts?: UnreadCommentFacts,
+  options?: { alreadyInboxVisible?: boolean },
+) {
+  return sql<boolean>`(
+    ${issues.status} NOT IN ('done', 'cancelled')
+    AND ${handoffAssignedByOtherAfterCondition(companyId, userId, myLastReadOrCommentAt, facts)}
+    ${options?.alreadyInboxVisible ? sql`` : sql`AND ${inboxVisibleForUserCondition(companyId, userId)}`}
+  )`;
 }
 
 function issueLatestCommentAtExpr(companyId: string) {
@@ -3742,14 +3765,19 @@ function issueCanonicalLastActivityAtExpr(
   `;
 }
 
-type UnreadCommentFacts = { lastCommentAt: SQL; lastReadAt: SQL; lastExternalCommentAt: SQL };
+type UnreadCommentFacts = {
+  lastCommentAt: SQL;
+  lastReadAt: SQL;
+  lastExternalCommentAt: SQL;
+  handoff?: IssueHandoffFacts;
+};
 
 /** Batch callers can supply the same facts once; the unread rules stay here. */
 export function unreadForUserCondition(
   companyId: string,
   userId: string,
   facts?: UnreadCommentFacts,
-  options?: { scopedIssueIds?: readonly string[]; alreadyTouched?: boolean },
+  options?: { scopedIssueIds?: readonly string[]; alreadyTouched?: boolean; alreadyInboxVisible?: boolean },
 ) {
   const touchedCondition = options?.alreadyTouched
     ? null
@@ -3785,7 +3813,8 @@ export function unreadForUserCondition(
   // count and the sidebar's unreadIssueIds, so the badge and lists agree.
   const unreadActivityCondition = sql<boolean>`(
       ${inboxActiveForUserCondition(companyId, userId)}
-      AND (${facts
+      AND (${unreadHandoffForUserCondition(companyId, userId, myLastRequestReadAt, facts, options)}
+      OR ${facts
         // Facts give the newest external comment; on agent-owned issues the
         // routine-agent-comment filter still needs the comment rows.
         ? sql`(${facts.lastExternalCommentAt} > ${myLastTouchAt}
@@ -3858,6 +3887,10 @@ export function inboxVisibleForUserCondition(companyId: string, userId: string) 
           status: sql`${issues.status}`,
           completedAt: sql`${issues.completedAt}`,
           archivedAt: sql`${issueInboxArchives.archivedAt}`,
+          assigneeUserId: sql`${issues.assigneeUserId}`,
+          createdAt: sql`${issues.createdAt}`,
+          createdByUserId: sql`${issues.createdByUserId}`,
+          createdByAgentId: sql`${issues.createdByAgentId}`,
         })}
     )
   )`;
@@ -3929,6 +3962,54 @@ function maxValidDate(
   return latest;
 }
 
+/**
+ * Single writer for `issue.user_handoff` (APP-3889 / APP-4168 option B).
+ * Writes atomically inside the `issueService.create` / `update` transaction
+ * only when `assigneeUserId` changes to a different non-null human. Clearing
+ * the assignee or reassigning the same user writes nothing.
+ */
+async function recordIssueUserHandoff(
+  tx: Pick<Db, "insert">,
+  params: {
+    companyId: string;
+    issueId: string;
+    nextAssigneeUserId: string | null | undefined;
+    previousAssigneeUserId: string | null;
+    actorAgentId: string | null | undefined;
+    actorUserId: string | null | undefined;
+    actorRunId?: string | null | undefined;
+  },
+) {
+  const {
+    companyId,
+    issueId,
+    nextAssigneeUserId,
+    previousAssigneeUserId,
+    actorAgentId,
+    actorUserId,
+    actorRunId,
+  } = params;
+  if (!nextAssigneeUserId || nextAssigneeUserId === previousAssigneeUserId) return;
+  const assignedByUserId = actorAgentId ? null : (actorUserId ?? null);
+  const actorType = actorAgentId ? "agent" : assignedByUserId ? "user" : "system";
+  const actorId = actorAgentId ?? assignedByUserId ?? "system";
+  await tx.insert(activityLog).values({
+    companyId,
+    actorType,
+    actorId,
+    action: ISSUE_USER_HANDOFF_ACTION,
+    entityType: "issue",
+    entityId: issueId,
+    agentId: actorAgentId ?? null,
+    runId: actorRunId ?? null,
+    details: {
+      assigneeUserId: nextAssigneeUserId,
+      assignedByUserId,
+    },
+    createdAt: new Date(),
+  });
+}
+
 export function deriveIssueUserContext(
   issue: IssueUserContextInput,
   userId: string,
@@ -3938,6 +4019,12 @@ export function deriveIssueUserContext(
         myLastCommentAt: Date | string | null;
         myLastReadAt: Date | string | null;
         lastExternalCommentAt: Date | string | null;
+        /** Effective timestamp of the current human assignment, from the row loader. */
+        assigneeUserAssignedAt?: Date | string | null;
+        /** Effective human assigner (null when agent/system), from the row loader. */
+        assigneeUserAssignedByUserId?: string | null;
+        /** This user's inbox archive time for the issue, when known. */
+        inboxArchivedAt?: Date | string | null;
       }
     | null
     | undefined,
@@ -3948,8 +4035,37 @@ export function deriveIssueUserContext(
     issue.createdByUserId === userId && !isAgentCreatedIssue(issue)
       ? normalizeOptionalDate(issue.createdAt)
       : null;
+  // Mirrors `latestIssueUserHandoffLateralSql`: use the loaded handoff pair
+  // when supplied; otherwise fall back to creation time and human creator.
+  const hasLoadedHandoff =
+    stats != null &&
+    (stats.assigneeUserAssignedAt !== undefined ||
+      stats.assigneeUserAssignedByUserId !== undefined);
+  const assignedAt =
+    issue.assigneeUserId === null
+      ? null
+      : hasLoadedHandoff
+        ? normalizeOptionalDate(stats?.assigneeUserAssignedAt)
+        : normalizeOptionalDate(issue.createdAt);
+  const assignedByUserId =
+    issue.assigneeUserId === null
+      ? null
+      : hasLoadedHandoff
+        ? (stats?.assigneeUserAssignedByUserId ?? null)
+        : issue.createdByAgentId
+          ? null
+          : (issue.createdByUserId ?? null);
+  const handoffAssignedByOther =
+    issue.assigneeUserId === userId &&
+    assignedAt !== null &&
+    assignedByUserId !== userId;
+  // Assignment establishes inbox participation, not a read. Other people's
+  // comments also advance updatedAt, so only creation is a stable fallback.
+  // A handoff from someone else is not this user's touch at all.
   const assignedTouchAt =
-    issue.assigneeUserId === userId ? normalizeOptionalDate(issue.createdAt) : null;
+    issue.assigneeUserId === userId && !handoffAssignedByOther
+      ? normalizeOptionalDate(issue.createdAt)
+      : null;
   const myLastTouchAt = maxValidDate(
     myLastCommentAt,
     myLastReadAt,
@@ -3957,11 +4073,26 @@ export function deriveIssueUserContext(
     assignedTouchAt,
   );
   const lastExternalCommentAt = normalizeOptionalDate(stats?.lastExternalCommentAt);
-  const isUnreadForMe = stats?.isUnreadForMe ?? Boolean(
-    myLastTouchAt &&
-    lastExternalCommentAt &&
-    lastExternalCommentAt.getTime() > myLastTouchAt.getTime(),
+  // Mirrors `unreadHandoffForUserCondition`; an archive at or after the
+  // handoff hides it (a later handoff resurfaces the issue).
+  const myLastReadOrCommentAt = Math.max(
+    myLastReadAt?.getTime() ?? 0,
+    myLastCommentAt?.getTime() ?? 0,
   );
+  const isUnreadHandoff =
+    handoffAssignedByOther &&
+    issue.status !== "done" &&
+    issue.status !== "cancelled" &&
+    assignedAt.getTime() > myLastReadOrCommentAt &&
+    assignedAt.getTime() > (normalizeOptionalDate(stats?.inboxArchivedAt)?.getTime() ?? 0);
+  // A handoff from someone else leaves no touch time, but the issue is still
+  // theirs: any later external comment counts, as in the SQL rule.
+  const touched = myLastTouchAt !== null || handoffAssignedByOther;
+  const isUnreadForMe = stats?.isUnreadForMe ?? (isUnreadHandoff || Boolean(
+    touched &&
+    lastExternalCommentAt &&
+    lastExternalCommentAt.getTime() > (myLastTouchAt?.getTime() ?? 0),
+  ));
 
   return {
     myLastTouchAt,
@@ -4472,6 +4603,8 @@ export type AssembleIssueListRowsInput = {
       myLastCommentAt: Date | string | null;
       myLastReadAt: Date | string | null;
       lastExternalCommentAt: Date | string | null;
+      assigneeUserAssignedAt?: Date | string | null;
+      assigneeUserAssignedByUserId?: string | null;
     }
   >;
   lastActivityByIssueId: Map<
@@ -4561,6 +4694,9 @@ export function assembleIssueListRows(
         myLastCommentAt: userStats?.myLastCommentAt ?? null,
         myLastReadAt: userStats?.myLastReadAt ?? null,
         lastExternalCommentAt: userStats?.lastExternalCommentAt ?? null,
+        assigneeUserAssignedAt: userStats?.assigneeUserAssignedAt ?? null,
+        assigneeUserAssignedByUserId: userStats?.assigneeUserAssignedByUserId ?? null,
+        inboxArchivedAt: archiveByIssueId.get(row.id)?.archivedAt ?? null,
       });
       out = copyIssueListRow(row);
       out.description = description;
@@ -8591,6 +8727,10 @@ async function listBlockedInboxIssues(
                 myLastReadAt: readByIssueId.get(row.id) ?? null,
                 lastExternalCommentAt:
                   statsByIssueId.get(row.id)?.lastExternalCommentAt ?? null,
+                assigneeUserAssignedAt:
+                  statsByIssueId.get(row.id)?.assigneeUserAssignedAt ?? null,
+                assigneeUserAssignedByUserId:
+                  statsByIssueId.get(row.id)?.assigneeUserAssignedByUserId ?? null,
               })
             : {}),
         },
@@ -10186,7 +10326,7 @@ export function issueService(db: Db) {
         .select({ id: issues.id })
         .from(topMine)
         .innerJoin(issues, and(eq(issues.id, topMine.id), eq(issues.companyId, companyId)))
-        .where(unreadForUserCondition(companyId, userId, undefined, { alreadyTouched: true }))
+        .where(unreadForUserCondition(companyId, userId, undefined, { alreadyTouched: true, alreadyInboxVisible: true }))
         .then((unread) => unread.map((row) => row.id));
     },
 
@@ -10614,6 +10754,10 @@ export function issueService(db: Db) {
                       status: sql`${issues.status}`,
                       completedAt: sql`${issues.completedAt}`,
                       archivedAt: sql`${issueInboxArchives.archivedAt}`,
+                      assigneeUserId: sql`${issues.assigneeUserId}`,
+                      createdAt: sql`${issues.createdAt}`,
+                      createdByUserId: sql`${issues.createdByUserId}`,
+                      createdByAgentId: sql`${issues.createdByAgentId}`,
                     })}`,
                   ),
                 );
@@ -13344,6 +13488,15 @@ export function issueService(db: Db) {
         await notifyIssueAttentionRetentionWork(tx, { companyId, issueId: values.id, parentId: values.parentId, originKind: values.originKind, originId: values.originId });
         if (values.originKind === "routine_execution") await notifyRoutineExecutionStatus(tx, values.id, companyId);
         const [issue] = await tx.insert(issues).values(values).returning();
+        await recordIssueUserHandoff(tx, {
+          companyId: issue.companyId,
+          issueId: issue.id,
+          nextAssigneeUserId: issue.assigneeUserId,
+          previousAssigneeUserId: null,
+          actorAgentId: values.createdByAgentId,
+          actorUserId: values.createdByUserId,
+          actorRunId,
+        });
         emitTaskCreatedAfterCommit(issue);
         await attachOwnedDraftImages(tx, issue, issue.description, { userId: issueData.createdByUserId, agentId: issueData.createdByAgentId });
         if (issue.visibility === "private" && !inheritedPrivateSubtree && issueData.createdByAgentId) {
@@ -14760,6 +14913,15 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
+        await recordIssueUserHandoff(tx, {
+          companyId: updated.companyId,
+          issueId: updated.id,
+          nextAssigneeUserId: updated.assigneeUserId,
+          previousAssigneeUserId: receiptExisting.assigneeUserId,
+          actorAgentId,
+          actorUserId,
+          actorRunId,
+        });
         if (actorRunHandsOffIssue && actorAgentId && actorRunId && updated.assigneeAgentId !== actorAgentId) {
           // Fence the outgoing run in the same commit that moves ownership,
           // so no later write from it can land on the participant's issue.

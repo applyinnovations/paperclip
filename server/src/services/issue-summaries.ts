@@ -4,7 +4,9 @@ import { activityLog, issueComments, issueReadStates, issueThreadInteractions, i
 import { ISSUE_SUMMARIES_MAX_IDS } from "@paperclipai/shared";
 import {
   directHumanCommentCondition,
+  handoffAssignedByOtherCondition,
   humanCreatedIssueCondition,
+  latestIssueUserHandoffLateralSql,
   pendingUserRequestCondition,
   userParticipationActivityCondition,
 } from "./issue-participation.js";
@@ -94,6 +96,10 @@ export async function listIssueNavigationState(
       lastCommentAt: sql`issues.last_comment_at`,
       lastReadAt: sql`issues.last_read_at`,
       lastExternalCommentAt: sql`issues.last_external_comment_at`,
+      handoff: {
+        assignedAt: sql`issues.handoff_assigned_at`,
+        assignedByUserId: sql`issues.handoff_assigned_by_user_id`,
+      },
     },
     { alreadyTouched: true },
   );
@@ -103,7 +109,7 @@ export async function listIssueNavigationState(
     with navigation_candidates as materialized (
       select ${issues.id}, ${issues.companyId}, ${issues.parentId}, ${issues.status},
         ${issues.conversationAgentId}, ${issues.createdByUserId}, ${issues.createdByAgentId},
-        ${issues.assigneeUserId}, ${issues.assigneeAgentId}, ${issues.executionState}, ${issues.createdAt}, ${issues.originKind}, ${issues.originRunId},
+        ${issues.assigneeUserId}, ${issues.assigneeAgentId}, ${issues.executionState}, ${issues.completedAt}, ${issues.createdAt}, ${issues.originKind}, ${issues.originRunId},
         case when ${issues.id} = any(${requested}) then not (${inboxVisibleForUserCondition(companyId, userId)}) else false end as archived
       from ${issues}
       where ${issues.companyId} = ${companyId} and ${issues.hiddenAt} is null
@@ -167,6 +173,9 @@ export async function listIssueNavigationState(
     ), participant_reads as materialized (
       select issues.id,
         issues.status,
+        issues.assignee_user_id,
+        _handoff.assigned_at as handoff_assigned_at,
+        _handoff.assigned_by_user_id as handoff_assigned_by_user_id,
         ${issueReadStates.lastReadAt} as raw_last_read_at,
         coalesce(${issueReadStates.lastReadAt}, to_timestamp(0)) as last_read_at,
         -- Bound the withdrawal-receipt index scan by the task's creation time
@@ -176,17 +185,31 @@ export async function listIssueNavigationState(
         greatest(
           coalesce(${issueReadStates.lastReadAt}, to_timestamp(0)),
           coalesce(case when issues.created_by_user_id = ${userId} and ${humanCreatedIssueCondition()} then issues.created_at else null end, to_timestamp(0)),
-          coalesce(case when issues.assignee_user_id = ${userId} then issues.created_at else null end, to_timestamp(0))
+          coalesce(case when issues.assignee_user_id = ${userId} and not ${handoffAssignedByOtherCondition(companyId, userId, {
+            handoff: {
+              assignedAt: sql`_handoff.assigned_at`,
+              assignedByUserId: sql`_handoff.assigned_by_user_id`,
+            },
+          })} then issues.created_at else null end, to_timestamp(0))
         ) as comment_read_at
       from navigation_participants p
       join navigation_candidates as issues on issues.id = p.id
+      left join lateral ${latestIssueUserHandoffLateralSql(companyId)} _handoff on true
       left join ${issueReadStates} on ${issueReadStates.issueId} = p.id
         and ${issueReadStates.companyId} = ${companyId} and ${issueReadStates.userId} = ${userId}
     ), comment_unread_participants as materialized (
       -- A conservative set of participated tasks that might be unread: any
-      -- unread task must have a newer external comment, pending request, or
-      -- withdrawal receipt. The shared rule below still decides resolver
-      -- policy, direct comment authorship, and exact timestamps.
+      -- unread task must have a newer handoff, external comment, pending request,
+      -- or withdrawal receipt. The shared rule below still decides archive
+      -- exclusion, resolver policy, direct comment authorship, and exact timestamps.
+      select pr.id
+      from participant_reads pr
+      where pr.assignee_user_id = ${userId}
+        and pr.handoff_assigned_at is not null
+        and pr.handoff_assigned_by_user_id is distinct from ${userId}
+        and pr.status not in ('done', 'cancelled')
+        and pr.handoff_assigned_at > pr.last_read_at
+      union
       select pr.id
       from participant_reads pr
       where exists (
@@ -250,7 +273,8 @@ export async function listIssueNavigationState(
     ), navigation_facts as (
       select c.id, c.company_id, c.parent_id, c.status,
         c.conversation_agent_id, c.created_by_user_id, c.created_by_agent_id,
-        c.assignee_user_id, c.assignee_agent_id, c.execution_state, c.created_at, c.origin_kind,
+        c.assignee_user_id, c.assignee_agent_id, c.execution_state, c.completed_at, c.created_at, c.origin_kind,
+        pr.handoff_assigned_at, pr.handoff_assigned_by_user_id,
         comments.last_comment_at, comments.last_external_comment_at,
         pr.raw_last_read_at as last_read_at
       from unread_participants possible

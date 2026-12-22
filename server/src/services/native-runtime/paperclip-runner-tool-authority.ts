@@ -57,6 +57,7 @@ import { TaskAttachmentReadCache, TASK_ATTACHMENT_DEFINITIONS, TASK_ATTACHMENT_S
 import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefinitions, readAssignedSkill, executeWorkspaceTool, readWorkspaceUploadFile, openWorkspaceUploadFile, settleRunnerBridgeRead, assertRunnerWorkspacePathAllowed } from "./runner-bridge-tools.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor } from "../issue-monitors.js";
+import { isTerminalBlockerManagerWakeContext, verifyTerminalBlockerManagerWake } from "../attention-source-eligibility.js";
 import { readTaskQuestionContext } from "../issue-question-context.js";
 import { isConversation } from "../agent-conversations.js";
 import { setIssueTitle } from "../issue-title.js";
@@ -2966,6 +2967,7 @@ export class PaperclipRunnerToolAuthority {
       status: heartbeatRuns.status,
       invocationSource: heartbeatRuns.invocationSource,
       responsibleUserId: heartbeatRuns.responsibleUserId,
+      wakeupRequestId: heartbeatRuns.wakeupRequestId,
       contextSnapshot: sql<Record<string, unknown> | null>`case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
         then ${heartbeatRuns.contextSnapshot} - array['executionContinuation', 'paperclipTaskMarkdown',
           'paperclipTaskMarkdownCompact', 'paperclipTaskMarkdownAssignment', 'paperclipTaskMarkdownAssignmentCompact',
@@ -3003,10 +3005,6 @@ export class PaperclipRunnerToolAuthority {
         eq(heartbeatRuns.agentId, this.binding.agentId),
         eq(heartbeatRuns.nativeIssueId, this.binding.issueId),
         eq(issues.companyId, this.binding.companyId),
-        ...(this.binding.nativeReview ? [] : [
-          eq(issues.assigneeAgentId, this.binding.agentId),
-          eq(issues.executionRunId, this.binding.runId),
-        ]),
         eq(agents.companyId, this.binding.companyId),
       ))
       .limit(1);
@@ -3017,6 +3015,22 @@ export class PaperclipRunnerToolAuthority {
       || ["paused", "terminated", "pending_approval", "error"].includes(row.actor.status)
     ) {
       throw new Error("paperclip_runner_tool_binding_not_authorized");
+    }
+    const ownsBoundTask =
+      row.issue.assigneeAgentId === this.binding.agentId &&
+      row.issue.executionRunId === this.binding.runId;
+    if (!this.binding.nativeReview && !ownsBoundTask) {
+      const managerWake = await verifyTerminalBlockerManagerWake(this.db, {
+        companyId: this.binding.companyId,
+        issueId: this.binding.issueId,
+        agentId: this.binding.agentId,
+        runId: this.binding.runId,
+        wakeupRequestId: row.run.wakeupRequestId,
+        contextSnapshot: row.run.contextSnapshot,
+      });
+      if (managerWake !== "authorized") {
+        throw new Error("paperclip_runner_tool_binding_not_authorized");
+      }
     }
     const { company, project, responsibleUser, responsibleUserMembership, issueReadable, ...context } = row;
     this.#boundResponsibleUserId = context.run.responsibleUserId;
@@ -3645,9 +3659,21 @@ export class PaperclipRunnerToolAuthority {
     if (!Number.isSafeInteger(expectedVersion) || Number(expectedVersion) < 0 || key.length > 240 || reason.length > 20_000) {
       throw new Error("paperclip_runner_tool_input_invalid");
     }
-    if (taskId === this.binding.issueId) {
-      throw new Error("paperclip_runner_reassignment_current_task: delegate with create_task; this tool cannot interrupt its own caller");
-    }
+    const assertCanReassignTarget = (context: {
+      issue: typeof issues.$inferSelect;
+      run: typeof heartbeatRuns.$inferSelect;
+    }) => {
+      if (taskId !== this.binding.issueId) return;
+      // A verified terminal-blocker manager escalation run intentionally runs
+      // without holding `issues.executionRunId`; reassigning the stalled
+      // blocker is its primary action and never interrupts its own caller.
+      const managerSelfEscalation =
+        context.issue.executionRunId !== this.binding.runId &&
+        isTerminalBlockerManagerWakeContext(context.run.contextSnapshot);
+      if (!managerSelfEscalation) {
+        throw new Error("paperclip_runner_reassignment_current_task: delegate with create_task; this tool cannot interrupt its own caller");
+      }
+    };
     const durableKey = `reassign:${this.binding.issueId}:${key}`;
     const fingerprint = createHash("sha256").update(canonicalJson(input)).digest("hex");
     const priorReceipt = async (tx: Db): Promise<Record<string, unknown> | null> => {
@@ -3708,6 +3734,7 @@ export class PaperclipRunnerToolAuthority {
     // A second locked check below prevents any intervening ownership/version change.
     const prepared = receiptOnly ? null : await this.db.transaction(async (tx) => {
       const context = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
+      assertCanReassignTarget(context);
       if (context.issue.workMode !== "standard") throw new Error("paperclip_runner_tool_mode_denied");
       const target = await authorize(tx as unknown as Db, context.run);
       if (await priorReceipt(tx as unknown as Db)) return null;
@@ -3755,6 +3782,9 @@ export class PaperclipRunnerToolAuthority {
       }
     };
     if (prepared && prepared.assigneeAgentId && prepared.assigneeAgentId !== assigneeAgentId) {
+      if (prepared.executionRunId === this.binding.runId) {
+        throw new Error("paperclip_runner_reassignment_current_task: delegate with create_task; this tool cannot interrupt its own caller");
+      }
       if (prepared.executionRunId && (!this.binding.stopTaskForReassignment || !this.binding.enqueueWakeup)) {
         throw new Error("paperclip_runner_reassignment_stop_unavailable");
       }
@@ -3768,6 +3798,7 @@ export class PaperclipRunnerToolAuthority {
     }
     let publication: Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
     const result = await this.#withMutationReceipt("reassign_task", key, input, async (tx, context) => {
+      assertCanReassignTarget(context);
       if (context.issue.workMode !== "standard") throw new Error("paperclip_runner_tool_mode_denied");
       const target = await authorize(tx, context.run);
       const prior = await priorReceipt(tx);
@@ -3811,7 +3842,10 @@ export class PaperclipRunnerToolAuthority {
       });
       publication = activity.publication;
       return receipt;
-    }, { receiptOnly, beforeReceiptReplay: async (tx, context) => { await authorize(tx, context.run); } }).catch(async (error: unknown) => {
+    }, { receiptOnly, beforeReceiptReplay: async (tx, context) => {
+      assertCanReassignTarget(context);
+      await authorize(tx, context.run);
+    } }).catch(async (error: unknown) => {
       await restoreInterruptedWork(error);
       throw error;
     }) as {
@@ -4660,8 +4694,6 @@ export class PaperclipRunnerToolAuthority {
         eq(heartbeatRuns.agentId, this.binding.agentId),
         eq(heartbeatRuns.nativeIssueId, this.binding.issueId),
         eq(issues.companyId, this.binding.companyId),
-        eq(issues.assigneeAgentId, this.binding.agentId),
-        eq(issues.executionRunId, this.binding.runId),
         eq(agents.companyId, this.binding.companyId),
       ))
       .for("update")
@@ -4674,12 +4706,26 @@ export class PaperclipRunnerToolAuthority {
       || context.run.agentId !== this.binding.agentId
       || context.run.nativeIssueId !== this.binding.issueId
       || context.issue.companyId !== this.binding.companyId
-      || context.issue.assigneeAgentId !== this.binding.agentId
-      || context.issue.executionRunId !== this.binding.runId
       || context.actor.companyId !== this.binding.companyId
       || ["paused", "terminated", "pending_approval", "error"].includes(context.actor.status)
     ) {
       throw new Error("paperclip_runner_tool_binding_not_authorized");
+    }
+    const ownsBoundTask =
+      context.issue.assigneeAgentId === this.binding.agentId &&
+      context.issue.executionRunId === this.binding.runId;
+    if (!ownsBoundTask) {
+      const managerWake = await verifyTerminalBlockerManagerWake(tx, {
+        companyId: this.binding.companyId,
+        issueId: this.binding.issueId,
+        agentId: this.binding.agentId,
+        runId: this.binding.runId,
+        wakeupRequestId: context.run.wakeupRequestId,
+        contextSnapshot: context.run.contextSnapshot,
+      });
+      if (managerWake !== "authorized") {
+        throw new Error("paperclip_runner_tool_binding_not_authorized");
+      }
     }
     if (this.binding.museRuntime) {
       const decision = await authorizationService(tx).decide({

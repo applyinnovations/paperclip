@@ -28,6 +28,7 @@ export async function continueNativeInterruption(tx: Db, input: {
     || coordinator?.phase !== "terminal_failure" || coordinator.nextAttemptAt || coordinator.leaseOwner || coordinator.resultId)
     return false;
   const fresh = await continueFreshInTransaction(tx, { companyId: action.companyId, runId: run.id, trigger: "recovery_refused", now });
+  if (fresh.kind === "repeated_failure_blocked") return true;
   await recordFreshContinuationCheck(tx, { companyId: action.companyId, actionId: action.id }, fresh, now);
   return true;
 }

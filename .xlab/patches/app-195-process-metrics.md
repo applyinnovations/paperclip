@@ -1,6 +1,6 @@
 # Opt-in Prometheus process metrics (`PAPERCLIP_METRICS_PORT`)
 
-- Branch: `feat/APP-195-process-metrics` · [APP-7061 PR](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+head%3AAPP-7061-build-workspace-source-in-process-gate-held-for-hours-with-no-db-lock-behind-it-strands-every-run-on-the-paperc) · [APP-6426 PR](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+head%3AAPP-6426-expose-paperclip_build_info-metric-and-startup-log-for-verifier-safe-release-checks)
+- Branch: `feat/APP-195-process-metrics` · [APP-7061 PR](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+head%3AAPP-7061-build-workspace-source-in-process-gate-held-for-hours-with-no-db-lock-behind-it-strands-every-run-on-the-paperc) · [APP-6426 PR](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+head%3AAPP-6426-expose-paperclip_build_info-metric-and-startup-log-for-verifier-safe-release-checks) · `APP-7538-build-expose-paperclip_environment_acquire_duration_seconds-histogram-on-metrics`
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: upstream-pr — generic Prometheus process metrics; upstream's admin metrics endpoint (#21708) does not replace it
 
@@ -17,3 +17,5 @@ The original `/metrics` "no company labels" rule is relaxed for unified AI provi
 APP-7061 exports `paperclip_workspace_source_gate_age_seconds` and `paperclip_workspace_source_lock_waiters` by source key. Scrapes include only gates held on the server database.
 
 APP-6426 exports `paperclip_build_info{commit,version,bootstrap_status,hosted_google_ai_login_supported} 1` and logs one structured `paperclip_build_info` startup line (same fields plus `deploymentMode`), so release verifiers that cannot reach `/api/health` read the running commit from Mimir or Loki. The logic sits in the new `server/src/build-info.ts`; `process-metrics.ts` and `index.ts` only call it.
+
+APP-7538 exports the `paperclip_environment_acquire_duration_seconds{provider,outcome}` Prometheus histogram (buckets `0.5`s through `300`s) on `/metrics`, instrumented around `environmentRuntimeService.acquireRunLease` with monotonic timing (`process.hrtime.bigint()`) and strictly bounded, PII-free `provider` and `outcome` (`succeeded`, `timeout`, `failed`) labels. The histogram and classification logic sit in `server/src/services/environment-acquire-metrics.ts`; `process-metrics.ts` and `environment-runtime.ts` only register and record through it.

@@ -463,9 +463,20 @@ export async function replayUsageReceipts(db: Db, directory = usageReceiptSpoolP
   for (const name of files.slice(0, limit)) {
     const file = path.join(directory, name);
     try {
-      const info = await fs.lstat(file);
-      if (!info.isFile() || info.size > 1024 * 1024) throw new Error("Invalid accounting spool entry");
-      await persistUsageReceipt(db, envelopeSchema.parse(JSON.parse(await fs.readFile(file, "utf8"))));
+      let raw: string;
+      try {
+        const info = await fs.lstat(file);
+        if (!info.isFile() || info.size > 1024 * 1024) throw new Error("Invalid accounting spool entry");
+        raw = await fs.readFile(file, "utf8");
+      } catch (error) {
+        const code = error && typeof error === "object" && "code" in error ? (error as NodeJS.ErrnoException).code : undefined;
+        if (code === "ENOENT") {
+          logger.debug({ receiptFile: name, code }, "Accounting spool receipt already consumed before replay");
+          continue;
+        }
+        throw error;
+      }
+      await persistUsageReceipt(db, envelopeSchema.parse(JSON.parse(raw)));
       await fs.rm(file, { force: true }); replayed++;
     } catch (error) {
       failed++;

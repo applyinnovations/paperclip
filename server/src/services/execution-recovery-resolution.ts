@@ -45,6 +45,7 @@ import { automaticFollowUpPacing } from "./recovery/automatic-follow-up-pacing.j
 import { personInputAwaitsContinuation } from "./recovery/person-input-awaiting-continuation.js";
 import { continuationDeliveryDue, deferContinuationDelivery, deferForUnwakeableAssignee, followsFailedSameRunRetry, recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
 import {
+  FRESH_CONTINUATION_ACTOR,
   FRESH_CONTINUATION_CHECK_KEY,
   FRESH_CONTINUATION_LIMIT_REACHED_REASON,
   continueFreshInTransaction,
@@ -53,6 +54,8 @@ import {
   recordFreshContinuationCheck,
   settleCoalescedFreshContinuationHolds,
 } from "./fresh-continuation-fallback.js";
+import { blockIssueForRepeatedRecoveryFailure, readConsecutiveDeterministicRecoveryFailure }
+  from "./recovery/deterministic-recovery-loop-breaker.js";
 import { continueNativeInterruption, nativeInterruptionHold } from "./native-interruption-continuation.js";
 import { alias } from "drizzle-orm/pg-core";
 import { RECOVERY_BACKLOG_AGE_MS, RECOVERY_WAKE_REASONS } from "./heartbeat/queued-run-dispatch-order.js";
@@ -695,6 +698,23 @@ export async function deliverReconciledExecutions(
             continue;
           }
         }
+        const rawReconciliationActorId = (decision as ExecutionReconciliation & { actorId?: unknown }).actorId;
+        const reconciliationActorId = typeof rawReconciliationActorId === "string"
+          ? rawReconciliationActorId : null;
+        const isAutomaticContinuation = Boolean(fresh) || !reconciliationActorId
+          || reconciliationActorId === FRESH_CONTINUATION_ACTOR
+          || reconciliationActorId === "execution-recovery"
+          || reconciliationActorId === "system";
+        if (isAutomaticContinuation) {
+          const repeated = await readConsecutiveDeterministicRecoveryFailure(db, { companyId: action.companyId, issueId: task.id });
+          if (repeated.tripped) {
+            await db.transaction(tx => blockIssueForRepeatedRecoveryFailure(tx as unknown as Db, {
+              companyId: action.companyId, issueId: task.id, streak: repeated, pendingActionId: action.id, pendingDecision,
+            }));
+            await settleCoalescedFreshContinuationHolds(db, { companyId: action.companyId, primaryId: action.id, delivery: "invalidated" });
+            continue;
+          }
+        }
         if (await deferForUnwakeableAssignee(db, action)) { seenAgents.add(action.returnOwnerAgentId); continue; }
         if (!await agentHasRoom(action, action.returnOwnerAgentId, kind)) {
           seenAgents.add(action.returnOwnerAgentId);
@@ -1141,7 +1161,7 @@ export async function settleUnrecoverableExecutions(
         if (current && !isInterruptedNativePreparationCandidate(run)) {
           const fresh = await continueFreshInTransaction(tx as unknown as Db, { companyId: task.companyId, runId: run.id,
             trigger: "recovery_refused", now });
-          if (["continued", "already_continued", "successor_exists"].includes(fresh.kind)) return;
+          if (["continued", "already_continued", "successor_exists", "repeated_failure_blocked"].includes(fresh.kind)) return;
           if (fresh.kind === "backoff" || fresh.kind === "exact_recovery_pending") {
             await recordFreshContinuationCheck(tx as unknown as Db, { companyId: task.companyId, actionId: action.id }, fresh, now);
             return;

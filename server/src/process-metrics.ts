@@ -18,8 +18,14 @@
  *   `process.memoryUsage()` sample by `pool` (rss, heap_total, heap_used,
  *   external, array_buffers), so a growing worker shows which pool grows
  *   (APP-2077; the V8 heap cap does not bound external or array buffers).
+ * - `paperclip_workspace_source_quarantine_persistent`, the sweep count by
+ *   key and reason after three quarantined sweeps, until the next successful claim.
  * - `paperclip_sandbox_transfers_*`, the transfer limiter's active and queued
  *   counts and its cap.
+ * - `paperclip_environment_acquire_duration_seconds`, duration in seconds of
+ *   environment lease acquisition attempts by bounded `provider` and `outcome`
+ *   (`succeeded`/`timeout`/`failed`), so p95 cold-start latency approaching the
+ *   host RPC deadline is alertable before timeouts occur.
  * - `paperclip_environment_provider_unavailable_total`, environment provider
  *   refusals before any agent work, by outcome (`requeued`/`exhausted`) and a
  *   closed reason, so a provider outage (such as a Kubernetes API server
@@ -63,14 +69,16 @@ import { plugins, type Db } from "@paperclipai/db";
 import { ne } from "drizzle-orm";
 import { receiptRetentionDeleted } from "./services/run-usage-receipt-retention.js";
 import { Counter, Gauge, Registry, collectDefaultMetrics } from "@prometheus-io/client";
-import { workspaceSourceGateStats } from "./services/workspace-source-lock.js";
+import { persistentWorkspaceSourceQuarantines, workspaceSourceGateStats } from "./services/workspace-source-lock.js";
 import { environmentProviderWaitCounts } from "./services/environment-provider-wait-metrics.js";
+import { registerEnvironmentAcquireMetrics } from "./services/environment-acquire-metrics.js";
 import { getSandboxTransferLimiter, type SandboxTransferLimiterSnapshot } from "./services/sandbox-transfer-limiter.js";
 import { registerBlockerAttentionMetrics, type BlockerAttentionMetricsOptions } from "./services/blocker-attention-metrics.js";
 import { registerConnectionInteractionMetrics } from "./services/connection-interaction-metrics.js";
 import { registerDeliveryLifecycleMetrics, type DeliveryLifecycleMetricsOptions } from "./services/delivery-lifecycle-metrics.js";
 import type { PluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
 import type { SchedulerDiagnostics } from "./services/plugin-job-scheduler.js";
+import { registerPluginWebhookDeliveryRetentionMetrics } from "./services/plugin-webhook-delivery-retention.js";
 import { registerPluginWebhookFailureMetrics } from "./services/plugin-webhook-failures.js";
 import { registerRunMcpUnavailableMetrics } from "./services/run-mcp-availability.js";
 import { nativeExportFallbackTotal } from "./services/workspace-recovery-metrics.js";
@@ -184,6 +192,18 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
         },
       });
     }
+    new Gauge({
+      name: "paperclip_workspace_source_quarantine_persistent",
+      help: "Sweeps observing a quarantined workspace source since its last successful claim (at least three).",
+      labelNames: ["key", "reason"],
+      registers: [registry],
+      collect() {
+        this.reset();
+        for (const { key, reason, sweeps } of persistentWorkspaceSourceQuarantines(db)) {
+          this.set({ key, reason }, sweeps);
+        }
+      },
+    });
   }
 
   const readRss = sources.readProcessRssBytes ?? readProcRssBytes;
@@ -292,8 +312,10 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
     },
   });
 
+  registerEnvironmentAcquireMetrics(registry);
   if (sources.pluginJobScheduler) registerPluginJobSchedulerMetrics(registry, sources.pluginJobScheduler);
   registerPluginWebhookFailureMetrics(registry);
+  registerPluginWebhookDeliveryRetentionMetrics(registry);
   registerRunMcpUnavailableMetrics(registry);
   registerWorkspaceSourceRecoveryMetrics(registry);
   registerSandboxEndpointUnreachableMetrics(registry);

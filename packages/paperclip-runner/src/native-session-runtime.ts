@@ -49,7 +49,13 @@ import {
   type PrpTerminalState,
 } from "./protocol/replay-contract.js";
 import { parsePaperclipQuestionSet } from "./contracts/question-set.js";
-import { awaitsProviderTurn, createProviderTurnWait, type ProviderTurnWaitOptions } from "./native-provider-turn-wait.js";
+import {
+  awaitsProviderTurn,
+  createProviderTurnWait,
+  endsProviderTurnWait,
+  providerTurnWaitLimitPassed,
+  type ProviderTurnWaitOptions,
+} from "./native-provider-turn-wait.js";
 import {
   retainedRunnerdCleanupProofIsCurrent,
   type RetainedRunnerdCleanupProof,
@@ -2297,11 +2303,7 @@ async function replayCheckpointedTurnTerminal(input: {
           ),
         );
       }
-      if (
-        event.eventType === "item.completed" &&
-        event.payload.kind === "interrupt_acknowledgement" &&
-        event.payload.status === "provider_turn_wait_ended"
-      ) {
+      if (endsProviderTurnWait(event)) {
         latestProviderTurnWaitEndedSeq = Math.max(
           latestProviderTurnWaitEndedSeq,
           event.sourceSeq,
@@ -2328,6 +2330,11 @@ async function replayCheckpointedTurnTerminal(input: {
   }
 }
 
+/**
+ * True when durable replay records that the wait for the provider's own next
+ * turn after `afterSourceSeq` already ended (limit, comment, Stop, or the
+ * Runner's run terminal before suspension).
+ */
 const EFFECT_FREE_ACPX_USAGE_COUNTERS = [
   "inputTokens",
   "outputTokens",
@@ -3095,6 +3102,29 @@ export async function executeNativeSession(
       continuation: true as const,
       requestedCollaborationMode: "executionMode" in input ? input.executionMode : "default" as const,
     });
+    // The previous attempt's turn ended awaiting the provider's own next turn
+    // and that wait has since ended. Resuming the same passive wait would end
+    // again at once, so this real turn asks the agent to reconcile and settle.
+    const providerTurnWaitEndedContinuation = (supplemental: string) => ({
+      message: { role: "user" as const, text: JSON.stringify({
+        schema: "paperclip.native-continuation.v1",
+        events: [
+          "This is a resumed session. Your previous turn ended while waiting for a background process or for your own next turn, and Paperclip has ended that wait: its time limit passed, a person commented, or the runner was suspended.",
+          "Shell commands and background processes started in earlier turns may no longer be running, and their tool sessions may be gone. Do not block only because such a process or its tool session cannot be found or inspected.",
+          "Do not wait passively for them again. Reconcile the current workspace, branch, pull request and task state: check for the outputs the background work should have produced. Use what is present; re-run in the foreground only what is missing and still needed.",
+          "Do not repeat completed work. Before you repeat an action with external effects, such as a push, a message or a deployment, check whether it already took effect. If you cannot determine that, report the specific blocker.",
+          "Finish in this turn. Nothing resumes this conversation after the turn ends, so do not end it to wait for a background command or a notification; wait for or check that work first.",
+          "Then invoke exactly one paperclip_finish or paperclip_block with the accurate disposition.",
+          ...(supplemental ? ["", supplemental] : []),
+        ].join("\n"),
+        completion: {
+          revision: input.completionContract.contract.revision,
+          criterionIds: input.completionContract.contract.criteria.map(criterion => criterion.id),
+        },
+      }) },
+      continuation: true as const,
+      requestedCollaborationMode: "executionMode" in input ? input.executionMode : "default" as const,
+    });
     // A restart continuation borrows the driver's one-shot disposition
     // marker so a crash during it can adopt the accepted turn. A driver that
     // hands the marker back when the continuation completes without a result
@@ -3303,10 +3333,12 @@ export async function executeNativeSession(
             expectedTurnId: awaitedTurnId,
           })
         : null;
+      const providerTurnWaitEnded = awaitedReplay !== null && awaitsProviderTurn(awaitedReplay.terminal) &&
+        (awaitedReplay.providerTurnWaitEnded || providerTurnWaitLimitPassed(options.providerTurnWait, Date.now()));
       const providerTurnWaitStillActive = Boolean(
         awaitedReplay !== null &&
         awaitsProviderTurn(awaitedReplay.terminal) &&
-        !awaitedReplay.providerTurnWaitEnded,
+        !providerTurnWaitEnded,
       );
       const dispositionRecoveryWasSubmitted = Boolean(
         recovered &&
@@ -3474,6 +3506,17 @@ export async function executeNativeSession(
           await checkpoint();
         } else if (shouldStartFreshTurn && recovered && checkpointedInterruption) {
           await startRestartContinuation();
+        } else if (shouldStartFreshTurn && providerTurnWaitEnded) {
+          const attachmentPrompt = await options.prepareWakeAttachmentPrompt?.();
+          const queuedInput = await options.getFirstTurnQueuedInput?.();
+          // The fenced checkpoint proves ownership right before the submit.
+          await checkpoint();
+          const started = await session.startTurn(providerTurnWaitEndedContinuation(
+            [attachmentPrompt, queuedInput].filter(Boolean).join("\n\n")));
+          // This turn carries the run's task work, so a later mid-run restore
+          // may continue it like any other turn this execution started.
+          ownTurnId = started.turnId;
+          await checkpoint();
         } else if (shouldStartFreshTurn) {
           let modelEnvelope = recovered
             ? buildNativeModelEnvelope(input, { resumedSession: true })

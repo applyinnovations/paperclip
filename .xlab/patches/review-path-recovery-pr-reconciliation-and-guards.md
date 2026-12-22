@@ -1,6 +1,6 @@
 # Review-path recovery: reconcile linked PRs, keep transient retries, guard empty review stages (APP-7451)
 
-- Branch: `APP-7451-build-pre-escalation-pr-reconciliation-transient-failure-retry-preservation-and-empty-participant-guard-for-rev`
+- Branch: `APP-7451-build-pre-escalation-pr-reconciliation-transient-failure-retry-preservation-and-empty-participant-guard-for-rev` ([#506](https://github.com/applyinnovations/paperclip/pull/506))
 - Upstream status: Not yet offered; generic liveness fixes to upstream review-path recovery, upstream candidate.
 - Disposition: upstream-pr
 - Review-by: 2027-03-16
@@ -34,3 +34,5 @@ No migrations: retry counts live in the run context, and results use existing `i
 | `server/src/services/recovery/review-path-recovery-guards.test.ts` | fork test file | Unit tests for the classifiers and the participant guard |
 | `server/src/__tests__/heartbeat-issue-liveness-escalation.test.ts` | upstream test | Escalation integration tests for transient retries and PR reconciliation |
 | `server/src/__tests__/issue-execution-policy-routes.test.ts` | upstream test | Route tests for the 422 on create, update and stage entry |
+
+Checkpoint `1aadbd1962a8` (APP-8149). issue-activity-events-routes.test.ts now supplies an active reviewer in the test company when updating participants. The route still rejects empty or inactive review stages.

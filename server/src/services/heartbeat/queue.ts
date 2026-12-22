@@ -4,6 +4,7 @@ import { verifyDependencyBlockedExceptionWake } from "../recovery/blocker-stall-
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
+import { isTerminalBlockerManagerWakeContext } from "../attention-source-eligibility.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import { isProcessRunAdmissionClosed, isReattachPhaseActive as isProcessReattachPhaseActive } from "./run-admission.js";
 import { continueFreshInTransaction, hasPendingFreshContinuation, isActiveAgentReviewStage, isFreshIsolatedContinuationWake, rearmLimitReachedFreshContinuationChecks, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
@@ -1986,7 +1987,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         eq(issues.id, issueId), eq(issues.companyId, run.companyId),
       )).for("update") : [];
       const ownsIssue = owner?.assigneeAgentId === run.agentId &&
-        context.wakeReason !== "source_scoped_recovery_action";
+        context.wakeReason !== "source_scoped_recovery_action" &&
+        !isTerminalBlockerManagerWakeContext(context);
       const declined = (reason: string, predecessorRunId?: string) => {
         logger.info({ runId: run.id, agentId: run.agentId, companyId: run.companyId, issueId, reason,
           ...(predecessorRunId ? { predecessorRunId } : {}) }, "claimQueuedRun: queued run declined at the issue execution claim");
@@ -2613,7 +2615,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (
       !issueExecutionBoundInClaimTx &&
       !nativeReviewContext && claimedIssueId &&
-      claimedWakeReason !== "source_scoped_recovery_action"
+      claimedWakeReason !== "source_scoped_recovery_action" &&
+      !isTerminalBlockerManagerWakeContext(claimedContext)
     ) {
       await runPostClaimStep("execution_lock_stamp", async () => {
         await db
@@ -5230,6 +5233,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               companyId: issue.companyId, runId: freshSourceRunId, trigger: "continuation_wake", delivery: "record",
               ...(explicitWakeSignal ? { explicitWake: true } : {}),
             }) : null;
+            if (fresh?.kind === "repeated_failure_blocked") return { kind: "skipped" as const };
             if (fresh?.kind !== "continued" && fresh?.kind !== "already_continued") return deferBlockedExecution(continuationHold());
             return { kind: "skipped" as const };
           }
@@ -5536,6 +5540,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               );
 
             for (const legacyRun of legacyCandidates) {
+              // Manager escalation wakes intentionally run without holding the
+              // blocker's execution lock, so a subsequent assignee wake must
+              // never adopt them onto `issues.executionRunId` or defer behind them.
+              if (isTerminalBlockerManagerWakeContext(parseObject(legacyRun.contextSnapshot))) {
+                continue;
+              }
               if (await cancelStaleScheduledRetry(legacyRun)) {
                 continue;
               }

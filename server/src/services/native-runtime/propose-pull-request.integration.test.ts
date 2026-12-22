@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -61,6 +61,8 @@ async function createTempGitWorkspace() {
   await git(["init", "-b", "main"]);
   await mkdir(path.join(dir, "src"), { recursive: true });
   await writeFile(path.join(dir, "src/index.ts"), "export const answer = 41;\n");
+  // Keep same-size edits distinct from the baseline on Git builds with second-resolution stat data.
+  await utimes(path.join(dir, "src/index.ts"), 1_600_000_000, 1_600_000_000);
   await git(["add", "."]);
   await git(["commit", "-m", "initial commit"]);
   return { dir, git };

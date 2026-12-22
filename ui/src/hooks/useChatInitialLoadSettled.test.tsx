@@ -229,6 +229,7 @@ describe("deferred sidebar/chrome/browsers queries on /chats/:agentRef", () => {
       issue_thread_interaction: 0,
       join_request: 0,
       productivity_review: 0,
+      assigned_issue: 0,
       recovery_action: 0,
       review: 0,
     },

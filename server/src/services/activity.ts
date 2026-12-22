@@ -17,7 +17,7 @@ import {
   queryActivityRetryExhaustionForRuns,
 } from "./activity-issue-queries.js";
 import { queryIssuesForRun, type KnownRunForIssues } from "./activity-run-issues.js";
-import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
@@ -40,6 +40,7 @@ import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATIO
 import { logger } from "../middleware/logger.js";
 import { inUuidArray, sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
+import { ISSUE_USER_HANDOFF_ACTION } from "./issue-participation.js";
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
 
@@ -545,6 +546,7 @@ export function activityService(db: Db) {
     const conditions: SQL[] = [
       eq(activityLog.companyId, filters.companyId),
       skillCondition,
+      ne(activityLog.action, ISSUE_USER_HANDOFF_ACTION),
       ...(needsDashboardActivityFilter ? [dashboardActivityCondition(filters.dashboardUserId)] : []),
       ...(needsConversationFilter ? [dashboardAuditConversationCondition(filters.dashboardUserId, { joinedIssues: joinsIssues })] : []),
       ...(!filters.entityType ? [sql<boolean>`${activityLog.entityType} <> 'case'`] : []),
@@ -659,6 +661,7 @@ export function activityService(db: Db) {
             ...(companyId ? [eq(activityLog.companyId, companyId)] : []),
             eq(activityLog.entityType, "issue"),
             eq(activityLog.entityId, issueId),
+            ne(activityLog.action, ISSUE_USER_HANDOFF_ACTION),
           ),
         );
       const projectBranchBase = db

@@ -2570,6 +2570,17 @@ describe("shared ACPX engine runtime behavior", () => {
       expect(signature).not.toContain(localPath);
     });
 
+    it("invalidates a referenced project when tracked vendor content changes", async () => {
+      const root = await makeTempRoot();
+      await fs.mkdir(path.join(root, "vendor"));
+      const file = path.join(root, "vendor/index.ts");
+      const resolution = { kind: "git" as const, trackedNames: ["vendor"], ignoredPaths: [] };
+      await fs.writeFile(file, "before");
+      const before = await referencedSourceContentSignature(root, resolution);
+      await fs.writeFile(file, "after");
+      expect(await referencedSourceContentSignature(root, resolution)).not.toBe(before);
+    });
+
     it("skips a Git-ignored file (exact match) so its content never affects the signature", async () => {
       const root = await makeTempRoot();
       const localPath = path.join(root, "project");

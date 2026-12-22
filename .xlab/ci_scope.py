@@ -3,6 +3,7 @@
 
     ci_scope.py plan BASE_REF [--tests-file PATH]
     ci_scope.py server-fast-build-cmd
+    ci_scope.py xlab-scripts-needed BASE_REF   (exit 0: run the .xlab tests)
 
 Reads pnpm-workspace.yaml and every workspace package.json to build the
 workspace dependency graph, then classifies the paths changed between BASE_REF
@@ -27,6 +28,7 @@ Stdlib only. Prints JSON to stdout and a short summary to stderr.
 """
 
 import fnmatch
+import functools
 import json
 import pathlib
 import re
@@ -206,6 +208,102 @@ RUNNER_BINARY_TEST_RE = re.compile(
 )
 
 
+# Paths outside .xlab/ and .tekton/ that the .xlab unit tests read from the
+# real checkout, so a change there can break them (APP-8312): every workspace
+# manifest feeds discover_workspaces(), which test_ci_scope.py plans against.
+# Any other path the .xlab sources name literally (scripts in
+# SCRIPT_WORKSPACE_MAP, server/package.json, the runner's capability contract,
+# ...) counts too; see xlab_scripts_needed().
+XLAB_SCRIPTS_PREFIXES = (".xlab/", ".tekton/")
+XLAB_SCRIPTS_EXACT = frozenset({"server/package.json"})
+
+
+# A path as the .xlab sources write one: in quotes, after a space, in a glob.
+_PATH_TOKEN_RE = re.compile(r"[A-Za-z0-9_.@+/-]+")
+
+
+@functools.lru_cache(maxsize=None)
+def _xlab_source_paths(xlab_dir=str(HERE)):
+    """Every path-like token (containing '/') in .xlab/*.py and .xlab/*.sh."""
+    tokens = set()
+    for pattern in ("*.py", "*.sh"):
+        for path in sorted(pathlib.Path(xlab_dir).glob(pattern)):
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            for token in _PATH_TOKEN_RE.findall(text):
+                if "/" in token:
+                    tokens.add(token)
+                    tokens.add(token.rstrip("."))
+    return frozenset(tokens)
+
+
+def xlab_scripts_needed(changed_paths, xlab_dir=HERE):
+    """Return the first changed path that makes the .xlab unit tests run, or None.
+
+    CI_TEST_SCOPE=changed runs `.xlab/run_xlab_tests.py` only when the change
+    touches .xlab/ or .tekton/, a full-scope path (root manifests, lockfile,
+    patches/, shared scripts), a package.json, or a file the .xlab sources name
+    literally. Otherwise the tests cannot see the change and the 77-110 s they
+    took on every pull request buys nothing.
+    """
+    paths = [p for p in changed_paths if p]
+    for path in paths:
+        if (
+            path.startswith(XLAB_SCRIPTS_PREFIXES)
+            or path.startswith(FULL_SCOPE_PREFIXES)
+            or path in FULL_SCOPE_EXACT
+            or path in XLAB_SCRIPTS_EXACT
+            or path == "package.json"
+            or path.endswith("/package.json")
+        ):
+            return path
+    named = _xlab_source_paths(str(xlab_dir))
+    for path in paths:
+        if path in named:
+            return path
+    return None
+
+
+# A test that builds paperclip-runnerd itself (`execFileSync("cargo", ...)`),
+# directly or through a file it imports with a relative `from "./..."`, needs
+# cargo on PATH although the change leaves the runner alone: dot-runner.test.ts,
+# plugin-runner-probe.test.ts, the native-runtime integration suites
+# (APP-8312). .tekton/pull-request.yaml's devshell_calls_cargo() applies the
+# same two patterns with grep and sed.
+CARGO_CALL_RE = re.compile(r"""\(\s*["'`]cargo["'`]\s*[,)]""")
+RELATIVE_FROM_RE = re.compile(r"""from\s*["'](\.\.?/[^"']*)["']""")
+JS_SOURCE_SUFFIXES = (".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs")
+
+
+def calls_cargo(path, repo_root=REPO_ROOT):
+    """True if the JS/TS file at path, or a relative import of it, runs cargo."""
+    if not path.endswith(JS_SOURCE_SUFFIXES):
+        return False
+    root = pathlib.Path(repo_root)
+
+    def read(rel):
+        try:
+            return (root / rel).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError, ValueError):
+            return None
+
+    text = read(path)
+    if text is None:
+        return False
+    if CARGO_CALL_RE.search(text):
+        return True
+    directory = path.rsplit("/", 1)[0] if "/" in path else "."
+    for spec in RELATIVE_FROM_RE.findall(text):
+        stem = spec[:-3] if spec.endswith(".js") else spec
+        for candidate in (spec, f"{stem}.ts", f"{stem}.tsx", f"{spec}.ts"):
+            imported = read(f"{directory}/{candidate}")
+            if imported is not None and CARGO_CALL_RE.search(imported):
+                return True
+    return False
+
+
 def is_non_code_path(path):
     """True if path cannot affect Node/TypeScript/Rust builds or tests."""
     if path in FULL_SCOPE_EXACT or path in INSTALL_SCOPE_EXACT:
@@ -378,6 +476,7 @@ def plan_scope(changed_paths, packages, selected_tests=(), repo_root=REPO_ROOT):
             "needs_plugin_sdk_deps": False,
             "needs_runner_ts_deps": False,
             "needs_runner_rust": False,
+            "needs_cargo": False,
         }
 
     direct_packages = set()
@@ -442,6 +541,7 @@ def plan_scope(changed_paths, packages, selected_tests=(), repo_root=REPO_ROOT):
             "needs_plugin_sdk_deps": True,
             "needs_runner_ts_deps": True,
             "needs_runner_rust": True,
+            "needs_cargo": True,
         }
 
     if not direct_packages and not standalone_dirs and not selected_tests and not install_paths:
@@ -456,6 +556,7 @@ def plan_scope(changed_paths, packages, selected_tests=(), repo_root=REPO_ROOT):
             "needs_plugin_sdk_deps": False,
             "needs_runner_ts_deps": False,
             "needs_runner_rust": False,
+            "needs_cargo": False,
         }
 
     affected = reverse_closure(direct_packages, packages)
@@ -494,6 +595,9 @@ def plan_scope(changed_paths, packages, selected_tests=(), repo_root=REPO_ROOT):
         "needs_plugin_sdk_deps": needs_plugin_sdk_deps,
         "needs_runner_ts_deps": needs_runner_ts_deps,
         "needs_runner_rust": needs_runner_rust,
+        # The toolchain test-affected must run in: the runner build, or a
+        # selected test that runs cargo itself.
+        "needs_cargo": needs_runner_rust or any(calls_cargo(test, repo_root) for test in selected_tests),
     }
 
 
@@ -552,6 +656,22 @@ def main(argv):
         print(cmd)
         return 0
 
+    if len(argv) == 3 and argv[1] == "xlab-scripts-needed":
+        # Exit 0: run the .xlab unit tests; 1: skip them. Anything else (a git
+        # error, an exception) is treated by ci.sh as "run them".
+        base_ref = argv[2]
+        try:
+            diff_base = git_lines("merge-base", base_ref, "HEAD")[0]
+        except (subprocess.CalledProcessError, IndexError):
+            diff_base = base_ref
+        changed = git_lines("diff", "--name-only", "--no-renames", diff_base, "HEAD")
+        trigger = xlab_scripts_needed(changed)
+        if trigger is None:
+            print(f"::: xlab-scripts skipped: none of the {len(changed)} changed paths touch .xlab/, .tekton/ or a file the .xlab tests read", file=sys.stderr)
+            return 1
+        print(f"::: xlab-scripts needed: {trigger} changed", file=sys.stderr)
+        return 0
+
     if len(argv) < 3 or argv[1] != "plan":
         print(__doc__.strip(), file=sys.stderr)
         return 2
@@ -581,7 +701,8 @@ def main(argv):
         f"typecheck={len(plan['typecheck_packages'])}/{len(packages)} "
         f"build={len(plan['build_packages'])}/{len(packages)} "
         f"standalone={len(plan['standalone_dirs'])} "
-        f"runner_rust={'yes' if plan['needs_runner_rust'] else 'no'}",
+        f"runner_rust={'yes' if plan['needs_runner_rust'] else 'no'} "
+        f"cargo={'yes' if plan['needs_cargo'] else 'no'}",
         file=sys.stderr,
     )
     print(json.dumps(plan))

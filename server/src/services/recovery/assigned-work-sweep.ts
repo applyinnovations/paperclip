@@ -53,6 +53,11 @@ import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
 import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON } from "../fresh-continuation-fallback.js";
 import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
+import {
+  blockIssueForRepeatedRecoveryFailure,
+  readConsecutiveDeterministicRecoveryFailure,
+  REPEATED_RECOVERY_FAILURE_CAUSE,
+} from "./deterministic-recovery-loop-breaker.js";
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import {
   isStrandedHoldAutoContinuableOwner,
@@ -912,6 +917,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       return { verdict: claimed.verdict, outcome: "repaired", retryAt: null };
     }
     const fresh = await continueFromSavedWork(issue, facts, at, claimed);
+    if (fresh?.kind === "repeated_failure_blocked") {
+      await settleContinuationActivity(claimed, claimed.reason, "not_started", { waitingFor: REPEATED_RECOVERY_FAILURE_CAUSE });
+      return { verdict: claimed.verdict, outcome: "left_to_hold_owner", retryAt: null };
+    }
     if (fresh?.kind === "continued") {
       await settleContinuationActivity(claimed, claimed.reason, "queued", { continuedFromSavedWork: "true" });
       return { verdict: claimed.verdict, outcome: "repaired", retryAt: claimed.nextCheckAt };
@@ -1196,6 +1205,13 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         const recent = attempts.continuations;
         const allowance = continuationAllowance(attempts.started, at, attempts.all);
         if (!allowance.allowed) return { kind: allowance.capped ? "capped" as const : "spaced" as const, retryAt: allowance.retryAt };
+        const repeated = await readConsecutiveDeterministicRecoveryFailure(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id });
+        if (repeated.tripped) {
+          await blockIssueForRepeatedRecoveryFailure(tx as unknown as Db, {
+            companyId: issue.companyId, issueId: issue.id, streak: repeated, now: at,
+          });
+          return { kind: "changed" as const };
+        }
         let restoredTo: Claimed["restoredTo"] = null;
         let restoredStatusVersion: number | null = null;
         let resolvedHold: ResolvedHoldSnapshot | null = null;

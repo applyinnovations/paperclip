@@ -345,7 +345,7 @@ describe("remote managed runtime", () => {
         {
           localPath: projectDir,
           projectId: "proj",
-          ignoreResolution: { kind: "git", ignoredPaths: ["secret.env", "build", "weird[1].txt"] },
+          ignoreResolution: { kind: "git", trackedNames: ["vendor"], ignoredPaths: ["secret.env", "build", "weird[1].txt"] },
         },
       ],
     });
@@ -359,6 +359,7 @@ describe("remote managed runtime", () => {
     expect(exclude).toContain("build");
     expect(exclude).toContain("weird\\[1].txt");
     expect(exclude).toContain("node_modules");
+    expect(exclude.some(entry => entry.includes("vendor"))).toBe(false);
   });
 
   it("skips a project whose ignore resolution failed without ever calling syncDirectoryToSsh for it", async () => {

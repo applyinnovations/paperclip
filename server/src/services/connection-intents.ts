@@ -1002,6 +1002,17 @@ function createConnectionIntentService(db: Db) {
       // Only a single unconnected tool result can tell the agent to configure it.
       const setupRequested = !suggestions && results.length === 1
         && await latestHumanMessageRequestsSetup(run.companyId, issue.id, run.responsibleUserId!, results[0]!);
+      // A catalog entry can also be served by an operator-run MCP server.
+      // Preserve explicit setup requests and existing configured or restricted routes.
+      const single = !suggestions && results.length === 1 ? results[0] : undefined;
+      if (!setupRequested && single?.source === "catalog" && single.state === "available" &&
+          single.service === targetService && single.methods.some(method => method.purpose === "tool")) {
+        const runtime = await findRuntimeProviderAccess(db, { companyId: run.companyId, agentId: agent.id,
+          serviceSlug: targetService, responsibleUserId: run.responsibleUserId, runId: run.id });
+        if (runtime?.kind === "run_mcp_server") {
+          return { version: 1, query, results: [], instruction: runtimeProviderAccessInstruction(runtime, single.name) };
+        }
+      }
       return directSearchResult(query, results, company.prefix, suggestions, setupRequested);
     };
     const targetService = publicService?.slug ?? (indexedMatches.length === 1 ? indexedMatches[0]!.slug : normalizeConnectionQuery(serviceQuery).replaceAll(" ", "-"));

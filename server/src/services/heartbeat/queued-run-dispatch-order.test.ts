@@ -421,13 +421,13 @@ describe("deep per-agent queue: a recovery burst behind 20 busy slots (paperclip
     expect(started[0]!.wakeReason).toBe("issue_assigned");
   });
 
-  it("prioritizes interactive human chat wakes ahead of background issue_monitor_due, timer, and routine wakes even on person tasks without starving them", () => {
+  it("within a priority band, prioritizes interactive human chat wakes ahead of background issue_monitor_due, timer, and routine wakes even on person tasks without starving them", () => {
     const monitorOnPersonTask = make({
       wakeReason: "issue_monitor_due",
       requestedByUser: false,
       personTask: true,
       readinessRank: 0,
-      priorityRank: 0,
+      priorityRank: 2,
       createdAt: clock("07:10"),
     });
     const timerOnPersonTask = make({
@@ -435,7 +435,7 @@ describe("deep per-agent queue: a recovery burst behind 20 busy slots (paperclip
       requestedByUser: false,
       personTask: true,
       readinessRank: 0,
-      priorityRank: 0,
+      priorityRank: 2,
       createdAt: clock("07:15"),
     });
     const routineBackground = make({
@@ -443,7 +443,7 @@ describe("deep per-agent queue: a recovery burst behind 20 busy slots (paperclip
       requestedByUser: false,
       personTask: false,
       readinessRank: 0,
-      priorityRank: 0,
+      priorityRank: 2,
       createdAt: clock("07:20"),
     });
     const chatComment = make({
@@ -472,6 +472,12 @@ describe("deep per-agent queue: a recovery burst behind 20 busy slots (paperclip
     });
 
     const queue = [monitorOnPersonTask, timerOnPersonTask, routineBackground, chatReopen, userAssigned, chatComment];
+    const criticalMonitor = { ...monitorOnPersonTask, priorityRank: 0 };
+    const mixed = [chatComment, criticalMonitor];
+    const counters = { now: at, startsSinceRecovery: 0, startsSinceOldest: 0 };
+    expect(orderQueuedRunsForDispatch(mixed, counters)[0]?.id).toBe(criticalMonitor.id);
+    expect(queuedRunDispatchLine(mixed, counters)[0]?.id).toBe(criticalMonitor.id);
+
     const ordered = orderQueuedRunsForDispatch(queue, { now: at, startsSinceRecovery: 0, startsSinceOldest: 0 });
     expect(ordered.slice(0, 3).map((entry) => entry.id)).toEqual([chatComment.id, chatReopen.id, userAssigned.id]);
     expect(queuedRunDispatchLine(queue, { now: at, startsSinceRecovery: 0, startsSinceOldest: 0 }).slice(0, 3).map((entry) => entry.id)).toEqual([

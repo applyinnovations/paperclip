@@ -118,8 +118,9 @@ export const SOURCE_RANK: Record<AttentionSourceKind, number> = {
   decision: 6,
   issue_thread_interaction: 7,
   review: 8,
-  productivity_review: 9,
-  join_request: 10,
+  assigned_issue: 9,
+  productivity_review: 10,
+  join_request: 11,
 };
 
 const DAY_MS = 86_400_000;

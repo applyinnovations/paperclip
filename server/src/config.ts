@@ -120,6 +120,12 @@ export interface Config extends StorageConfig {
   heartbeatRunEventRetentionDays: number;
   /** Hours after which high-volume streaming/tool `heartbeat_run_events` rows are pruned early; 0 disables. */
   heartbeatRunEventVerboseRetentionHours: number;
+  pluginWebhookDeliveryRetentionEnabled: boolean;
+  pluginWebhookDeliveryRetentionDryRun: boolean;
+  /** Days a successful plugin webhook delivery row is kept (floor 1). */
+  pluginWebhookDeliverySettledRetentionDays: number;
+  /** Days a failed or abandoned plugin webhook delivery row is kept (floor 3). */
+  pluginWebhookDeliveryFailedRetentionDays: number;
   gitRestorePointRetentionDays: number;
   gitRestorePointsEnabled: boolean;
   gitRestorePointTerminalDelayDays: number;
@@ -377,6 +383,16 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     nonNegativeIntegerEnv("PAPERCLIP_RUN_USAGE_RECEIPT_RETENTION_TIER_B_DAYS", 90));
   const heartbeatRunEventRetentionDays = nonNegativeIntegerEnv("PAPERCLIP_HEARTBEAT_RUN_EVENT_RETENTION_DAYS", 2);
   const heartbeatRunEventVerboseRetentionHours = nonNegativeIntegerEnv("PAPERCLIP_HEARTBEAT_RUN_EVENT_VERBOSE_RETENTION_HOURS", 12);
+  // `plugin_webhook_deliveries` is a bounded delivery log: successful rows are
+  // kept 3 days (at least 1), failed and abandoned rows 14 days (at least 3).
+  const pluginWebhookDeliverySettledRetentionDays = Math.max(
+    1,
+    nonNegativeIntegerEnv("PAPERCLIP_PLUGIN_WEBHOOK_DELIVERY_SETTLED_RETENTION_DAYS", 3),
+  );
+  const pluginWebhookDeliveryFailedRetentionDays = Math.max(
+    3,
+    nonNegativeIntegerEnv("PAPERCLIP_PLUGIN_WEBHOOK_DELIVERY_FAILED_RETENTION_DAYS", 14),
+  );
   const bindValidationErrors = validateConfiguredBindMode({
     deploymentMode,
     deploymentExposure,
@@ -446,6 +462,10 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     runUsageReceiptRetentionTierBDays,
     heartbeatRunEventRetentionDays,
     heartbeatRunEventVerboseRetentionHours,
+    pluginWebhookDeliveryRetentionEnabled: process.env.PAPERCLIP_PLUGIN_WEBHOOK_DELIVERY_RETENTION_ENABLED !== "false",
+    pluginWebhookDeliveryRetentionDryRun: process.env.PAPERCLIP_PLUGIN_WEBHOOK_DELIVERY_RETENTION_DRY_RUN === "true",
+    pluginWebhookDeliverySettledRetentionDays,
+    pluginWebhookDeliveryFailedRetentionDays,
     serveUi:
       process.env.SERVE_UI !== undefined
         ? process.env.SERVE_UI === "true"

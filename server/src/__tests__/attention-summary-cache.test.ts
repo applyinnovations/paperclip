@@ -26,6 +26,7 @@ function makeSummary(totalCount: number, nextSnoozeAt: string | null = null): At
       join_request: 0,
       recovery_action: 0,
       productivity_review: 0,
+      assigned_issue: 0,
       blocker_attention: 0,
       review: 0,
       ai_connection_limit: 0,

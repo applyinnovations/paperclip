@@ -408,10 +408,12 @@ describe("planPluginWorkerSandbox", () => {
 
   it("sets NODE_OPTIONS=--disable-sigusr1 for every other Node process in the production image", () => {
     const dockerfile = fs.readFileSync(path.join(FIXTURES_DIR, "../../../../Dockerfile"), "utf8");
-    const production = dockerfile.slice(dockerfile.indexOf("AS production"), dockerfile.indexOf("\nFROM ", dockerfile.indexOf("AS production")));
+    const start = dockerfile.search(/^FROM\s+\S+\s+AS\s+production[ \t]*$/im);
+    expect(start).toBeGreaterThanOrEqual(0);
+    const after = dockerfile.slice(start);
+    const [production] = after.split(/\nFROM /i);
     expect(production).toMatch(/^ENV NODE_OPTIONS=--disable-sigusr1$/m);
     // No later stage may replace it (the cloud image builds FROM production).
-    const after = dockerfile.slice(dockerfile.indexOf("AS production"));
     const values = [...after.matchAll(/NODE_OPTIONS=([^\s\\]+)/g)].map((m) => m[1]);
     expect(values.length).toBeGreaterThan(0);
     expect(new Set(values)).toEqual(new Set(["--disable-sigusr1"]));

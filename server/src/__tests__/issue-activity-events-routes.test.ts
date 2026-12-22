@@ -102,7 +102,9 @@ function registerModuleMocks() {
     }),
     accessService: () => mockAccessService,
     agentService: () => ({
-      getById: vi.fn(async () => null),
+      getById: vi.fn(async (id: string) => id === "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+        ? { id, companyId: "company-1", status: "active" }
+        : null),
     }),
     companySkillService: () => ({
       completeTestRunForIssue: vi.fn(async () => null),
@@ -733,7 +735,7 @@ describe("issue activity event routes", () => {
       .patch("/api/issues/11111111-1111-4111-8111-111111111111")
       .send({ executionPolicy: nextPolicy });
 
-    expect(res.status).toBe(200);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
     await vi.waitFor(() => {
       expect(mockLogActivity).toHaveBeenCalledWith(
         expect.anything(),

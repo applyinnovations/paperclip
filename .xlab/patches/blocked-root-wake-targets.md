@@ -1,6 +1,6 @@
 # Blocked roots name their wake target: `unblockDescriptor.wakeTarget`, prose-only self-wait guard, and dead-root metrics
 
-- Branch: `APP-6686-build-unblockdescriptor-wake-targets-prose-wait-guard-and-dead-root-metrics-paperclip`, `fix/qualification-f415a7f` ([#431](https://github.com/applyinnovations/paperclip/pull/431)), `APP-8009-build-eliminate-orphaned-failed-run-blocked-roots-false-blockingtreelive-true-on-0-blocker-roots-stuck-user-ass` ([PR for APP-8009](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+head%3AAPP-8009-build-eliminate-orphaned-failed-run-blocked-roots-false-blockingtreelive-true-on-0-blocker-roots-stuck-user-ass))
+- Branch: `APP-6686-build-unblockdescriptor-wake-targets-prose-wait-guard-and-dead-root-metrics-paperclip`, `fix/qualification-f415a7f` ([#431](https://github.com/applyinnovations/paperclip/pull/431)), `APP-8009-build-eliminate-orphaned-failed-run-blocked-roots-false-blockingtreelive-true-on-0-blocker-roots-stuck-user-ass` ([PR for APP-8009](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+head%3AAPP-8009-build-eliminate-orphaned-failed-run-blocked-roots-false-blockingtreelive-true-on-0-blocker-roots-stuck-user-ass)) ([#506](https://github.com/applyinnovations/paperclip/pull/506))
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: upstream-pr — generic blocked-issue liveness behaviour with no deployment knowledge; additive optional field in an existing jsonb column
 
@@ -65,3 +65,5 @@ No plugin hook controls them. No migration is required.
 - Upstream's pre-probe (`issue-blocker-attention-probe.ts`) resolves zero-edge roots in one query. It now also returns `has_live_path`, using the same `liveBlockedRootCondition` as `liveBlockedRootIds`, so a stale queued wake no longer covers a root and the fast path needs no extra read. Wake-target diagnostics run on both the fast path and the full path.
 - Upstream batches recovery readiness in `disposition-repair.ts` (`readActiveRecoveryReadinessBatch`). A blocked-root escalation passes `wakesRequestedAfter`, so only a wake requested after it counts as a new source path, as `sourceHasNewPathOutsideRecoveryAction` did.
 - `issue-blocker-attention.test.ts`: the zero-edge probe case passes roots carrying their descriptor and monitor. The single-query BFS case leaves the one bounded live-root read out of its count.
+
+Checkpoint `1aadbd1962a8` (APP-8149). issue-summaries-routes.test.ts now checks that a queued assignment alone leaves a blocked root needing attention, alongside the running and stale cases.

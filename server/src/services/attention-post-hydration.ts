@@ -1,7 +1,7 @@
-import { and, eq, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, decisionTrainingExamples } from "@paperclipai/db";
+import { activityLog, agents, authUsers, decisionTrainingExamples } from "@paperclipai/db";
 import type {
   AttentionDetailImage,
   AttentionItem,
@@ -89,6 +89,7 @@ export type AttentionPresentationBundle = {
   pageImageMap: Map<string, AttentionDetailImage[]>;
   pagePlanDocMap: Map<string, PlanDocumentSummary>;
   pageBlockingMap: Map<string, BlockingIssueSummary>;
+  assignerUserNameById: Map<string, string>;
   agentNameById: Map<string, string>;
   exampleBySource: Map<string, string>;
   hasTrainable: boolean;
@@ -211,6 +212,7 @@ export async function loadAttentionPresentationBundle(params: {
   const pageImageIssueIds: string[] = [];
   const pagePlanDocIssueIds: string[] = [];
   const pageBlockedOwnerIssueIds: string[] = [];
+  const assignerIds = new Set<string>();
   const pageAgentIds: string[] = [];
   const pageInteractionIds: string[] = [];
   const trainableApprovals: string[] = [];
@@ -233,6 +235,10 @@ export async function loadAttentionPresentationBundle(params: {
     if (blockedOwner) pageBlockedOwnerIssueIds.push(blockedOwner.id);
     const originAgentId = readMetadataAgentId(item);
     if (originAgentId) pageAgentIds.push(originAgentId);
+    if (item.sourceKind === "assigned_issue") {
+      const userId = item.subject.metadata?.assignedByUserId;
+      if (typeof userId === "string") assignerIds.add(userId);
+    }
     if (item.decideByAttribution?.agentId) pageAgentIds.push(item.decideByAttribution.agentId);
     if (item.sourceKind === "issue_thread_interaction") {
       pageInteractionIds.push(item.subject.id);
@@ -307,6 +313,7 @@ export async function loadAttentionPresentationBundle(params: {
     pagePlanDocMap,
     pageBlockingMap,
     agentNameById,
+    assigners,
     examples,
     pageInteractionById,
     googleRestrictedInteractionIds,
@@ -332,6 +339,9 @@ export async function loadAttentionPresentationBundle(params: {
             return preloadedAgentNames;
           })
       : Promise.resolve(preloadedAgentNames),
+    assignerIds.size > 0
+      ? readDb.select({ id: authUsers.id, name: authUsers.name }).from(authUsers).where(inArray(authUsers.id, [...assignerIds]))
+      : Promise.resolve([]),
     loadTrainingExamples(),
     pageInteractionIds.length > 0
       ? issueThreadInteractionService(readDb).listByIds(companyId, pageInteractionIds, {
@@ -350,6 +360,7 @@ export async function loadAttentionPresentationBundle(params: {
     pagePlanDocMap,
     pageBlockingMap,
     agentNameById,
+    assignerUserNameById: new Map(assigners.map(row => [row.id, row.name.trim()])),
     exampleBySource: new Map(examples.map((row) => [`${row.sourceKind}:${row.sourceId}`, row.id])),
     hasTrainable: trainableApprovals.length > 0 || trainableInteractions.length > 0,
     pageInteractionById,
@@ -462,6 +473,12 @@ export function applyAttentionPresentationBundle(params: {
         : requesterUserId
           ? { kind: "user" as const, id: requesterUserId, name: null }
           : null;
+    if (item.sourceKind === "assigned_issue") {
+      const userName = requesterUserId ? bundle.assignerUserNameById.get(requesterUserId) ?? null : null;
+      const assignerName = originAgentName?.trim() || userName;
+      item.whyNow = assignerName ? `Assigned to you by ${assignerName}` : "Assigned to you";
+      if (item.requester?.kind === "user") item.requester.name = userName;
+    }
     if (item.decideByAttribution?.agentId) {
       item.decideByAttribution = {
         ...item.decideByAttribution,
