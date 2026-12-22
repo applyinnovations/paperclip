@@ -598,6 +598,87 @@ describe("decideQueuedRunStaleness", () => {
     };
     expect(decideQueuedRunStaleness(facts, NOW)).toEqual({ stale: false });
   });
+
+  describe("terminal-blocker manager escalation gate (APP-2322)", () => {
+    const inReviewParticipant = {
+      isInReview: true,
+      hasParticipant: true,
+      participantIsAgent: true,
+      participantAgentId: "owner-agent",
+      currentStageType: "review",
+      currentParticipant: { type: "agent", agentId: "owner-agent" },
+    };
+
+    it("authorizes a verified non-assignee manager wake across ownership, review-participant, and ai-connection-wait lock checks", () => {
+      const queued: QueuedRunFacts = {
+        ...baseStalenessFacts(),
+        runAgentId: "manager-agent",
+        issueStatus: "in_review",
+        issueAssigneeAgentId: "owner-agent",
+        issueExecutionRunId: null,
+        retryReasonKind: "ai_connection_wait",
+        reviewParticipant: inReviewParticipant,
+        terminalBlockerManagerWake: "authorized",
+      };
+      expect(decideQueuedRunStaleness(queued, NOW)).toEqual({ stale: false });
+
+      const retry = {
+        ...baseGateFacts(),
+        runAgentId: "manager-agent",
+        issueStatus: "in_review",
+        issueAssigneeAgentId: "owner-agent",
+        issueExecutionRunId: null,
+        retryReasonKind: "ai_connection_wait" as const,
+        enforceIssueExecutionLock: true,
+        reviewParticipant: inReviewParticipant,
+        terminalBlockerManagerWake: "authorized" as const,
+      };
+      expect(decideScheduledRetryGate(retry, NOW)).toEqual({ allowed: true });
+    });
+
+    it("cancels a stale manager wake even if the blocker was reassigned to the manager before dispatch", () => {
+      const staleToManager: QueuedRunFacts = {
+        ...baseStalenessFacts(),
+        runAgentId: "manager-agent",
+        issueStatus: "todo",
+        issueAssigneeAgentId: "manager-agent",
+        terminalBlockerManagerWake: "stale",
+      };
+      expect(decideQueuedRunStaleness(staleToManager, NOW)).toMatchObject({
+        stale: true,
+        errorCode: "issue_assignee_changed",
+      });
+      expect(decideScheduledRetryGate({
+        ...baseGateFacts(),
+        runAgentId: "manager-agent",
+        issueStatus: "todo",
+        issueAssigneeAgentId: "manager-agent",
+        terminalBlockerManagerWake: "stale",
+      }, NOW)).toMatchObject({
+        allowed: false,
+        errorCode: "issue_reassigned",
+      });
+    });
+
+    it.each([
+      { issueStatus: "done", queuedCode: "issue_terminal_status", retryCode: "issue_terminal_status" },
+      { issueStatus: "cancelled", queuedCode: "issue_terminal_status", retryCode: "issue_cancelled" },
+      { issueStatus: "backlog", queuedCode: "issue_deferred", retryCode: "issue_reassigned" },
+    ])("maps stale manager wake on $issueStatus blocker to $queuedCode / $retryCode", ({ issueStatus, queuedCode, retryCode }) => {
+      expect(decideQueuedRunStaleness({
+        ...baseStalenessFacts(),
+        issueStatus,
+        issueAssigneeAgentId: "owner-agent",
+        terminalBlockerManagerWake: "stale",
+      }, NOW)).toMatchObject({ stale: true, errorCode: queuedCode });
+      expect(decideScheduledRetryGate({
+        ...baseGateFacts(),
+        issueStatus,
+        issueAssigneeAgentId: "owner-agent",
+        terminalBlockerManagerWake: "stale",
+      }, NOW)).toMatchObject({ allowed: false, errorCode: retryCode });
+    });
+  });
 });
 
 describe("native replacement execution authority", () => {

@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import { grantTaskAssignment } from "../../__tests__/helpers/task-assignment.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, and } from "drizzle-orm";
-import { activityLog, agents, authUsers, companyMemberships, companies, createDb, heartbeatRuns, issues, issueComments } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, companies, createDb, heartbeatRuns, issues, issueComments } from "@paperclipai/db";
+import { ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON } from "@paperclipai/shared";
+import { terminalBlockerManagerWakeKey } from "../attention-source-eligibility.js";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { issueService } from "../issues.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
@@ -220,6 +222,126 @@ describe("runner task reassignment", () => {
     await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, f.runId));
     await expect(f.authority.execute(f.call)).rejects.toThrow("binding_not_authorized");
     expect((await f.target()).assigneeAgentId).toBe(f.agentId);
+  });
+
+  // APP-2322: a verified manager escalation run runs without holding issues.executionRunId
+  // and must be able to read, comment on, and reassign the stalled blocker itself.
+  it("allows a verified terminal-blocker manager escalation run to read, comment, and reassign the stalled blocker without holding executionRunId", async () => {
+    const f = await fixture("todo");
+    const stalledOwner = randomUUID();
+    const blockerId = randomUUID();
+    const managerRunId = randomUUID();
+    await db.insert(agents).values({
+      id: stalledOwner, companyId: f.companyId, name: "Stalled Owner", role: "engineer",
+      status: "active", adapterType: "paperclip_runner", reportsTo: f.agentId,
+    });
+    await db.insert(issues).values({
+      id: blockerId, companyId: f.companyId, title: "Stalled blocker", status: "todo",
+      assigneeAgentId: stalledOwner, executionRunId: null, checkoutRunId: null,
+    });
+    const managerContext = {
+      issueId: blockerId,
+      taskId: blockerId,
+      wakeReason: ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON,
+      terminalBlockerStranded: {
+        terminalIssueId: blockerId,
+        escalation: { ownerAgentId: stalledOwner, ownerAgentName: "Stalled Owner", cause: "auto_wake_exhausted", ownerWakeAttempts: 2 },
+      },
+    };
+    const [wake] = await db.insert(agentWakeupRequests).values({
+      companyId: f.companyId,
+      agentId: f.agentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON,
+      requestedByActorType: "system",
+      requestedByActorId: "issue-terminal-blocker-auto-wake",
+      payload: { issueId: blockerId },
+      idempotencyKey: terminalBlockerManagerWakeKey(blockerId, `todo.0.${stalledOwner}`),
+      status: "claimed",
+    }).returning();
+    await db.insert(heartbeatRuns).values({
+      id: managerRunId,
+      companyId: f.companyId,
+      agentId: f.agentId,
+      status: "running",
+      runtimeMode: "native",
+      nativeIssueId: blockerId,
+      wakeupRequestId: wake!.id,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      contextSnapshot: managerContext,
+    });
+    await db.update(agentWakeupRequests).set({ runId: managerRunId }).where(eq(agentWakeupRequests.id, wake!.id));
+
+    const managerAuthority = new PaperclipRunnerToolAuthority(db, {
+      ...f.binding,
+      issueId: blockerId,
+      runId: managerRunId,
+    });
+
+    // Manager can read task context and comment without owning assigneeAgentId or executionRunId.
+    const contextResult = await managerAuthority.execute({ tool: "get_task_context", callId: "read-blocker", arguments: {} });
+    expect(contextResult).toBeDefined();
+    await managerAuthority.execute({
+      tool: "comment_on_task",
+      callId: "note-escalation",
+      arguments: { body: "Reassigning stalled blocker to unblock downstream work.", idempotencyKey: "note-escalation" },
+    });
+
+    // Manager can reassign the stalled blocker itself and retry idempotently.
+    const reassignCall = {
+      tool: "reassign_task",
+      callId: "reassign-blocker",
+      arguments: {
+        taskId: blockerId,
+        assigneeActorId: f.nextId,
+        expectedAssigneeActorId: stalledOwner,
+        expectedStatusVersion: 0,
+        reason: "Escalated after 2 auto-wakes with no progress; reassigning to unblock.",
+        idempotencyKey: "reassign-blocker",
+      },
+    };
+    const receipt = await managerAuthority.execute(reassignCall);
+    await expect(managerAuthority.execute({ ...reassignCall, callId: "reassign-blocker-retry" })).resolves.toEqual(receipt);
+    const [updatedBlocker] = await db.select().from(issues).where(eq(issues.id, blockerId));
+    expect(updatedBlocker).toMatchObject({
+      assigneeAgentId: f.nextId,
+      status: "todo",
+      statusVersion: 1,
+      executionRunId: null,
+      checkoutRunId: null,
+    });
+    expect(f.enqueueWakeup).toHaveBeenCalledWith(f.nextId, expect.objectContaining({
+      issueStateGuard: { statuses: ["todo"], assigneeAgentId: f.nextId, statusVersion: 1 },
+    }));
+
+    // Spoofed non-assignee run without a verified system manager wake receipt is rejected.
+    const spoofedRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: spoofedRunId,
+      companyId: f.companyId,
+      agentId: f.agentId,
+      status: "running",
+      runtimeMode: "native",
+      nativeIssueId: blockerId,
+      wakeupRequestId: null,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      contextSnapshot: managerContext,
+    });
+    const spoofedAuthority = new PaperclipRunnerToolAuthority(db, {
+      ...f.binding,
+      issueId: blockerId,
+      runId: spoofedRunId,
+    });
+    await expect(spoofedAuthority.execute({ tool: "get_task_context", callId: "spoof-read", arguments: {} }))
+      .rejects.toThrow("binding_not_authorized");
+    await expect(spoofedAuthority.execute({
+      ...reassignCall,
+      callId: "spoof-write",
+      arguments: { ...reassignCall.arguments, expectedAssigneeActorId: f.nextId, expectedStatusVersion: 1, idempotencyKey: "spoof-write" },
+    })).rejects.toThrow("binding_not_authorized");
   });
 
 });
