@@ -251,6 +251,11 @@ async function handle(message) {
       authMethods: [{ id: "oauth-personal" }, { id: "gemini-api-key" }] } });
   }
   if (method === "session/new") {
+    if (scenario === "rpc-auth" || scenario === "rpc-internal") {
+      write({ jsonrpc: "2.0", id, error: { code: -32000, message: "Internal error ya29.private",
+        data: { status: scenario === "rpc-auth" ? 401 : 500, details: "startup Bearer private" } } });
+      return;
+    }
     state.sessionId = "e6536314-e108-4ecd-a0cf-efa59061510d"; state.cwd = params.cwd;
     write({ jsonrpc: "2.0", id, result: { sessionId: state.sessionId,
       models: { availableModels: MODELS.map(modelId => ({ modelId })), currentModelId: "gemini-4-argon-medium" },

@@ -9,7 +9,9 @@ import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.
 import * as quotaReader from "./antigravity-quota.js";
 import { AntigravityAcpError, openAntigravityAcpRuntime } from "./antigravity-acp-runtime.js";
 import { ANTIGRAVITY_RUNTIME_VERSION } from "./generated-profiles.js";
-import { acpxTerminalResult } from "./provider-failure.js";
+import { providerFailureFromError } from "../provider-failure.js";
+import { AntigravityRpcError } from "./antigravity-acp-connection.js";
+import { acpxProviderFailure, acpxTerminalResult } from "./provider-failure.js";
 import { QUALIFIED_ACPX_PROFILES } from "./qualified-profiles.js";
 import { acpxProviderSessionIdentity } from "./recovery-identity.js";
 import { AcpxRuntimeHost, type AcpxRuntimePortOpenOptions } from "./runtime-host.js";
@@ -20,7 +22,7 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })));
 });
 
-async function makeFixture(scenario = "ok") {
+async function makeFixture(scenario = "ok", rejection?: { method: string; error: Record<string, unknown> }) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-antigravity-acp-runtime-")));
   roots.push(root);
   const cwd = join(root, "workspace");
@@ -58,6 +60,11 @@ rl.on('line', line => {
     return;
   }
   const { id, method, params = {} } = msg;
+  const rejection = ${JSON.stringify(rejection ?? null)};
+  if (method === rejection?.method) {
+    write({ jsonrpc: '2.0', id, error: rejection.error });
+    return;
+  }
   if (method === 'initialize') {
     write({
       jsonrpc: '2.0', id,
@@ -597,6 +604,66 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.30 ordinary turns)", ()
       expect(await turn.result).toMatchObject({ status: "failed", error: { code: "ANTIGRAVITY_MODE_DRIFT", retryable: false } });
     } finally {
       await driftRt.close({ reason: "test" });
+    }
+  });
+
+  for (const method of ["session/new", "session/resume"]) {
+    it.each([
+      ["Authentication required", {}, true],
+      ["UNAUTHENTICATED", {}, true],
+      ["invalid_grant", {}, true],
+      ["HTTP 401", {}, true],
+      ["Internal error", { authMethods: [{ id: "oauth" }] }, true],
+      ["Internal error: language server startup failed", {}, false],
+      ["author lookup failed", {}, false],
+    ] as const)(`${method} classifies %s with %j`, async (message, data, auth) => {
+      const { openOptions, stateDirectory, cwd } = await makeFixture("rpc", { method, error: {
+        code: -32000, message: message + " Bearer private-header ya29.private-access",
+        data: { ...data, reason: "startup 1//private-refresh private-env", client_secret: "private-client" },
+      } });
+      const resume = method === "session/resume";
+      const path = join(stateDirectory, "antigravity-session.json");
+      const saved = JSON.stringify({ cwd, sessionId: "saved", readOnly: false });
+      if (resume) await writeFile(path, saved);
+      const options = openOptions({
+        launchEnvironment: { ...openOptions().launchEnvironment, CUSTOM_TOKEN: "private-env" },
+        ...(resume ? { resumeIdentity: { acpxRecordId: "saved", backendSessionId: "saved", agentSessionId: "saved" } } : {}),
+      });
+      const err = await openAntigravityAcpRuntime(options, { awaitProviderOwnership: async () => undefined })
+        .catch((error: unknown) => error);
+      expect(err).toBeInstanceOf(resume && !auth ? AntigravitySavedStateIncompatibleError : AntigravityAcpError);
+      expect(err).toMatchObject({ code: auth ? "ANTIGRAVITY_AUTH_REQUIRED"
+        : resume ? "ANTIGRAVITY_SAVED_STATE_INCOMPATIBLE" : "ANTIGRAVITY_RPC_ERROR" });
+      const failure = providerFailureFromError(err) ?? acpxProviderFailure(err, "antigravity", "startup");
+      if (auth || !resume) expect(failure?.category).toBe(auth ? "authentication" : "unknown");
+      else expect(failure?.category).not.toBe("authentication");
+      const diagnostic = err instanceof AntigravitySavedStateIncompatibleError ? err.message : (err as { diagnostic: string }).diagnostic;
+      for (const part of [method, "-32000", message, "startup", "[REDACTED]"]) expect(diagnostic).toContain(part);
+      if (!auth) expect((err as Error).message).toContain(message);
+      expect(JSON.stringify([diagnostic, (err as Error).message, failure])).not.toContain("private-");
+      if (resume) expect(await readFile(path, "utf8")).toBe(saved);
+    });
+  }
+
+  it("redacts the original RPC exception before truncating its message and data", () => {
+    const err = new AntigravityRpcError("initialize", {
+      code: -32603, message: 'Basic dXNlcjpwYXNz Bearer private-header ya29.private-access 1//private-refresh AIzaprivate-key-123456789 eyJprivate.eyJprivate.private {"access_token":"private-access"}',
+      data: { details: "refresh_token=private-refresh client_secret=private-client", reason: "x".repeat(10000) },
+    });
+    expect(err.message).toContain("-32603");
+    expect(err.message).toContain("[REDACTED]");
+    expect(err.message).not.toMatch(/private|dXNlcj/);
+    expect(err.message.length).toBeLessThanOrEqual(4000);
+  });
+
+  it("redacts JSON and key/value credentials in provider text and omits unrelated data", () => {
+    for (const key of ["access_token", "refresh_token", "id_token", "client_secret", "api_key", "authorization", "token", "secret", "password"]) {
+      const err = new AntigravityRpcError("session/prompt", {
+        code: -32000, message: JSON.stringify({ [key]: 'private "quoted" value' }),
+        data: { details: `failed ${key}=private-value`, prompt: "private prompt" },
+      });
+      expect(err.message).toContain("failed");
+      expect(err.message).not.toMatch(/private|quoted|value/);
     }
   });
 

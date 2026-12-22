@@ -29,6 +29,7 @@ export const ANTIGRAVITY_SWARM_MCP_SERVER = "paperclip";
 
 export type AntigravitySwarmErrorCode =
   | "ANTIGRAVITY_SWARM_UNAVAILABLE"
+  | "ANTIGRAVITY_SWARM_RPC_ERROR"
   | "ANTIGRAVITY_SWARM_SIGN_IN_REQUIRED"
   | "ANTIGRAVITY_SWARM_RECEIPT_MISMATCH"
   | "ANTIGRAVITY_SWARM_WORKSPACE_ESCAPE"
@@ -39,6 +40,7 @@ export type AntigravitySwarmErrorCode =
 const CATEGORY: Record<AntigravitySwarmErrorCode, ProviderFailure["category"]> = {
   // Each of these needs the person to change something; a plain Retry meets the same refusal.
   ANTIGRAVITY_SWARM_UNAVAILABLE: "invalid_request",
+  ANTIGRAVITY_SWARM_RPC_ERROR: "unknown",
   ANTIGRAVITY_SWARM_SIGN_IN_REQUIRED: "authentication",
   ANTIGRAVITY_SWARM_RECEIPT_MISMATCH: "unknown",
   ANTIGRAVITY_SWARM_WORKSPACE_ESCAPE: "unknown",
