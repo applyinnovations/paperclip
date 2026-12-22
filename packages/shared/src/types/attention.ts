@@ -16,6 +16,7 @@ export const ATTENTION_SOURCE_KINDS = [
   "productivity_review",
   "blocker_attention",
   "review",
+  "assigned_issue",
   "failed_run",
   "budget_alert",
   "agent_error_alert",
@@ -524,6 +525,7 @@ export type AttentionCardType =
   | "tool_access"
   | "connect_service"
   | "review_task"
+  | "assigned_task"
   | "failed_run"
   | "budget_stop"
   | "blocked_task"
@@ -554,6 +556,7 @@ export function attentionCardType(item: Pick<AttentionItem, "sourceKind" | "subj
     case "approval": return "board_approval";
     case "join_request": return "join_request";
     case "review": return metadata.reviewAttentionState === "stalled" ? "blocked_task" : "review_task";
+    case "assigned_issue": return "assigned_task";
     case "blocker_attention": return "blocked_task";
     case "failed_run":
     case "agent_error_alert": return "failed_run";

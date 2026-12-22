@@ -320,6 +320,8 @@ export type IssueHandoffFacts = {
   assignedAt: SQL;
   /** Effective human assigner (latest handoff row's assignedByUserId, else issue.created_by_user_id when created_by_agent_id is null). */
   assignedByUserId: SQL;
+  /** Effective agent assigner (latest handoff row's agent_id, else issue.created_by_agent_id). */
+  assignedByAgentId?: SQL;
 };
 
 export type IssueHandoffSourceRef = {
@@ -333,9 +335,10 @@ export type IssueHandoffSourceRef = {
 /**
  * Single canonical expression for an issue's effective human handoff:
  * the latest `issue.user_handoff` activity row matching the current
- * `assignee_user_id`, falling back to `created_at` and `created_by_user_id`
- * (NULL when agent-created) if no handoff row exists. Guarded on
- * `assignee_user_id IS NOT NULL` so unassigned issues never probe `activity_log`.
+ * `assignee_user_id`, falling back to `created_at`, `created_by_user_id`
+ * (NULL when agent-created), and `created_by_agent_id` if no handoff row
+ * exists. Guarded on `assignee_user_id IS NOT NULL` so unassigned issues
+ * never probe `activity_log`.
  */
 export function latestIssueUserHandoffLateralSql(
   companyId: string,
@@ -353,13 +356,18 @@ export function latestIssueUserHandoffLateralSql(
         WHEN handoff.has_row THEN handoff.assigned_by_user_id
         WHEN ${createdByAgentId} IS NULL THEN ${createdByUserId}
         ELSE NULL
-      END AS assigned_by_user_id
+      END AS assigned_by_user_id,
+      CASE
+        WHEN handoff.has_row THEN handoff.assigned_by_agent_id
+        ELSE ${createdByAgentId}
+      END AS assigned_by_agent_id
     FROM (SELECT 1) AS _handoff_anchor
     LEFT JOIN LATERAL (
       SELECT
         TRUE AS has_row,
         ${activityLog.createdAt} AS created_at,
-        (${activityLog.details}->>'assignedByUserId') AS assigned_by_user_id
+        (${activityLog.details}->>'assignedByUserId') AS assigned_by_user_id,
+        ${activityLog.agentId} AS assigned_by_agent_id
       FROM ${activityLog}
       WHERE ${assigneeUserId} IS NOT NULL
         AND ${activityLog.companyId} = ${companyId}

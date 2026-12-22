@@ -210,6 +210,7 @@ describe("sourceMeta + severityStyle", () => {
       "productivity_review",
       "blocker_attention",
       "review",
+      "assigned_issue",
       "failed_run",
       "budget_alert",
       "agent_error_alert",
@@ -241,6 +242,7 @@ describe("attentionKind + attentionStatus (flattened decision types)", () => {
     expect(attentionKind(buildItem({ sourceKind: "issue_thread_interaction" }))).toBe("review");
     expect(attentionKind(buildItem({ sourceKind: "join_request" }))).toBe("review");
     expect(attentionKind(buildItem({ sourceKind: "review" }))).toBe("review");
+    expect(attentionKind(buildItem({ sourceKind: "assigned_issue" }))).toBe("review");
     expect(attentionKind(buildItem({ sourceKind: "productivity_review" }))).toBe("review");
   });
 
