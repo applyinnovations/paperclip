@@ -1,11 +1,13 @@
+import { execFileSync } from "node:child_process";
 import { accessSync, constants as fsConstants } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { runAdapterExecutionTargetProcess, type AdapterSandboxExecutionTarget } from "./execution-target.js";
 import {
   idleAfterResultJsonFields,
+  createIdleAfterResultMonitor,
   isIdleAfterResultCleanupFailure,
   resolveIdleAfterResultMs,
   type IdleAfterResultStopEvidence,
@@ -15,7 +17,7 @@ import {
   type SandboxRunLogTailFactory,
   type SandboxRunLogTailHandle,
 } from "./sandbox-run-log-stream.js";
-import type { SandboxRunProcessControl } from "./sandbox-run-process-control.js";
+import { buildSandboxRunSignalScript, createSandboxRunProcessControl, type SandboxRunProcessControl } from "./sandbox-run-process-control.js";
 import { runChildProcess } from "./server-utils.js";
 
 const cleanupDirs: string[] = [];
@@ -125,7 +127,7 @@ describe("idle-after-result result fields", () => {
     survivingProcesses: 0,
   };
 
-  it("adds the stop reason only to a succeeded run with confirmed cleanup", () => {
+  it("adds the stop reason only to a succeeded run", () => {
     expect(idleAfterResultJsonFields({}, true)).toEqual({});
     expect(idleAfterResultJsonFields({ idleAfterResult: evidence }, true)).toEqual({
       stopReason: "idle_after_result",
@@ -133,7 +135,7 @@ describe("idle-after-result result fields", () => {
     });
     expect(idleAfterResultJsonFields({ idleAfterResult: evidence }, false)).toEqual({ idleAfterResult: evidence });
     const unconfirmed = { ...evidence, cleanupConfirmed: false };
-    expect(idleAfterResultJsonFields({ idleAfterResult: unconfirmed }, true)).toEqual({ idleAfterResult: unconfirmed });
+    expect(idleAfterResultJsonFields({ idleAfterResult: unconfirmed }, true)).toEqual({ stopReason: "idle_after_result_cleanup_unconfirmed", idleAfterResult: unconfirmed });
     expect(isIdleAfterResultCleanupFailure({ idleAfterResult: unconfirmed })).toBe(true);
     expect(isIdleAfterResultCleanupFailure({ idleAfterResult: evidence })).toBe(false);
     expect(isIdleAfterResultCleanupFailure({})).toBe(false);
@@ -300,7 +302,7 @@ describe("idle after terminal result", () => {
 
   // TERM and KILL both succeed, but the survivor count is unknown. A
   // successful signal exec is no proof (it ignores per-process kill errors
-  // and, without /proc, reaches only the CLI), so this must not be reported
+  // and cannot audit detached children without /proc), so this must not be reported
   // as a confirmed, successful cleanup.
   for (const [label, countMarkedProcesses] of [
     ["returns null", async () => null],
@@ -360,3 +362,55 @@ describe("idle after terminal result", () => {
   }, 20_000);
 });
 
+describe("sandbox cleanup diagnostics", () => {
+  it.each(["TERM", "KILL"] as const)("targets only the CLI tree without proc using %s", (signal) => {
+    const script = buildSandboxRunSignalScript(signal, "test-pid", "test-marker").replace("/proc/self", "/dev/null");
+    expect(script).not.toMatch(/ps .*eww/);
+    const output = execFileSync(resolveBashPath(), ["-c", [
+      "cat() { echo 100; }",
+      // Wrapper 90, sibling tee 101, and unrelated process 200 must survive.
+      "ps() { printf '103 102\\n100 90\\n90 1\\n102 100\\n101 90\\n200 1\\n'; }",
+      'kill() { echo "$2 $3"; }',
+      script,
+    ].join("\n")], { encoding: "utf8" });
+    expect(output.trim().split("\n").sort()).toEqual([100, 102, 103].map(pid => `${signal} ${pid}`));
+  });
+
+  it.each([
+    [3, "Darwin", false, 0, "proc_unavailable", /\/proc is unavailable on Darwin/, null],
+    [0, "2", false, 0, "surviving_processes", /2 marked process.*survived SIGKILL/, 2],
+    [0, "1", false, 9, "signal_exec_failed", /SIGKILL exec failed \(exit 9\)/, 1],
+    [0, "0junk", false, 0, "count_exec_failed", /invalid output/, null],
+    [0, "0", true, 0, "count_exec_failed", /timed out/, null],
+    [2, "", false, 0, "count_exec_failed", /exit 2/, null],
+  ] as const)("classifies %s %s timeout=%s signal exit=%s", async (exitCode, stdout, timedOut, killExit, reason, diagnostic, survivors) => {
+    vi.useFakeTimers();
+    try {
+      const proc = { exitCode: 137, stdout: "", stderr: "", timedOut: false, pid: null, startedAt: null, signal: null };
+      const processControl = createSandboxRunProcessControl({
+        runner: { execute: async ({ args }) => {
+          const script = args![1]!;
+          return script.includes("uname -s")
+            ? { ...proc, exitCode, stdout, timedOut }
+            : { ...proc, exitCode: script.includes("kill -s KILL") ? killExit : 0 };
+        } },
+        shellCommand: "sh", remoteCwd: "/", logsDir: "/", baseName: "test",
+        env: {}, timeoutMs: 1000, isStreaming: () => true,
+      });
+      const monitor = createIdleAfterResultMonitor({ processControl } as SandboxRunLogTailHandle, {
+        graceSec: 1, onLog: async () => {},
+        terminalResultCleanup: { idleAfterResultMs: 10, hasTerminalResult: () => true },
+      })!;
+      await monitor.onLog("stdout", "done\n");
+      await vi.advanceTimersByTimeAsync(10);
+      const result = monitor.settle(proc);
+      await vi.runAllTimersAsync();
+      expect((await result).idleAfterResult).toMatchObject({
+        cleanupConfirmed: false, cleanupFailureReason: reason, cleanupDiagnostic: expect.stringMatching(diagnostic),
+        survivingProcesses: survivors,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

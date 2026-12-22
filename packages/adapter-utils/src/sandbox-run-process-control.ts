@@ -15,6 +15,13 @@ export const SANDBOX_RUN_PROCESS_MARKER_ENV = "PAPERCLIP_RUN_PROCESS_MARKER";
 
 export type SandboxRunProcessSignal = "TERM" | "KILL";
 
+export type ProcessControlFailure =
+  | { kind: "proc_unavailable"; os: string }
+  | { kind: "exec_failed"; exitCode: number | null }
+  | { kind: "timed_out" | "invalid_output" };
+
+type ReportFailure = (failure: ProcessControlFailure) => void;
+
 export interface SandboxRunProcessControl {
   /**
    * The shell-quoted CLI invocation for the tail wrapper. A small `sh -c` stub
@@ -27,12 +34,12 @@ export interface SandboxRunProcessControl {
    * Send `signal` to the wrapped CLI and to every process carrying its run
    * marker. Resolves true when the exec ran.
    */
-  signalProcess(signal: SandboxRunProcessSignal): Promise<boolean>;
+  signalProcess(signal: SandboxRunProcessSignal, reportFailure?: ReportFailure): Promise<boolean>;
   /**
    * Count the live processes carrying the run marker (the CLI and its
    * children). Null when it cannot be told.
    */
-  countMarkedProcesses(): Promise<number | null>;
+  countMarkedProcesses(reportFailure?: ReportFailure): Promise<number | null>;
   /** False once the tail loop degraded and stopped delivering live output. */
   isStreaming(): boolean;
 }
@@ -50,7 +57,8 @@ export interface SandboxRunProcessControlOptions {
 
 // Signals the wrapped CLI (by its pid file) and every process whose environment
 // carries the run marker. The marker scan reads `/proc/<pid>/environ`; where
-// `/proc` is missing only the pid file is used.
+// `/proc` is missing, snapshot the tree before signaling the CLI. Its wrapper and
+// sibling log pipes must stay alive to collect the result.
 export function buildSandboxRunSignalScript(
   signal: SandboxRunProcessSignal,
   pidFile: string,
@@ -60,6 +68,28 @@ export function buildSandboxRunSignalScript(
   return [
     `pid_file=${shellQuote(pidFile)}`,
     `needle=${shellQuote(needle)}`,
+    `if [ ! -d /proc/self ]; then`,
+    `  cli_pid=$(cat "$pid_file") || exit 1`,
+    `  case "$cli_pid" in ""|*[!0-9]*|0*|1) exit 1 ;; esac`,
+    `  status=0`,
+    `  tree=$(ps -ax -o pid=,ppid= 2>/dev/null || ps -e -o pid=,ppid=) || status=1`,
+    `  children=$(printf '%s\\n' "$tree" | awk -v root="$cli_pid" '`,
+    `    $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { parent[$1] = $2 }`,
+    `    END {`,
+    `      for (pid in parent) {`,
+    `        p = pid`,
+    `        while (p in parent && p > 1 && seen[p] != pid) {`,
+    `          seen[p] = pid`,
+    `          if (parent[p] == root) { print pid; break }`,
+    `          p = parent[p]`,
+    `        }`,
+    `      }`,
+    `    }') || status=1`,
+    `  for pid in $children "$cli_pid"; do`,
+    `    kill -s ${signal} "$pid" 2>/dev/null || :`,
+    `  done`,
+    `  exit "$status"`,
+    `fi`,
     `if [ -s "$pid_file" ]; then kill -s ${signal} "$(cat "$pid_file")" 2>/dev/null; fi`,
     `for proc_dir in /proc/[0-9]*; do`,
     `  [ -r "$proc_dir/environ" ] || continue`,
@@ -78,7 +108,7 @@ export function buildSandboxRunCountScript(processMarker: string): string {
   const needle = `${SANDBOX_RUN_PROCESS_MARKER_ENV}=${processMarker}`;
   return [
     `needle=${shellQuote(needle)}`,
-    `[ -d /proc/self ] || exit 3`,
+    `[ -d /proc/self ] || { uname -s; exit 3; }`,
     `count=0`,
     `for proc_dir in /proc/[0-9]*; do`,
     `  [ -r "$proc_dir/environ" ] || continue`,
@@ -120,15 +150,21 @@ export function createSandboxRunProcessControl(
       // Clear a pid file left by an earlier run with the same base name.
       return `rm -f ${shellQuote(pidFile)}; ${SANDBOX_RUN_PROCESS_MARKER_ENV}=${processMarker} ${invocation}`;
     },
-    async signalProcess(signal) {
+    async signalProcess(signal, reportFailure) {
       const result = await exec(buildSandboxRunSignalScript(signal, pidFile, processMarker));
-      return !result.timedOut && result.exitCode === 0;
+      if (!result.timedOut && result.exitCode === 0) return true;
+      reportFailure?.(result.timedOut ? { kind: "timed_out" } : { kind: "exec_failed", exitCode: result.exitCode });
+      return false;
     },
-    async countMarkedProcesses() {
-      const result = await exec(buildSandboxRunCountScript(processMarker));
-      if (result.timedOut || result.exitCode !== 0) return null;
-      const count = Number.parseInt(result.stdout.trim(), 10);
-      return Number.isFinite(count) && count >= 0 ? count : null;
+    async countMarkedProcesses(reportFailure) {
+      const { timedOut, exitCode, stdout } = await exec(buildSandboxRunCountScript(processMarker));
+      const value = stdout.trim();
+      if (timedOut) reportFailure?.({ kind: "timed_out" });
+      else if (exitCode === 3) reportFailure?.({ kind: "proc_unavailable", os: /^[A-Za-z0-9_-]{1,32}$/.test(value) ? value : "this host" });
+      else if (exitCode !== 0) reportFailure?.({ kind: "exec_failed", exitCode });
+      else if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) reportFailure?.({ kind: "invalid_output" });
+      else return Number(value);
+      return null;
     },
     isStreaming() {
       return options.isStreaming();
