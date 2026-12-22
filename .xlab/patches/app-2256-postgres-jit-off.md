@@ -1,6 +1,6 @@
 # Turn off PostgreSQL JIT for Paperclip's database sessions
 
-- Branch: `APP-2256-get-api-companies-id-issues-default-page-and-get-api-issues-id-take-9-10-s-on-the-grown-paperclip-db` ([#271](https://github.com/applyinnovations/paperclip/pull/271)); `APP-2968-make-free-text-issue-search-return-within-the-sandbox-bridge-budget` ([#281](https://github.com/applyinnovations/paperclip/pull/281))
+- Branch: `APP-2256-get-api-companies-id-issues-default-page-and-get-api-issues-id-take-9-10-s-on-the-grown-paperclip-db` ([#271](https://github.com/applyinnovations/paperclip/pull/271)); `APP-2968-make-free-text-issue-search-return-within-the-sandbox-bridge-budget` ([#281](https://github.com/applyinnovations/paperclip/pull/281)); `APP-4741-bypass-recursive-privacy-walk` (supersedes [#536](https://github.com/applyinnovations/paperclip/pull/536))
 - Upstream status: Not yet offered; generic upstream candidate (any deployment on a PostgreSQL build with LLVM JIT is affected)
 - Disposition: upstream-pr — one generic seam (`DATABASE_JIT` startup parameter plus `runTaskSearchStatement`'s `SET LOCAL jit = off`); offer together, drop if upstream sets `jit` itself
 - Review-by: 2027-03-14
@@ -49,3 +49,15 @@ The ordered search path now runs its own candidate-page statement in
 `issue-list-candidates.ts`. Apply the same transaction-local setting there
 as on the final full-row query. The search test observes both transaction
 clients through the PostgreSQL debug callback.
+
+### Bypass recursive privacy walk for open child issues (`APP-4741`)
+
+Follow-up to `#281` (`APP-2968` -> `APP-3227` -> `APP-4741`). Even after upstream `#23943` / `#24007` (bitmask CTEs and Tier 1/2/3 candidate ranking) and `APP-2256` (`DATABASE_JIT=off`), production sandbox free-text searches on common terms (`q=bridge`, `q=callback bridge`, `q=heartbeat`) still suffered linear per-match buffer blowup for agent readers. `EXPLAIN (ANALYZE, BUFFERS)` on production-shaped data (non-null `project_id` and `privacy_parent_issue_id`, matching ~85% of production issues) showed that `openUnrestricted` in `server/src/services/authorization.ts` only short-circuited when `privacy_parent_issue_id IS NULL`. Every open child issue therefore fell through into `WITH RECURSIVE privacy_ancestors` twice (once for the agent, once for `onBehalfOfUserId`), re-fetching both the current `issues` row and its parent row by primary key on every candidate (~88% of Tier-1 `q=bridge` shared buffer hits and ~61% of default-page candidate buffers).
+
+Because `privacy_ancestors` only traverses through private issues or issues in private projects, `server/src/services/authorization.ts` now:
+
+- Extends `openUnrestrictedIssueCondition()` to open tasks whose direct `privacy_parent_issue_id` is neither `private` nor in a `private` project (allowing PostgreSQL to evaluate the check once via a hashed subplan or index lookup instead of per-row recursive CTEs).
+- Factors `channelNotPrivate` and `openUnrestricted` once across all principals in `issuePrivacyCondition()` (`agent`, `onBehalfOfUserId`, `authorizingUserId`) using exact boolean factoring.
+- Seeds the `privacy_ancestors` recursive base case directly from the outer `issues` row columns instead of re-reading `issues` by primary key.
+
+`server/src/__tests__/authorization-privacy-query.test.ts`, `server/src/__tests__/task-search-jit.test.ts`, and `server/src/__tests__/issue-routes-large-fixture-cost.test.ts` now cover production-shaped child issues with non-null `project_id` and `privacy_parent_issue_id` while preserving the `SET LOCAL jit = off` and `DATABASE_JIT=off` guards. Generic upstream candidate; drop with this record once upstream adopts it.
