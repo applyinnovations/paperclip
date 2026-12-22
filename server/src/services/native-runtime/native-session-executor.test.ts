@@ -10961,6 +10961,8 @@ describe("native startup restart detachment", () => {
   it("detaches a remote sandbox run for restart when the local runtime API listener closes during shutdown", async () => {
     const restarting = structuredClone(execution);
     restarting.binding.runId = "restart-remote-listener-closed";
+    // Earlier cases can leave partial runner state under the shared session ID.
+    restarting.session.normalizedSessionId = "restart-remote-listener-closed-session";
     state.localRuntimeApiUrl.mockImplementationOnce(() => {
       throw new LocalRuntimeApiListenerClosedError();
     });

@@ -1,6 +1,6 @@
 # Bound remote runner supervision inside each sandbox exec
 
-- Branch: APP-7831-long-poll-paperclip-runner-monitor-inside-the-sandbox-instead-of-exec-polling-every-1-s
+- Branch: APP-7831-long-poll-paperclip-runner-monitor-inside-the-sandbox-instead-of-exec-polling-every-1-s ([#506](https://github.com/applyinnovations/paperclip/pull/506))
 - Upstream status: Not yet offered. Generic native runner optimization.
 - Disposition: upstream-pr
 - Review-by: 2027-03-15
@@ -26,3 +26,8 @@ In the affected executor suite, the hot-restart fixtures use the real host
 clock rate from PATH when a non-root Nix shell lacks a system getconf. This
 keeps the actual process start check in the local gate without changing
 production command lookup.
+
+At checkpoint `1aadbd1962a8`, the remote listener shutdown case uses a
+dedicated session ID. A partial runner root from earlier cases otherwise
+triggers the durable identity check before the listener closes. The test
+still requires restart detachment and verifies that execution never starts.
