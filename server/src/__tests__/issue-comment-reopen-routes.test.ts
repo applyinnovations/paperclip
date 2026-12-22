@@ -4215,6 +4215,13 @@ describe("issue comment reopen routes", () => {
       executionState: null,
     };
     mockIssueService.getById.mockResolvedValue(issue);
+    // Entering the review stage requires an active in-company participant
+    // (assertEnteredReviewStageHasActiveParticipants, APP-7451).
+    mockAgentService.getById.mockImplementation(async (agentId: string) =>
+      agentId === "33333333-3333-4333-8333-333333333333"
+        ? { id: agentId, companyId: "company-1", status: "idle" }
+        : null,
+    );
     mockIssueService.update.mockImplementation(
       async (_id: string, patch: Record<string, unknown>) => ({
         ...issue,

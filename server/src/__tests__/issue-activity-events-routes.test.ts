@@ -18,6 +18,7 @@ const mockIssueService = vi.hoisted(() => ({
 }));
 
 const mockLogActivity = vi.hoisted(() => vi.fn(async () => undefined));
+const mockAgentGetById = vi.hoisted(() => vi.fn(async (_agentId: string): Promise<unknown> => null));
 const mockAccessService = vi.hoisted(() => {
   const decide = vi.fn(async ({ action }: { action: string; actor?: unknown; resource?: unknown }) => ({
     action, allowed: action === "issue:read", reason: "allow_default", explanation: "Fixture task is readable",
@@ -102,7 +103,7 @@ function registerModuleMocks() {
     }),
     accessService: () => mockAccessService,
     agentService: () => ({
-      getById: vi.fn(async () => null),
+      getById: mockAgentGetById,
     }),
     companySkillService: () => ({
       completeTestRunForIssue: vi.fn(async () => null),
@@ -242,6 +243,7 @@ describe("issue activity event routes", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockAgentGetById.mockResolvedValue(null);
     mockIssueService.assertCheckoutOwner.mockResolvedValue({ adoptedFromRunId: null });
     mockIssueService.getByIdForUpdate.mockImplementation(async () => mockIssueService.getById());
     mockIssueService.findMentionedAgents.mockResolvedValue([]);
@@ -722,6 +724,12 @@ describe("issue activity event routes", () => {
       executionPolicy: existingPolicy,
     };
     mockIssueService.getById.mockResolvedValue(issue);
+    // Saving a review stage requires an active in-company participant
+    // (assertReviewStagesHaveActiveParticipants, APP-7451).
+    mockAgentGetById.mockImplementation(async (agentId: string) =>
+      agentId === "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+        ? { id: agentId, companyId: "company-1", status: "idle" }
+        : null);
     mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
       ...issue,
       ...patch,

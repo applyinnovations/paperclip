@@ -105,6 +105,8 @@ vi.mock("../services/runner-goals.js", () => ({
   RunnerGoalConflictError: class RunnerGoalConflictError extends Error {},
 }));
 
+const mockAgentGetById = vi.hoisted(() => vi.fn(async (_agentId: string): Promise<unknown> => null));
+
 const createServicesMock = vi.hoisted(() => () => ({
   companyService: () => ({
     getById: vi.fn(async () => ({ id: "company-1" })),
@@ -255,6 +257,7 @@ describe("issue update comment wakeups", () => {
     mockAccessDecide.mockImplementation(async (input) => ({ allowed: true, action: input.action, reason: "allow_explicit_grant", explanation: "Allowed by test grant." }));
     mockPauseGate.mockResolvedValue(null);
     mockExecutionBlocker.mockResolvedValue(null);
+    mockAgentGetById.mockResolvedValue(null);
     mockIssueService.findMentionedAgents.mockResolvedValue([]);
     mockIssueService.getByIdentifier.mockResolvedValue(null);
     mockIssueService.getByIdForUpdate.mockImplementation(async () => mockIssueService.getById());
@@ -1106,6 +1109,10 @@ describe("issue update comment wakeups", () => {
       mockAgentGetById.mockImplementation(async (id) => id === REVIEWER_AGENT_ID
         ? { id, companyId: existing.companyId, status: "idle" } : null);
       mockIssueService.getById.mockResolvedValue(existing);
+      // Entering the review stage requires an active in-company participant
+      // (assertEnteredReviewStageHasActiveParticipants, APP-7451).
+      mockAgentGetById.mockImplementation(async (agentId: string) =>
+        agentId === REVIEWER_AGENT_ID ? { id: agentId, companyId: "company-1", status: "idle" } : null);
       echoUpdate(existing);
 
       const res = await request(await createApp()).patch(`/api/issues/${existing.id}`).send({ status: "done" });
