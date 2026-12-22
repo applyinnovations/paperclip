@@ -11,6 +11,7 @@ import {
   automaticReadRecoveryCleanupCondition,
   directHumanCommentIndexPrefixCondition,
   directHumanCommentPostIndexCondition,
+  handoffAssignedByOtherAfterCondition,
   humanCreatedIssueCondition,
   inboxActiveForUserCondition,
   pendingUserRequestInteractionCondition,
@@ -190,10 +191,26 @@ function archiveReactivationUserMentionFilter(companyId: string, userId: string)
 export function inboxArchiveReactivatedCondition(
   companyId: string,
   userId: string,
-  ref: { issueId: SQL; status: SQL; completedAt: SQL; archivedAt: SQL },
+  ref: {
+    issueId: SQL;
+    status: SQL;
+    completedAt: SQL;
+    archivedAt: SQL;
+    assigneeUserId: SQL;
+    createdAt: SQL;
+    createdByUserId: SQL;
+    createdByAgentId: SQL;
+  },
 ) {
   return sql<boolean>`(
-    EXISTS (
+    ${handoffAssignedByOtherAfterCondition(companyId, userId, ref.archivedAt, undefined, {
+      issueId: ref.issueId,
+      assigneeUserId: ref.assigneeUserId,
+      createdAt: ref.createdAt,
+      createdByUserId: ref.createdByUserId,
+      createdByAgentId: ref.createdByAgentId,
+    })}
+    OR EXISTS (
       SELECT 1
       FROM ${issueThreadInteractions}
       WHERE ${issueThreadInteractions.issueId} = ${ref.issueId}
@@ -348,6 +365,10 @@ export async function selectParticipationCandidates(
           status: sql`r.status`,
           completedAt: sql`r.completed_at`,
           archivedAt: sql`r.archived_at`,
+          assigneeUserId: sql`r.assignee_user_id`,
+          createdAt: sql`r.created_at`,
+          createdByUserId: sql`r.created_by_user_id`,
+          createdByAgentId: sql`r.created_by_agent_id`,
         })}`
     : sql``;
   const limitOffsetClause = sql`${limit !== undefined ? sql`LIMIT ${limit}` : sql``} ${offset > 0 ? sql`OFFSET ${offset}` : sql``}`;
@@ -427,6 +448,9 @@ export async function selectParticipationCandidates(
         ${issues.updatedAt} AS updated_at,
         ${issues.completedAt} AS completed_at,
         ${issues.status} AS status,
+        ${issues.assigneeUserId} AS assignee_user_id,
+        ${issues.createdByUserId} AS created_by_user_id,
+        ${issues.createdByAgentId} AS created_by_agent_id,
         ${priorityOrder} AS priority_rank,
         ${inboxArchivedByUserId ? sql`_mine_arch.archived_at` : sql`NULL::timestamptz`} AS archived_at
       FROM ${issues}
@@ -492,7 +516,7 @@ export async function selectParticipationCandidates(
       WITH
         ${baseCtes},
         ranked AS MATERIALIZED (
-          SELECT e.id, e.parent_id, e.created_at, e.completed_at, e.status, e.archived_at
+          SELECT e.id, e.parent_id, e.created_at, e.completed_at, e.status, e.assignee_user_id, e.created_by_user_id, e.created_by_agent_id, e.archived_at
           FROM eligible e
           ORDER BY ${orderSpec.rankedOrderBy}
         )
@@ -538,9 +562,13 @@ export async function selectParticipationCandidates(
         seed_top AS MATERIALIZED (
           SELECT
             e.id,
+            e.created_at,
             e.updated_at,
             e.completed_at,
             e.status,
+            e.assignee_user_id,
+            e.created_by_user_id,
+            e.created_by_agent_id,
             e.priority_rank,
             e.archived_at,
             lc.latest_comment_at,
@@ -551,7 +579,7 @@ export async function selectParticipationCandidates(
               COALESCE(ll.latest_log_at, to_timestamp(0))
             ) AS canonical_at
           FROM (
-            SELECT id, updated_at, completed_at, status, priority_rank, archived_at
+            SELECT id, created_at, updated_at, completed_at, status, assignee_user_id, created_by_user_id, created_by_agent_id, priority_rank, archived_at
             FROM eligible
             WHERE archived_at IS NULL
             ORDER BY updated_at DESC, id DESC
@@ -589,9 +617,13 @@ export async function selectParticipationCandidates(
         seed_top AS MATERIALIZED (
           SELECT
             e.id,
+            e.created_at,
             e.updated_at,
             e.completed_at,
             e.status,
+            e.assignee_user_id,
+            e.created_by_user_id,
+            e.created_by_agent_id,
             e.priority_rank,
             e.archived_at,
             NULL::timestamptz AS latest_comment_at,
@@ -617,7 +649,7 @@ export async function selectParticipationCandidates(
   const earlyArchiveCtes = inboxArchivedByUserId
     ? sql`,
       early_archived AS MATERIALIZED (
-        SELECT e.id, e.status, e.completed_at, e.archived_at
+        SELECT e.id, e.created_at, e.status, e.completed_at, e.assignee_user_id, e.created_by_user_id, e.created_by_agent_id, e.archived_at
         FROM eligible e
         WHERE e.archived_at IS NOT NULL
           AND (
@@ -654,7 +686,14 @@ export async function selectParticipationCandidates(
       early_reactivated AS MATERIALIZED (
         SELECT ea.id
         FROM early_archived ea
-        WHERE EXISTS (
+        WHERE ${handoffAssignedByOtherAfterCondition(companyId, inboxArchivedByUserId, sql`ea.archived_at`, undefined, {
+          issueId: sql`ea.id`,
+          assigneeUserId: sql`ea.assignee_user_id`,
+          createdAt: sql`ea.created_at`,
+          createdByUserId: sql`ea.created_by_user_id`,
+          createdByAgentId: sql`ea.created_by_agent_id`,
+        })}
+        OR EXISTS (
           SELECT 1
           FROM ${issueThreadInteractions}
           WHERE ${issueThreadInteractions.companyId} = ${companyId}
@@ -738,6 +777,10 @@ export async function selectParticipationCandidates(
           status: sql`r.status`,
           completedAt: sql`r.completed_at`,
           archivedAt: sql`r.archived_at`,
+          assigneeUserId: sql`r.assignee_user_id`,
+          createdAt: sql`r.created_at`,
+          createdByUserId: sql`r.created_by_user_id`,
+          createdByAgentId: sql`r.created_by_agent_id`,
         })}`
     : sql``;
 
@@ -758,9 +801,13 @@ export async function selectParticipationCandidates(
       remaining_eligible AS MATERIALIZED (
         SELECT
           e.id,
+          e.created_at,
           e.updated_at,
           e.completed_at,
           e.status,
+          e.assignee_user_id,
+          e.created_by_user_id,
+          e.created_by_agent_id,
           e.priority_rank,
           e.archived_at,
           ${remainingNeedsArchiveCheckExpr} AS needs_archive_check
@@ -793,9 +840,13 @@ export async function selectParticipationCandidates(
       remaining_probed AS (
         SELECT
           e.id,
+          e.created_at,
           e.updated_at,
           e.completed_at,
           e.status,
+          e.assignee_user_id,
+          e.created_by_user_id,
+          e.created_by_agent_id,
           e.priority_rank,
           e.archived_at,
           e.needs_archive_check,
@@ -845,9 +896,13 @@ export async function selectParticipationCandidates(
         UNION ALL
         SELECT
           e.id,
+          e.created_at,
           e.updated_at,
           e.completed_at,
           e.status,
+          e.assignee_user_id,
+          e.created_by_user_id,
+          e.created_by_agent_id,
           e.priority_rank,
           e.archived_at,
           e.needs_archive_check,
@@ -883,9 +938,13 @@ export async function selectParticipationCandidates(
         FROM (
           SELECT
             s.id,
+            s.created_at,
             s.updated_at,
             s.completed_at,
             s.status,
+            s.assignee_user_id,
+            s.created_by_user_id,
+            s.created_by_agent_id,
             s.priority_rank,
             s.archived_at,
             false AS needs_archive_check,
@@ -896,9 +955,13 @@ export async function selectParticipationCandidates(
           UNION ALL
           SELECT
             rp.id,
+            rp.created_at,
             rp.updated_at,
             rp.completed_at,
             rp.status,
+            rp.assignee_user_id,
+            rp.created_by_user_id,
+            rp.created_by_agent_id,
             rp.priority_rank,
             rp.archived_at,
             rp.needs_archive_check,
