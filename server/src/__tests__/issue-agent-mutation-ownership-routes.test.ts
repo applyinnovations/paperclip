@@ -3754,6 +3754,20 @@ describe("agent issue mutation checkout ownership", () => {
       expect(mockIssueService.update).not.toHaveBeenCalled();
     });
 
+    // APP-7420: parking defers the work and starts nothing, so an open blocker
+    // must not stop the agent owner from moving the issue back to backlog.
+    it("lets the agent owner park it in backlog while a blocker is still open", async () => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId }));
+      mockIssueService.getDependencyReadiness.mockResolvedValue(readiness([{ id: openBlockerId, status: "todo" }]));
+      const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`).send({ status: "backlog" });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledTimes(1);
+      const patch = mockIssueService.update.mock.calls[0]?.[1] as Record<string, unknown>;
+      expect(patch).toMatchObject({ status: "backlog" });
+      // The blockedBy relations are left as they are.
+      expect(patch).not.toHaveProperty("blockedByIssueIds");
+    });
+
     it.each(["todo", "in_progress"])("still refuses to resume to %s past a cancelled blocker", async (status) => {
       mockIssueService.getById.mockResolvedValue(makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId }));
       mockIssueService.getDependencyReadiness.mockResolvedValue(readiness([{ id: cancelledBlockerId, status: "cancelled" }]));

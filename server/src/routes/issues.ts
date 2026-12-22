@@ -85,6 +85,7 @@ import { deliverConversationComments, heldConversationComments, isConversation }
 import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboarding-first-task-admission.js";
 import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
 import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions.js";
+import { parkedIssueRecoveryRetentionReason } from "../services/terminal-issue-recovery-settlement.js";
 import { shouldWakeAssigneeLeavingBlocked } from "../services/issue-unblock-wake.js";
 import {
   isActiveCompanyRoutine,
@@ -7712,6 +7713,12 @@ export function issueRoutes(
        * decide (APP-1133). Resuming still needs a re-point or clear first.
        */
       closing?: boolean;
+      /**
+       * The transition parks the issue in `backlog`. Parking defers the work
+       * and starts nothing, so unresolved blockers do not prevent it; the
+       * `blockedBy` relations stay in place.
+       */
+      parking?: boolean;
     } = {},
   ) {
     if (
@@ -7766,7 +7773,8 @@ export function issueRoutes(
       const onlyCancelledBlockersRemain = unresolvedBlockerIds.length > 0
         && unresolvedBlockerIds.length === readiness.unresolvedBlockerCount
         && unresolvedBlockerIds.every((blockerId) => cancelledBlockerIds.has(blockerId));
-      if (readiness.unresolvedBlockerCount > 0 && !(options.closing === true && onlyCancelledBlockersRemain)) {
+      if (readiness.unresolvedBlockerCount > 0 && options.parking !== true
+        && !(options.closing === true && onlyCancelledBlockersRemain)) {
         res.status(409).json({
           error: "Issue follow-up blocked by unresolved blockers",
           details: {
@@ -11577,7 +11585,22 @@ export function issueRoutes(
         }
         let issue = lockedIssue;
         const sourceStatusChanged = sourceIssueStatus !== lockedIssue.status;
-        if (outcome === "blocked" && sourceStatusChanged) {
+        if (sourceIssueStatus === "backlog") {
+          // Parking defers the task and wakes nobody, so it needs no blocker.
+          // It never stands in for reconciling unverified execution effects.
+          const retentionReason = await parkedIssueRecoveryRetentionReason(
+            tx as unknown as Db,
+            lockedIssue,
+            activeRecoveryAction,
+          );
+          if (retentionReason) {
+            throw conflict(
+              "This recovery holds work that parking cannot settle. Reconcile or retry it before moving the task to backlog.",
+              { code: "recovery_backlog_resolution_retained", reason: retentionReason },
+            );
+          }
+        }
+        if (outcome === "blocked" && sourceIssueStatus === "blocked" && sourceStatusChanged) {
           const unresolvedBlockers = await tx
             .select({ id: issueRows.id })
             .from(issueRelations)
@@ -11726,7 +11749,7 @@ export function issueRoutes(
             actorUserId: actor.actorType === "user" ? actor.actorId : null,
           };
           const updatedIssue =
-            sourceIssueStatus === "done" || sourceIssueStatus === "cancelled"
+            sourceIssueStatus === "done" || sourceIssueStatus === "cancelled" || sourceIssueStatus === "backlog"
               ? await svc.update(
                   id,
                   issueUpdate,
@@ -16347,6 +16370,7 @@ export function issueRoutes(
         agentStatusTransitionRequiresResumeAuthority &&
         !(await assertExplicitResumeIntentAllowed(req, res, existing, {
           closing: isClosedIssueStatus(updateFields.status as string),
+          parking: updateFields.status === "backlog",
         }))
       ) {
         return;

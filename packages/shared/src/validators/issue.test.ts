@@ -355,6 +355,22 @@ describe("issue validators", () => {
     ).toBe(false);
   });
 
+  // APP-7420: every non-restoring outcome can park the source in backlog.
+  it.each(["blocked", "false_positive", "cancelled"])("allows %s recovery resolutions to park the source in backlog", (outcome) => {
+    expect(
+      resolveIssueRecoveryActionSchema.parse({ outcome, sourceIssueStatus: "backlog" }),
+    ).toMatchObject({ outcome, sourceIssueStatus: "backlog" });
+  });
+
+  it("keeps restored recovery resolutions on a status that resumes or closes the work", () => {
+    expect(
+      resolveIssueRecoveryActionSchema.safeParse({ outcome: "restored", sourceIssueStatus: "backlog" }).success,
+    ).toBe(false);
+    expect(
+      resolveIssueRecoveryActionSchema.safeParse({ outcome: "blocked", sourceIssueStatus: "todo" }).success,
+    ).toBe(false);
+  });
+
   it("allows restored recovery resolutions to return the source issue to todo", () => {
     expect(
       resolveIssueRecoveryActionSchema.parse({
