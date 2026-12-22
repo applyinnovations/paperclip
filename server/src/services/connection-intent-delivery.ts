@@ -3,6 +3,7 @@ import { agents, companies } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { connectionIntentService } from "./connection-intents.js";
 import { connectionContinuationPendingResponse, currentAiBlockedTaskRecovery, findRuntimeAccessForIntent, findSatisfiedConnection, satisfiedConnectionIntentService } from "./satisfied-connection-intents.js";
+import { aiConnectionRecoveryReconciliationService } from "./ai-connection-recovery-reconciliation.js";
 import { and, eq, isNull, lte, asc, inArray, notInArray, or, sql } from "drizzle-orm";
 import { QUEUED_MESSAGE_DISCARD_REASON } from "../modules/wake-queue/index.js";
 import { connectionIntentDeliveries, issueThreadInteractions, issues, agentWakeupRequests, companyMemberships, heartbeatRuns, type Db } from "@paperclipai/db";
@@ -79,6 +80,7 @@ export async function wakeConnectionIntentAfterResolution(
 
 export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbeat, "wakeup">) {
   const satisfiedIntents = satisfiedConnectionIntentService(db, { wakeup: (agentId, options) => heartbeat.wakeup(agentId, options) });
+  const aiRecoveryReconciliation = aiConnectionRecoveryReconciliationService(db, heartbeat);
   // Only a repaired AI-authentication failure may reopen a blocked task. An old
   // card must never resume a newer failure, a reassignment, or a manual hold.
   async function restoreAiBlockedTask(loaded: {
@@ -86,13 +88,14 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
     interaction: typeof issueThreadInteractions.$inferSelect;
   }) {
     const automatic = loaded.interaction.status === "expired";
+    const serviceSlug = (loaded.interaction.payload as { serviceSlug?: string } | undefined)?.serviceSlug ?? null;
     const publications: ActivityPublication[] = [];
     const restored = await db.transaction(async (tx) => {
       const [issue] = await tx.select().from(issues).where(and(
         eq(issues.id, loaded.issue.id), eq(issues.companyId, loaded.issue.companyId),
       )).for("update");
       if (!issue || issue.status !== "blocked" || issue.assigneeAgentId !== loaded.issue.assigneeAgentId) return null;
-      const recovery = await currentAiBlockedTaskRecovery(tx as unknown as Db, issue, loaded.interaction.sourceRunId);
+      const recovery = await currentAiBlockedTaskRecovery(tx as unknown as Db, issue, loaded.interaction.sourceRunId, { serviceSlug });
       if (!recovery) return null;
       const recoveries = issueRecoveryActionService(db);
       const actorId = loaded.interaction.resolvedByUserId ?? loaded.interaction.addresseeUserId!;
@@ -212,7 +215,7 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
           eq(issueThreadInteractions.issueId, loaded.issue.id))).for("update");
         if (!task || !card || card.status !== "expired" || card.result?.outcome !== "expired") return null;
         if (task.status === "blocked" && payload?.purpose === "ai"
-          && !await currentAiBlockedTaskRecovery(tx as unknown as Db, task, card.sourceRunId)) {
+          && !await currentAiBlockedTaskRecovery(tx as unknown as Db, task, card.sourceRunId, { serviceSlug: payload?.serviceSlug })) {
           await settleClaim(tx as unknown as Db);
           return null;
         }
@@ -296,19 +299,30 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
         UNION ALL SELECT 1 FROM pending_intents WHERE NOT passive) AS active,
         EXISTS (SELECT 1 FROM pending_deliveries UNION ALL SELECT 1 FROM pending_intents) AS present`);
     if (!state || typeof state.active !== "boolean" || typeof state.present !== "boolean") throw new Error("Connection work state is unknown");
+    const aiRecoveryPending = await aiRecoveryReconciliation.hasPending();
+    const drainPending = satisfiedIntents.hasMore();
     // Passive records need no admitted-work hold or wake alarm. While the
     // process is already awake, keep the existing reconciliation cadence so
     // new access or responses resume work even without a queue notification.
     maintenanceAt = !state.active && state.present ? Date.now() + 5_000 : null;
-    return state.active;
+    return state.active || aiRecoveryPending || drainPending;
   }
-  return { deliver, hasPending, nextRunAt: () => maintenanceAt, tryDeliver: async (id: string) => { try { await deliver(id); } catch { /* Persisted delivery remains due after its lease. */ } }, sweepPending: async () => {
+  function nextRunAt(): number | null {
+    const candidates = [
+      maintenanceAt,
+      aiRecoveryReconciliation.nextRunAt(),
+      satisfiedIntents.hasMore() ? Date.now() : null,
+    ].filter((value): value is number => value !== null);
+    return candidates.length > 0 ? Math.min(...candidates) : null;
+  }
+  return { deliver, hasPending, nextRunAt, onSettled: aiRecoveryReconciliation.onSettled, tryDeliver: async (id: string) => { try { await deliver(id); } catch { /* Persisted delivery remains due after its lease. */ } }, sweepPending: async () => {
     await satisfiedIntents.sweepPending();
     const rows = await db.select().from(connectionIntentDeliveries).where(and(isNull(connectionIntentDeliveries.deliveredAt), lte(connectionIntentDeliveries.nextAttemptAt, new Date()),
       sql`(${sql.raw(connectionDeliveryWaitingForResponse('connection_intent_deliveries'))}) IS NOT TRUE`))
       .orderBy(asc(connectionIntentDeliveries.nextAttemptAt)).limit(50);
     let failed = 0;
     for (const row of rows) { try { await deliver(row.interactionId); } catch { failed += 1; } }
-    return { scanned: rows.length, failed };
+    const aiRecovery = await aiRecoveryReconciliation.sweepPending();
+    return { scanned: rows.length + aiRecovery.scanned, failed: failed + aiRecovery.failed };
   }};
 }
