@@ -1,7 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { HostToWorkerMethods } from "@paperclipai/plugin-sdk";
+import { JsonRpcCallError, type HostToWorkerMethods } from "@paperclipai/plugin-sdk";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 
 // The manager's child logger is this mock, so the test reads exactly what the
@@ -21,7 +21,10 @@ vi.mock("../middleware/logger.js", () => {
 
 import { logger } from "../middleware/logger.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
-import { redactPluginHostErrorMessage } from "../services/plugin-host-error-redaction.js";
+import {
+  formatPluginHostError,
+  redactPluginHostErrorMessage,
+} from "../services/plugin-host-error-redaction.js";
 import { createPluginSecretsHandler } from "../services/plugin-secrets-handler.js";
 import { createPluginWorkerHandle } from "../services/plugin-worker-manager.js";
 
@@ -100,6 +103,84 @@ describe("redactPluginHostErrorMessage", () => {
   it("leaves denial messages readable", () => {
     const denial = 'Plugin "test.plugin" is not allowed to perform "secrets.resolve"';
     expect(redactPluginHostErrorMessage(denial)).toBe(denial);
+  });
+});
+
+describe("formatPluginHostError", () => {
+  it("omits cause when the thrown error has no cause", () => {
+    const formatted = formatPluginHostError(new Error("connection reset"));
+    expect(formatted).toEqual({ message: "connection reset" });
+    expect("cause" in formatted).toBe(false);
+  });
+
+  it("extracts name, code/errno, and message across plain objects, subclasses, and primitives", () => {
+    class CustomPgError extends Error {}
+    const subErr = Object.assign(new CustomPgError("too many clients already"), { code: "53300" });
+    expect(formatPluginHostError(new Error("Failed query: select 1", { cause: subErr }))).toEqual({
+      message: "Failed query: select 1 (cause: CustomPgError [53300]: too many clients already)",
+      cause: {
+        name: "CustomPgError",
+        code: "53300",
+        message: "too many clients already",
+      },
+    });
+
+    const errnoOnly = { errno: "ECONNRESET", message: "socket hang up" };
+    expect(formatPluginHostError(new Error("query failed", { cause: errnoOnly }))).toEqual({
+      message: "query failed (cause: [ECONNRESET]: socket hang up)",
+      cause: {
+        code: "ECONNRESET",
+        message: "socket hang up",
+      },
+    });
+
+    const stringCause = new Error("query failed", { cause: "pool exhausted" });
+    expect(formatPluginHostError(stringCause)).toEqual({
+      message: "query failed (cause: pool exhausted)",
+      cause: { message: "pool exhausted" },
+    });
+  });
+
+  it("bounds depth, breaks cycles, tolerates throwing getters, and redacts before truncating", () => {
+    const cyclic = new Error("loop");
+    (cyclic as { cause?: unknown }).cause = cyclic;
+    expect(formatPluginHostError(cyclic)).toEqual({ message: "loop" });
+
+    let deep: Error = Object.assign(new Error("level-7"), { code: "L7" });
+    for (let i = 6; i >= 1; i -= 1) {
+      deep = Object.assign(new Error(`level-${i}`, { cause: deep }), { code: `L${i}` });
+    }
+    const bounded = formatPluginHostError(new Error("top", { cause: deep }));
+    let hops = 0;
+    let cursor = bounded.cause;
+    while (cursor) {
+      hops += 1;
+      cursor = cursor.cause;
+    }
+    expect(hops).toBe(5);
+    expect(bounded.cause?.code).toBe("L1");
+    expect(bounded.message).not.toContain("L6");
+
+    const throwingCause = {
+      code: "57014",
+      get message() {
+        throw new Error("getter exploded");
+      },
+    };
+    expect(formatPluginHostError(new Error("query failed", { cause: throwingCause }))).toEqual({
+      message: "query failed (cause: [57014])",
+      cause: { code: "57014" },
+    });
+
+    const longPrefix = "x".repeat(700);
+    const oversizedSecretCause = Object.assign(
+      new Error(`${longPrefix}\nparams: ${BOUND_PARAM} https://bot:${URL_PASSWORD}@db.internal/?token=${URL_QUERY_TOKEN}`),
+      { name: "PostgresError", code: "57014" },
+    );
+    const formattedOversized = formatPluginHostError(new Error("Failed query: select 1", { cause: oversizedSecretCause }));
+    expect(formattedOversized.cause?.message?.length).toBeLessThanOrEqual(512);
+    expect(formattedOversized.cause?.message?.endsWith("…")).toBe(true);
+    expectNoLeaks(JSON.stringify(formattedOversized));
   });
 });
 
@@ -193,5 +274,124 @@ describe("host handler errors", () => {
     const hostErrorLines = vi.mocked(logger.error).mock.calls.filter((call) => call[1] === "host handler error");
     expect(hostErrorLines).toHaveLength(6);
     expectNoLeaks(loggedText());
+  });
+
+  it("logs and serializes the bounded, redacted cause chain for drizzle/driver errors", async () => {
+    const pgTimeout = Object.assign(new Error("canceling statement due to statement timeout"), {
+      name: "PostgresError",
+      code: "57014",
+    });
+    const drizzleTimeout = Object.assign(
+      new Error(
+        `Failed query: select "id" from "external_objects" where "provider_key" = $1\nparams: ${BOUND_PARAM}`,
+        { cause: pgTimeout },
+      ),
+      { name: "DrizzleQueryError" },
+    );
+
+    const socketReset = Object.assign(
+      new Error(
+        `read ECONNRESET on postgres://dbuser:${URL_PASSWORD}@db.internal:5432/app?token=${URL_QUERY_TOKEN} Authorization: Bearer ${HEADER_TOKEN}`,
+      ),
+      { code: "ECONNRESET" },
+    );
+    const wrappedReset = Object.assign(
+      new Error(`Failed query: select 1\nparams: ${BOUND_PARAM}`, { cause: socketReset }),
+      { name: "DrizzleQueryError" },
+    );
+    const outerWrapper = new Error("listBranchUpdates failed", { cause: wrappedReset });
+
+    const handle = createPluginWorkerHandle("test.plugin", {
+      entrypointPath: INVOCATION_SCOPE_WORKER_ENTRYPOINT,
+      manifest: MANIFEST,
+      config: {},
+      instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" },
+      apiVersion: 1,
+      hostHandlers: {
+        "companies.get": (async () => {
+          throw drizzleTimeout;
+        }) as never,
+        "issues.get": (async () => {
+          throw outerWrapper;
+        }) as never,
+      },
+    });
+
+    const callHost = (hostMethod: string, hostParams: Record<string, unknown>) =>
+      handle.call("getData", {
+        key: "probe",
+        companyId: "company-1",
+        params: { mode: "echo", requestedCompanyId: "company-1", hostMethod, hostParams },
+      } as HostToWorkerMethods["getData"][0]);
+
+    const captureError = (promise: Promise<unknown>) =>
+      promise.then(
+        () => {
+          throw new Error("expected the host call to fail");
+        },
+        (e: unknown) => e as JsonRpcCallError,
+      );
+
+    let timeoutRpcError: JsonRpcCallError;
+    let resetRpcError: JsonRpcCallError;
+    try {
+      await handle.start();
+      timeoutRpcError = await captureError(callHost("companies.get", { companyId: "company-1" }));
+      resetRpcError = await captureError(callHost("issues.get", { companyId: "company-1", issueId: "issue-1" }));
+    } finally {
+      await handle.stop().catch(() => undefined);
+    }
+
+    const hostErrorLines = vi.mocked(logger.error).mock.calls.filter((call) => call[1] === "host handler error");
+    expect(hostErrorLines).toHaveLength(2);
+
+    expect(hostErrorLines[0]?.[0]).toEqual({
+      method: "companies.get",
+      err:
+        'Failed query: select "id" from "external_objects" where "provider_key" = $1\nparams: [REDACTED]' +
+        " (cause: PostgresError [57014]: canceling statement due to statement timeout)",
+      cause: {
+        name: "PostgresError",
+        code: "57014",
+        message: "canceling statement due to statement timeout",
+      },
+    });
+
+    expect(timeoutRpcError).toBeInstanceOf(JsonRpcCallError);
+    expect(timeoutRpcError.message).toContain("PostgresError [57014]: canceling statement due to statement timeout");
+    expect(timeoutRpcError.message).toContain("params: [REDACTED]");
+    expect(timeoutRpcError.data).toEqual({
+      cause: {
+        name: "PostgresError",
+        code: "57014",
+        message: "canceling statement due to statement timeout",
+      },
+    });
+
+    expect(hostErrorLines[1]?.[0]).toMatchObject({
+      method: "issues.get",
+      cause: {
+        name: "DrizzleQueryError",
+        message: "Failed query: select 1\nparams: [REDACTED]",
+        cause: {
+          name: "Error",
+          code: "ECONNRESET",
+          message: expect.stringContaining("read ECONNRESET on postgres://db.internal:5432/app"),
+        },
+      },
+    });
+    expect(resetRpcError.message).toContain("ECONNRESET");
+    expect(resetRpcError.data).toMatchObject({
+      cause: {
+        name: "DrizzleQueryError",
+        cause: {
+          name: "Error",
+          code: "ECONNRESET",
+        },
+      },
+    });
+
+    expectNoLeaks(loggedText());
+    expectNoLeaks(JSON.stringify([timeoutRpcError.message, timeoutRpcError.data, resetRpcError.message, resetRpcError.data]));
   });
 });
