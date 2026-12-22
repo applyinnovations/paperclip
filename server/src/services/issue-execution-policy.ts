@@ -221,6 +221,7 @@ function blankExecutionState(): IssueExecutionState {
 function buildFreshReviewCycleState(
   previous: IssueExecutionState,
   currentAssignee: IssueExecutionStagePrincipal | null,
+  preferCurrentAssignee = false,
 ): IssueExecutionState {
   return {
     ...previous,
@@ -229,7 +230,9 @@ function buildFreshReviewCycleState(
     currentStageIndex: null,
     currentStageType: null,
     currentParticipant: null,
-    returnAssignee: previous.returnAssignee ?? currentAssignee,
+    returnAssignee: preferCurrentAssignee
+      ? (currentAssignee ?? previous.returnAssignee)
+      : (previous.returnAssignee ?? currentAssignee),
     reviewRequest: null,
     completedStageIds: [],
     changesRequestedCount: 0,
@@ -1887,10 +1890,12 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   // `in_review` hand-off is rejected for having no review path (APP-1401).
   const freshCycleState =
     requestedStatus === "in_review" &&
-    (reopeningClosedIssueForReview ||
-      (existingState?.status === COMPLETED_STATUS &&
-        nextPendingStage(input.policy, existingState) === null))
-      ? buildFreshReviewCycleState(existingState ?? blankExecutionState(), currentAssignee)
+    (reopeningClosedIssueForReview || existingState?.status === COMPLETED_STATUS)
+      ? buildFreshReviewCycleState(
+          existingState ?? blankExecutionState(),
+          currentAssignee,
+          !issueClosed && input.issue.status !== "in_review",
+        )
       : null;
   const cycleState = freshCycleState ?? existingState;
 

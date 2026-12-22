@@ -16608,9 +16608,13 @@ export function issueRoutes(
         typeof updateFields.status === "string" &&
         updateFields.status !== "done" &&
         updateFields.status !== "cancelled";
-      const currentCycleExecutionState = reopeningFromTerminal
-        ? null
-        : existingExecutionState;
+      const restartingCompletedCycle =
+        existingExecutionState?.status === "completed" &&
+        updateFields.status === "in_review";
+      const currentCycleExecutionState =
+        reopeningFromTerminal || restartingCompletedCycle
+          ? null
+          : existingExecutionState;
       const agentUpdatingExecutionPolicy =
         req.actor.type === "agent" && req.body.executionPolicy !== undefined;
       const agentRemovingExecutionPolicyStages =
@@ -17622,15 +17626,22 @@ export function issueRoutes(
                 updateFields.executionPolicy = lockedNextPolicy;
                 issueUpdateData.executionPolicy = lockedNextPolicy;
               }
+              const lockedExistingExecutionState = parseIssueExecutionState(
+                lockedIssue.executionState,
+              );
               const lockedReopeningFromTerminal =
                 (lockedIssue.status === "done" ||
                   lockedIssue.status === "cancelled") &&
                 typeof updateFields.status === "string" &&
                 updateFields.status !== "done" &&
                 updateFields.status !== "cancelled";
-              const lockedCycleExecutionState = lockedReopeningFromTerminal
-                ? null
-                : parseIssueExecutionState(lockedIssue.executionState);
+              const lockedRestartingCompletedCycle =
+                lockedExistingExecutionState?.status === "completed" &&
+                updateFields.status === "in_review";
+              const lockedCycleExecutionState =
+                lockedReopeningFromTerminal || lockedRestartingCompletedCycle
+                  ? null
+                  : lockedExistingExecutionState;
               if (agentUpdatingExecutionPolicy) {
                 const lockedRemovedStagesById = (lockedPreviousPolicy?.stages ?? []).filter(
                   (stage) => !lockedNextPolicy?.stages.some((nextStage) => nextStage.id === stage.id),
