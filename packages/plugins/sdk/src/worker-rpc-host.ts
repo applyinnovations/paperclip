@@ -163,6 +163,13 @@ import {
 // ---------------------------------------------------------------------------
 
 /**
+ * Constructible statuses for which the Fetch `Response` constructor forbids a
+ * body. (101/103 are also null-body statuses, but the constructor rejects any
+ * status outside 200-599, so they cannot be returned as a Response at all.)
+ */
+const NULL_BODY_STATUSES: ReadonlySet<number> = new Set([204, 205, 304]);
+
+/**
  * Options for starting the worker-side RPC host.
  */
 export interface WorkerRpcHostOptions {
@@ -681,8 +688,10 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
             init: Object.keys(serializedInit).length > 0 ? serializedInit : undefined,
           });
 
-          // Reconstruct a Response-like object from the serialized result
-          return new Response(result.body, {
+          // Reconstruct a Response-like object from the serialized result.
+          // The Fetch standard rejects any body (even "") for null-body
+          // statuses, so the host's string body must be dropped for those.
+          return new Response(NULL_BODY_STATUSES.has(result.status) ? null : result.body, {
             status: result.status,
             statusText: result.statusText,
             headers: result.headers,
