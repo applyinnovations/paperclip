@@ -192,6 +192,36 @@ case $scope in
     ;;
 esac
 
+# Sample the same cumulative run-container counters on both PR runners.
+# Nix entered the shell before this script started. Its writes are included.
+# Never substitute the node's root counters for a missing step cgroup.
+ci_io_snapshot() {
+  local point=$1 hierarchy controllers path file="" device fields field seen=false
+  [[ $scope == changed && -n ${CI_USERNS_NONROOT_UID:-} ]] || return 0
+  if [[ -r $ci_sysroot/proc/self/cgroup ]]; then
+    while IFS=: read -r hierarchy controllers path; do
+      if [[ $hierarchy == 0 && -z $controllers && $path == /* && $path != *..* ]]; then
+        file="$ci_sysroot/sys/fs/cgroup${path%/}/io.stat"
+        break
+      fi
+    done < "$ci_sysroot/proc/self/cgroup" || :
+  fi
+  if [[ -r $file ]]; then
+    while read -r device fields; do
+      [[ $device =~ ^[0-9]+:[0-9]+$ ]] || continue
+      for field in $fields; do
+        if [[ $field =~ ^wbytes=([0-9]+)$ ]]; then
+          printf 'xlab_io snapshot=%s device=%s total_write_bytes=%s\n' "$point" "$device" "${BASH_REMATCH[1]}" >&2
+          seen=true
+          break
+        fi
+      done
+    done < "$file" || :
+  fi
+  if ! $seen; then printf 'xlab_io snapshot=%s status=unavailable\n' "$point" >&2; fi
+}
+ci_io_snapshot shell || :
+
 # Failure digest & temporary resource tracking.
 digest_dir=$(mktemp -d /tmp/ci-digest.XXXXXX)
 chmod 777 "$digest_dir"
@@ -246,6 +276,7 @@ on_exit() {
   if [ -n "${digest_dir:-}" ] && [ -d "$digest_dir" ]; then
     rm -rf "$digest_dir"
   fi
+  ci_io_snapshot exit || :
 }
 trap on_exit EXIT
 
