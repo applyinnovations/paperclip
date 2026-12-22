@@ -22,6 +22,10 @@
  *   key and reason after three quarantined sweeps, until the next successful claim.
  * - `paperclip_sandbox_transfers_*`, the transfer limiter's active and queued
  *   counts and its cap.
+ * - `paperclip_environment_acquire_duration_seconds`, duration in seconds of
+ *   environment lease acquisition attempts by bounded `provider` and `outcome`
+ *   (`succeeded`/`timeout`/`failed`), so p95 cold-start latency approaching the
+ *   host RPC deadline is alertable before timeouts occur.
  * - `paperclip_environment_provider_unavailable_total`, environment provider
  *   refusals before any agent work, by outcome (`requeued`/`exhausted`) and a
  *   closed reason, so a provider outage (such as a Kubernetes API server
@@ -67,6 +71,7 @@ import { receiptRetentionDeleted } from "./services/run-usage-receipt-retention.
 import { Counter, Gauge, Registry, collectDefaultMetrics } from "@prometheus-io/client";
 import { persistentWorkspaceSourceQuarantines, workspaceSourceGateStats } from "./services/workspace-source-lock.js";
 import { environmentProviderWaitCounts } from "./services/environment-provider-wait-metrics.js";
+import { registerEnvironmentAcquireMetrics } from "./services/environment-acquire-metrics.js";
 import { getSandboxTransferLimiter, type SandboxTransferLimiterSnapshot } from "./services/sandbox-transfer-limiter.js";
 import { registerBlockerAttentionMetrics, type BlockerAttentionMetricsOptions } from "./services/blocker-attention-metrics.js";
 import { registerConnectionInteractionMetrics } from "./services/connection-interaction-metrics.js";
@@ -307,6 +312,7 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
     },
   });
 
+  registerEnvironmentAcquireMetrics(registry);
   if (sources.pluginJobScheduler) registerPluginJobSchedulerMetrics(registry, sources.pluginJobScheduler);
   registerPluginWebhookFailureMetrics(registry);
   registerPluginWebhookDeliveryRetentionMetrics(registry);

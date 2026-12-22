@@ -13,6 +13,11 @@ import {
   recordEnvironmentProviderWait,
   resetEnvironmentProviderWaitCounts,
 } from "./services/environment-provider-wait-metrics.js";
+import {
+  ENVIRONMENT_ACQUIRE_DURATION_BUCKETS,
+  recordEnvironmentAcquireDuration,
+  resetEnvironmentAcquireMetricsForTest,
+} from "./services/environment-acquire-metrics.js";
 
 describe("process metrics", () => {
   it("counts native export fallback attempts with only the outcome label", async () => {
@@ -108,6 +113,42 @@ describe("process metrics", () => {
     expect(await registry.metrics()).toContain('paperclip_environment_provider_unavailable_total{outcome="requeued",reason="ECONNREFUSED"} 3');
     expect(environmentProviderWaitReason({ httpStatus: null, errorCode: "free text" })).toBe("unknown");
     resetEnvironmentProviderWaitCounts();
+  });
+
+  it("exports environment acquire duration histogram by bounded provider and outcome across scrapes", async () => {
+    resetEnvironmentAcquireMetricsForTest();
+    const registry = createProcessMetricsRegistry();
+    try {
+      const initial = await registry.metrics();
+      expect(initial).toContain("# TYPE paperclip_environment_acquire_duration_seconds histogram");
+      expect(initial).not.toMatch(/^paperclip_environment_acquire_duration_seconds_count\{/m);
+
+      recordEnvironmentAcquireDuration("kubernetes", "succeeded", 1.25);
+      recordEnvironmentAcquireDuration("kubernetes", "succeeded", 42);
+      recordEnvironmentAcquireDuration("kubernetes", "timeout", 310);
+      recordEnvironmentAcquireDuration("mac-lanes", "failed", 0.4);
+
+      const first = await registry.metrics();
+      expect(first).toContain('paperclip_environment_acquire_duration_seconds_count{provider="kubernetes",outcome="succeeded"} 2');
+      expect(first).toContain('paperclip_environment_acquire_duration_seconds_sum{provider="kubernetes",outcome="succeeded"} 43.25');
+      expect(first).toContain('paperclip_environment_acquire_duration_seconds_bucket{le="2",provider="kubernetes",outcome="succeeded"} 1');
+      expect(first).toContain('paperclip_environment_acquire_duration_seconds_bucket{le="45",provider="kubernetes",outcome="succeeded"} 2');
+      expect(first).toContain('paperclip_environment_acquire_duration_seconds_count{provider="kubernetes",outcome="timeout"} 1');
+      expect(first).toContain('paperclip_environment_acquire_duration_seconds_bucket{le="300",provider="kubernetes",outcome="timeout"} 0');
+      expect(first).toContain('paperclip_environment_acquire_duration_seconds_bucket{le="+Inf",provider="kubernetes",outcome="timeout"} 1');
+      expect(first).toContain('paperclip_environment_acquire_duration_seconds_count{provider="mac-lanes",outcome="failed"} 1');
+      for (const bound of ENVIRONMENT_ACQUIRE_DURATION_BUCKETS) {
+        expect(first).toContain(`paperclip_environment_acquire_duration_seconds_bucket{le="${bound}",provider="kubernetes",outcome="succeeded"}`);
+      }
+
+      // Subsequent scrapes report cumulative histogram totals, not deltas.
+      recordEnvironmentAcquireDuration("kubernetes", "succeeded", 0.25);
+      const second = await registry.metrics();
+      expect(second).toContain('paperclip_environment_acquire_duration_seconds_count{provider="kubernetes",outcome="succeeded"} 3');
+      expect(second).toContain('paperclip_environment_acquire_duration_seconds_sum{provider="kubernetes",outcome="succeeded"} 43.5');
+    } finally {
+      resetEnvironmentAcquireMetricsForTest();
+    }
   });
 
   it("exports each installed plugin's status and marks bundled plugins", async () => {
