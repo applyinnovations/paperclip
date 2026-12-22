@@ -10,6 +10,7 @@ import {
   activityLog,
   agents,
   approvals,
+  authUsers,
   companies,
   companyMemberships,
   decisionQueueItems,
@@ -116,6 +117,7 @@ const ATTENTION_SOURCE_KINDS: AttentionSourceKind[] = [
   "productivity_review",
   "blocker_attention",
   "review",
+  "assigned_issue",
   "failed_run",
   "budget_alert",
   "agent_error_alert",
@@ -140,9 +142,24 @@ const SOURCE_RANK: Record<AttentionSourceKind, number> = {
   decision: 6,
   issue_thread_interaction: 7,
   review: 8,
-  productivity_review: 9,
-  join_request: 10,
+  assigned_issue: 9,
+  productivity_review: 10,
+  join_request: 11,
 };
+
+function issuePriorityToSeverity(priority: string): AttentionSeverity {
+  switch (priority) {
+    case "critical":
+      return "critical";
+    case "high":
+      return "high";
+    case "low":
+      return "low";
+    case "medium":
+    default:
+      return "medium";
+  }
+}
 
 const DETAIL_EXCERPT_LENGTH = 160;
 const OPEN_DECISION_DEFAULT_LIMIT = 500;
@@ -1302,6 +1319,44 @@ export function assignAttentionObligations(
   }
 }
 
+/**
+ * AC4 (APP-3883 / APP-4131): one card per issue per person. Drop an
+ * `assigned_issue` card whenever any other surviving card for the same issue
+ * (as subject, `relatedIssue`, or linked issue metadata) resolves to the same
+ * user audience. Kept strictly scoped to `assigned_issue` so other sources
+ * retain their existing semantics.
+ */
+export function dropShadowedAssignedIssues(items: AttentionItem[]): AttentionItem[] {
+  const coveredIssueUserKeys = new Set<string>();
+  for (const item of items) {
+    if (item.sourceKind === "assigned_issue") continue;
+    if (item.audience.kind !== "user" || !item.audience.userId) continue;
+    const userId = item.audience.userId;
+    if (item.subject.kind === "issue") {
+      coveredIssueUserKeys.add(`${item.subject.id}:${userId}`);
+    }
+    if (item.relatedIssue?.id) {
+      coveredIssueUserKeys.add(`${item.relatedIssue.id}:${userId}`);
+    }
+    const linkedIssueId = attentionItemIssueId(item);
+    if (linkedIssueId) {
+      coveredIssueUserKeys.add(`${linkedIssueId}:${userId}`);
+    }
+    const originIssueId = typeof item.subject.metadata?.originIssueId === "string"
+      ? item.subject.metadata.originIssueId
+      : null;
+    if (originIssueId) {
+      coveredIssueUserKeys.add(`${originIssueId}:${userId}`);
+    }
+  }
+  if (coveredIssueUserKeys.size === 0) return items;
+  return items.filter((item) => {
+    if (item.sourceKind !== "assigned_issue") return true;
+    if (item.audience.kind !== "user" || !item.audience.userId) return true;
+    return !coveredIssueUserKeys.has(`${item.subject.id}:${item.audience.userId}`);
+  });
+}
+
 function isObligationEvidence(item: AttentionItem) {
   return item.obligationLeadId != null && item.obligationLeadId !== item.id;
 }
@@ -1593,6 +1648,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const includeApprovals = !questionIssueIds && !options.excludeSources?.includes("approval");
       const includeAllSources = !questionIssueIds;
       const includeJoins = includeAllSources && !options.excludeSources?.includes("join_request");
+      const includeAssignedIssues = includeAllSources && !options.excludeSources?.includes("assigned_issue");
 
       const {
         pre: {
@@ -1616,6 +1672,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         openBudgetIncidents,
         erroredAgents,
         reviewRowById,
+        assignedIssues,
+        assignedIssueRowById,
         fetchedIssues,
         reviewAttentionByIssueId,
       } = await loadAttentionSourceLanes({
@@ -1630,6 +1688,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         includeApprovals,
         includeAllSources,
         includeJoins,
+        includeAssignedIssues,
         all: options.all,
         openDecisionLimit,
         questionIssueIds,
@@ -1639,10 +1698,10 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         if (!issueId) return null;
         const row = fetchedIssues.get(issueId);
         if (row) return row.conversationAgentId == null ? row : null;
-        return reviewRowById.get(issueId) ?? blockedRowById.get(issueId) ?? null;
+        return reviewRowById.get(issueId) ?? assignedIssueRowById.get(issueId) ?? blockedRowById.get(issueId) ?? null;
       };
       const getInteractionIssue = (issueId: string): IssueSummaryRow | IssueSubjectRow | null =>
-        fetchedIssues.get(issueId) ?? reviewRowById.get(issueId) ?? blockedRowById.get(issueId) ?? null;
+        fetchedIssues.get(issueId) ?? reviewRowById.get(issueId) ?? assignedIssueRowById.get(issueId) ?? blockedRowById.get(issueId) ?? null;
 
       if (includeApprovals) {
         for (const approval of pendingApprovals) {
@@ -2333,6 +2392,52 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             : null);
         }
 
+        for (const assigned of assignedIssues) {
+          const dedupKey = `assigned:${assigned.id}`;
+          if (!summaryOnly) {
+            contextIssueIdByDedupKey.set(dedupKey, assigned.id);
+            imageIssueIdByDedupKey.set(dedupKey, assigned.id);
+          }
+          const assignedSubject = issueSubject(prefix, assigned);
+          add(createItem({
+            companyId,
+            sourceKind: "assigned_issue",
+            subject: {
+              ...assignedSubject,
+              metadata: {
+                ...assignedSubject.metadata,
+                assignedByAgentId: assigned.assignedByAgentId,
+                assignedByUserId: assigned.assignedByUserId,
+                ...(assigned.assignedByAgentId ? { originAgentId: assigned.assignedByAgentId } : {}),
+                ...(assigned.assignedByUserId ? { requestedByUserId: assigned.assignedByUserId } : {}),
+              },
+            },
+            whyNow: "Assigned to you",
+            decisionVerbs: decisionVerbs(
+              { id: "open", label: "Open issue", description: "Open the issue assigned to you." },
+            ),
+            inlineResolvable: false,
+            entryRule: "issues.status in ('todo','in_progress') and latest human assignment was made by someone else.",
+            exitRule: "Issue leaves todo/in_progress, is reassigned away, or is archived/hidden.",
+            dedupKey,
+            severity: issuePriorityToSeverity(assigned.priority),
+            activityAt: toIso(assigned.assignedAt),
+            createdAt: toIso(assigned.assignedAt),
+            updatedAt: toIso(assigned.updatedAt),
+            relatedIssue: null,
+            detail: { kind: "generic", summaryExcerpt: null, images: [] },
+          }), {
+            issueId: assigned.id,
+            ownerUserId: assigned.assigneeUserId,
+          }, {
+            content: {
+              assigneeUserId: assigned.assigneeUserId,
+              assignedAt: toIso(assigned.assignedAt),
+            },
+            since: assigned.assignedAt,
+          });
+        }
+
         for (const run of survivingFailedRows) {
           const issueId = run.boundTaskId ?? readRunIssueId(run.contextSnapshot);
           const scheduledLimit = scheduledByRun.get(run.id);
@@ -2691,7 +2796,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         assignAttentionObligations(resolvedItems, obligationHintByDedupKey);
         const legacyLimitDismissals = await attachProviderRetryChains(readDb, companyId, resolvedItems, dismissals);
         groupProviderLimits(resolvedItems, legacyLimitDismissals);
-        for (const item of resolvedItems) {
+        const survivingItems = dropShadowedAssignedIssues(resolvedItems);
+        for (const item of survivingItems) {
           // A count reads a fingerprint only to compare it with a dismissal.
           if (summaryOnly && !dismissals.has(item.dismissalKey)) continue;
           const change = changeBasisByDedupKey.get(item.dedupKey) ?? { content: null, since: item.createdAt };
@@ -2706,7 +2812,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           // count can read them; the view filter below drops them elsewhere.
           item.dismissal = activeDismissalState(dismissals, item, now);
         }
-        return resolvedItems;
+        return survivingItems;
       });
 
       const collectedItems = currentItems.sort(compareAttentionItems);
@@ -2907,6 +3013,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           const pagePlanDocIssueIds: string[] = [];
           const pageBlockedOwnerIssueIds: string[] = [];
           const pageAgentIds: string[] = [];
+          const pageAssignerUserIds: string[] = [];
           const trainable: Array<{ sourceKind: "approval" | "interaction"; sourceId: string }> = [];
 
           for (const item of items) {
@@ -2922,6 +3029,10 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             if (blockedOwner) pageBlockedOwnerIssueIds.push(blockedOwner.id);
             const originAgentId = readMetadataAgentId(item);
             if (originAgentId) pageAgentIds.push(originAgentId);
+            if (item.sourceKind === "assigned_issue") {
+              const assignedByUserId = readString(item.subject.metadata?.assignedByUserId);
+              if (assignedByUserId) pageAssignerUserIds.push(assignedByUserId);
+            }
             if (item.decideByAttribution?.agentId) pageAgentIds.push(item.decideByAttribution.agentId);
             if (options.userId) {
               if (item.sourceKind === "approval") {
@@ -2937,12 +3048,14 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           const pageStageIds = items.flatMap(item =>
             item.sourceKind === "review" && pendingHumanStageIds.has(item.subject.id) ? [item.subject.id] : []);
           const uniqueAgentIds = [...new Set(pageAgentIds)];
+          const uniqueAssignerUserIds = [...new Set(pageAssignerUserIds)];
           const [
             contextByIssueId,
             pageImageMap,
             pagePlanDocMap,
             pageBlockingMap,
             agentNameById,
+            assignerUserNameById,
             examples,
             stageApprovals,
           ] = await Promise.all([
@@ -2965,6 +3078,13 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                   .where(and(eq(agents.companyId, companyId), inArray(agents.id, uniqueAgentIds)))
                   .then((rows) => new Map(rows.map((row) => [row.id, row.name] as const)))
               : Promise.resolve(new Map<string, string>()),
+            uniqueAssignerUserIds.length > 0
+              ? readDb
+                  .select({ id: authUsers.id, name: authUsers.name })
+                  .from(authUsers)
+                  .where(inArray(authUsers.id, uniqueAssignerUserIds))
+                  .then((rows) => new Map(rows.map((row) => [row.id, row.name?.trim() || null] as const)))
+              : Promise.resolve(new Map<string, string | null>()),
             options.userId && trainable.length > 0
               ? readDb
                   .select({
@@ -3039,6 +3159,16 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             item.requester = originAgentId && originAgentName
               ? { kind: "agent" as const, id: originAgentId, name: originAgentName }
               : requesterUserId ? { kind: "user" as const, id: requesterUserId, name: null } : null;
+            if (item.sourceKind === "assigned_issue") {
+              const assignedByAgentId = readString(item.subject.metadata?.assignedByAgentId);
+              const assignedByUserId = readString(item.subject.metadata?.assignedByUserId);
+              const assignerName = (assignedByAgentId ? agentNameById.get(assignedByAgentId)?.trim() || null : null)
+                ?? (assignedByUserId ? assignerUserNameById.get(assignedByUserId) ?? null : null);
+              item.whyNow = assignerName ? `Assigned to you by ${assignerName}` : "Assigned to you";
+              if (item.requester?.kind === "user" && assignedByUserId) {
+                item.requester = { ...item.requester, name: assignerUserNameById.get(assignedByUserId) ?? null };
+              }
+            }
             if (item.decideByAttribution?.agentId) {
               item.decideByAttribution = {
                 ...item.decideByAttribution,
@@ -3391,6 +3521,7 @@ const WITHDRAW_UNSUPPORTED_TEXT: Partial<Record<AttentionSourceKind, string>> = 
   failed_run: "A failed run is not a request. Retry the task, or archive the card for yourself.",
   agent_error_alert: "Fix the agent on its page, or archive the alert for yourself.",
   review: "Approve the review or request changes, or archive the card for yourself.",
+  assigned_issue: "Open the issue to complete or reassign it, or archive the card for yourself.",
   blocker_attention: "Unblock the task on its page, or archive the card for yourself.",
   join_request: "Approve or reject the join request, or archive the card for yourself.",
 };

@@ -24,6 +24,7 @@ const CARD_TYPE_LABELS: Record<AttentionCardType, string> = {
   tool_access: "Approve tool or secret access",
   connect_service: "Connect a service",
   review_task: "Review a task",
+  assigned_task: "Assigned to you",
   failed_run: "Fix a failed run",
   budget_stop: "Resolve a budget stop",
   blocked_task: "Unblock a task",

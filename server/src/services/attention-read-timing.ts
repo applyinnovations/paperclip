@@ -17,6 +17,7 @@ export type AttentionReadPhase =
   | "lane_recovery"
   | "lane_idle_chat"
   | "lane_reviews"
+  | "lane_assigned_issues"
   | "lane_blocked_roots"
   | "lane_blocker_graph"
   | "lane_decisions"
@@ -67,6 +68,7 @@ export type AttentionReadSpanAttributes = {
   "attention.read.total_count"?: number;
   "attention.read.blocked_root_count"?: number;
   "attention.read.review_count"?: number;
+  "attention.read.assigned_issue_count"?: number;
   "attention.read.suspect_review_count"?: number;
   "attention.read.idle_chat_issue_count"?: number;
   "attention.read.queue_materialized"?: boolean;

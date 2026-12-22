@@ -20,6 +20,7 @@ describe("attentionCardType (PAP-775)", () => {
     expect(attentionCardType(card("join_request"))).toBe("join_request");
     expect(attentionCardType(card("review"))).toBe("review_task");
     expect(attentionCardType(card("review", { reviewAttentionState: "stalled" }))).toBe("blocked_task");
+    expect(attentionCardType(card("assigned_issue"))).toBe("assigned_task");
     expect(attentionCardType(card("blocker_attention"))).toBe("blocked_task");
     expect(attentionCardType(card("agent_error_alert"))).toBe("failed_run");
     expect(attentionCardType(card("budget_alert"))).toBe("budget_stop");

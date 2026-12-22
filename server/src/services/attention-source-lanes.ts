@@ -14,7 +14,7 @@ import {
   issues,
   joinRequests,
 } from "@paperclipai/db";
-import { RESPONSIBILITY_DASHBOARD_ORIGIN_KIND } from "@paperclipai/shared";
+import { RESPONSIBILITY_DASHBOARD_ORIGIN_KIND, type IssueReviewPolicy } from "@paperclipai/shared";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { listAttentionExhaustedRuns } from "./attention-exhausted-runs.js";
@@ -45,6 +45,7 @@ import {
 } from "./attention-summary-enrichment.js";
 import { budgetService } from "./budgets.js";
 import { activeIssueInteractionCondition, deferrableInteractionCondition } from "./issue-question-context.js";
+import { latestIssueUserHandoffLateralSql } from "./issue-participation.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import { BLOCKER_ATTENTION_MAX_NODES, issueService } from "./issues.js";
 
@@ -102,6 +103,7 @@ export type AttentionSourceLaneOptions = {
   includeApprovals: boolean;
   includeAllSources: boolean;
   includeJoins: boolean;
+  includeAssignedIssues?: boolean;
   all?: boolean;
   openDecisionLimit: number;
   questionIssueIds?: readonly string[];
@@ -333,6 +335,80 @@ async function loadReviewLane(
       .orderBy(desc(issues.updatedAt), desc(issues.id));
     setAttrs({ "attention.read.review_count": rows.length });
     return rows.map((row) => ({ ...row, reviewPolicy: row.reviewPolicy ?? null }));
+  });
+}
+
+export type AssignedAttentionIssue = IssueSubjectRow & {
+  assigneeUserId: string;
+  assignedAt: Date;
+  assignedByUserId: string | null;
+  assignedByAgentId: string | null;
+};
+
+async function loadAssignedIssueLane(
+  options: AttentionSourceLaneOptions,
+  idleExternalChatIssueIdsPromise: Promise<readonly string[]>,
+): Promise<AssignedAttentionIssue[]> {
+  const { readDb, companyId, readCondition, includeAllSources, timing } = options;
+  const includeAssignedIssues = options.includeAssignedIssues ?? includeAllSources;
+  if (!includeAssignedIssues) return [];
+  const idleExternalChatIssueIds = await idleExternalChatIssueIdsPromise;
+  return timing.time("lane_assigned_issues", async (setAttrs) => {
+    const rawRows = await readDb.execute(sql`
+      SELECT
+        ${issues.id} AS "id",
+        ${issues.companyId} AS "companyId",
+        ${issues.identifier} AS "identifier",
+        ${issues.title} AS "title",
+        ${issues.status} AS "status",
+        ${issues.priority} AS "priority",
+        ${issues.reviewPolicy} AS "reviewPolicy",
+        ${issues.assigneeAgentId} AS "assigneeAgentId",
+        ${issues.assigneeUserId} AS "assigneeUserId",
+        ${issues.createdAt} AS "createdAt",
+        ${issues.updatedAt} AS "updatedAt",
+        _handoff.assigned_at AS "assignedAt",
+        _handoff.assigned_by_user_id AS "assignedByUserId",
+        _handoff.assigned_by_agent_id AS "assignedByAgentId"
+      FROM ${issues}
+      LEFT JOIN LATERAL ${latestIssueUserHandoffLateralSql(companyId)} _handoff ON TRUE
+      WHERE ${issues.companyId} = ${companyId}
+        AND ${issues.status} IN ('todo', 'in_progress')
+        AND ${issues.assigneeUserId} IS NOT NULL
+        AND ${issues.originKind} <> 'issue_productivity_review'
+        AND ${issues.originKind} <> ${RESPONSIBILITY_DASHBOARD_ORIGIN_KIND}
+        AND ${scopedExecutionIssueCondition(idleExternalChatIssueIds)}
+        AND ${readCondition}
+        AND _handoff.assigned_at IS NOT NULL
+        AND _handoff.assigned_by_user_id IS DISTINCT FROM ${issues.assigneeUserId}
+      ORDER BY _handoff.assigned_at DESC, ${issues.id} DESC
+    `);
+    const rows = (
+      Array.isArray(rawRows) ? rawRows : Array.from(rawRows as Iterable<unknown>)
+    ) as Array<{
+      id: string;
+      companyId: string;
+      identifier: string | null;
+      title: string;
+      status: string;
+      priority: string;
+      reviewPolicy: IssueReviewPolicy | null;
+      assigneeAgentId: string | null;
+      assigneeUserId: string;
+      createdAt: Date | string;
+      updatedAt: Date | string;
+      assignedAt: Date | string;
+      assignedByUserId: string | null;
+      assignedByAgentId: string | null;
+    }>;
+    setAttrs({ "attention.read.assigned_issue_count": rows.length });
+    return rows.map((row) => ({
+      ...row,
+      reviewPolicy: row.reviewPolicy ?? null,
+      createdAt: row.createdAt instanceof Date ? row.createdAt : new Date(row.createdAt),
+      updatedAt: row.updatedAt instanceof Date ? row.updatedAt : new Date(row.updatedAt),
+      assignedAt: row.assignedAt instanceof Date ? row.assignedAt : new Date(row.assignedAt),
+    }));
   });
 }
 
@@ -757,6 +833,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
     const interactionsPromise = loadInteractionLane(options);
     const recoveryPromise = loadRecoveryLane(options);
     const reviewsPromise = loadReviewLane(options, idleExternalChatIssueIdsPromise);
+    const assignedIssuesPromise = loadAssignedIssueLane(options, idleExternalChatIssueIdsPromise);
     const blockedLanePromise = loadBlockedLane(options);
     const decisionsLanePromise = loadDecisionLane(options);
     const joinsPromise = loadJoinLane(options);
@@ -822,6 +899,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
     const hydrationLanePromise = Promise.all([
       idleExternalChatIssueIdsPromise,
       reviewAndInteractionPrePromise,
+      assignedIssuesPromise,
       approvalsPromise,
       decisionsLanePromise,
       joinsPromise,
@@ -832,6 +910,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
     ]).then(async ([
       idleExternalChatIssueIds,
       pre,
+      assignedIssues,
       pendingApprovals,
       { openDecisions, bundleRows },
       pendingJoins,
@@ -874,10 +953,12 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
       // the same visibility and actor read predicates, so they never need to be
       // re-fetched here before view filtering and pagination.
       const reviewRowById = new Map<string, IssueSubjectRow>(pre.reviewRows.map((row) => [row.id, row]));
+      const assignedIssueRowById = new Map<string, IssueSubjectRow>(assignedIssues.map((row) => [row.id, row]));
       const blockedRowById = usedFastBlockedOrder
         ? new Map<string, IssueSubjectRow>(blockedIssues.map((row) => [row.id, row]))
         : new Map<string, IssueSubjectRow>();
-      const alreadyLoaded = (id: string) => reviewRowById.has(id) || blockedRowById.has(id);
+      const alreadyLoaded = (id: string) =>
+        reviewRowById.has(id) || assignedIssueRowById.has(id) || blockedRowById.has(id);
 
       const sharedExecutionIssueIds: Array<string | null | undefined> = [];
       if (includeApprovals) {
@@ -935,6 +1016,8 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
         openBudgetIncidents,
         erroredAgents,
         reviewRowById,
+        assignedIssues,
+        assignedIssueRowById,
         fetchedIssues,
       };
     });

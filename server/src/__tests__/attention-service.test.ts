@@ -9,9 +9,11 @@ import {
   agents,
   approvals,
   assets,
+  authUsers,
   budgetIncidents,
   budgetPolicies,
   companies,
+  companyMemberships,
   createDb,
   decisionQueueItems,
   decisionQueues,
@@ -40,6 +42,7 @@ import { issueThreadInteractionService } from "../services/issue-thread-interact
 import { decisionHistoryService } from "../services/decision-history.js";
 import { listAttentionExhaustedRuns } from "../services/attention-exhausted-runs.js";
 import { agentService } from "../services/agents.js";
+import { issueService } from "../services/issues.js";
 import { ROUTABLE_BLOCKED_ROLLOUT_AT } from "../services/routable-blocked.js";
 
 import {
@@ -889,5 +892,332 @@ describeAttentionEmbeddedPostgres("attention service", () => {
     const failures = feed.items.filter((item) => item.sourceKind === "failed_run");
     expect(failures.map((item) => item.subject.id).sort()).toEqual([failedId, timedOutId].sort());
     expect(failures.find((item) => item.subject.id === timedOutId)?.relatedIssue?.id).toBe(taskId);
+  });
+
+  it("surfaces human-assigned handoffs as assigned_issue cards across feed, summary, dedup, dismiss/reassign, and legacy fallback (APP-3883 AC1-AC7)", async () => {
+    const { companyId, workerId, reviewerId } = await seedCompany("HND");
+    const userU = `user-u-${randomUUID()}`;
+    const userV = `user-v-${randomUUID()}`;
+    await db.insert(authUsers).values([
+      { id: userU, name: "Alice Board", email: `${userU}@example.test`, createdAt: new Date(), updatedAt: new Date() },
+      { id: userV, name: "Bob Teammate", email: `${userV}@example.test`, createdAt: new Date(), updatedAt: new Date() },
+    ]);
+    await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: userU, status: "active", membershipRole: "owner" },
+      { companyId, principalType: "user", principalId: userV, status: "active", membershipRole: "member" },
+    ]);
+
+    const issuesSvc = issueService(db);
+    const attention = attentionService(db);
+    const actorU = { type: "board" as const, source: "session" as const, userId: userU, companyIds: [companyId] };
+    const actorV = { type: "board" as const, source: "session" as const, userId: userV, companyIds: [companyId] };
+
+    // (a) Agent creates a `todo` issue assigned to U -> one assigned_issue card for U,
+    // counted in viewCounts.mine and deskBadgeCount on both feed and summary paths.
+    const createdByAgent = await issuesSvc.create(companyId, {
+      title: "Review vendor contract",
+      status: "todo",
+      priority: "critical",
+      assigneeUserId: userU,
+      createdByAgentId: workerId,
+    });
+
+    const feedU = await attention.list(companyId, { userId: userU, actor: actorU, view: "mine" });
+    const summaryU = await attention.summary(companyId, { userId: userU, actor: actorU });
+    const taskIndexU = await attention.taskIndex(companyId, { userId: userU, actor: actorU });
+
+    const handoffCards = feedU.items.filter((item) => item.sourceKind === "assigned_issue");
+    expect(handoffCards).toHaveLength(1);
+    expect(handoffCards[0]).toMatchObject({
+      sourceKind: "assigned_issue",
+      dedupKey: `assigned:${createdByAgent.id}`,
+      dismissalKey: `attention:assigned:${createdByAgent.id}`,
+      severity: "critical",
+      inlineResolvable: false,
+      whyNow: "Assigned to you by Worker",
+      audience: { kind: "user", userId: userU, reason: "assignee" },
+      subject: {
+        kind: "issue",
+        id: createdByAgent.id,
+        title: "Review vendor contract",
+        identifier: createdByAgent.identifier,
+        href: `/HND/issues/${createdByAgent.identifier}`,
+      },
+    });
+    expect(handoffCards[0]!.decisionVerbs).toEqual([
+      expect.objectContaining({ id: "open", label: "Open issue" }),
+    ]);
+    expect(feedU.viewCounts.mine).toBe(1);
+    expect(feedU.deskBadgeCount).toBe(1);
+    expect(feedU.countsBySourceKind.assigned_issue).toBe(1);
+    expect(summaryU.viewCounts.mine).toBe(1);
+    expect(summaryU.deskBadgeCount).toBe(1);
+    expect(summaryU.countsBySourceKind.assigned_issue).toBe(1);
+    expect(taskIndexU.taskIds).toContain(createdByAgent.id);
+
+    // (g) Another user V's `mine` and badge do not include U's card.
+    const feedV = await attention.list(companyId, { userId: userV, actor: actorV, view: "mine" });
+    const summaryV = await attention.summary(companyId, { userId: userV, actor: actorV });
+    expect(feedV.items).toHaveLength(0);
+    expect(feedV.viewCounts.mine).toBe(0);
+    expect(feedV.deskBadgeCount).toBe(0);
+    expect(summaryV.viewCounts.mine).toBe(0);
+    expect(summaryV.deskBadgeCount).toBe(0);
+
+    // AC5: opening / marking read or commenting does NOT clear the card.
+    await issuesSvc.markRead(companyId, createdByAgent.id, userU);
+    await issuesSvc.addComment(createdByAgent.id, "Looking at this today", { userId: userU });
+    const afterReadAndComment = await attention.list(companyId, { userId: userU, actor: actorU, view: "mine" });
+    expect(afterReadAndComment.items.map((item) => item.subject.id)).toEqual([createdByAgent.id]);
+    expect(afterReadAndComment.deskBadgeCount).toBe(1);
+
+    // Dismiss hides it; reassigning away and back to U afterwards shows it again.
+    await attention.hideForUser(companyId, {
+      sourceKind: "assigned_issue",
+      sourceId: createdByAgent.id,
+      userId: userU,
+      actor: actorU,
+      mode: "archive",
+      fingerprint: handoffCards[0]!.changeFingerprint,
+    });
+    const afterDismiss = await attention.list(companyId, { userId: userU, actor: actorU, view: "mine" });
+    const summaryAfterDismiss = await attention.summary(companyId, { userId: userU, actor: actorU });
+    expect(afterDismiss.items).toHaveLength(0);
+    expect(afterDismiss.deskBadgeCount).toBe(0);
+    expect(summaryAfterDismiss.deskBadgeCount).toBe(0);
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await issuesSvc.update(createdByAgent.id, { assigneeAgentId: workerId, assigneeUserId: null, actorAgentId: workerId });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await issuesSvc.update(createdByAgent.id, { assigneeAgentId: null, assigneeUserId: userU, actorAgentId: reviewerId });
+    const afterReassignBack = await attention.list(companyId, { userId: userU, actor: actorU, view: "mine" });
+    expect(afterReassignBack.items).toHaveLength(1);
+    expect(afterReassignBack.items[0]).toMatchObject({
+      sourceKind: "assigned_issue",
+      subject: { id: createdByAgent.id },
+      whyNow: "Assigned to you by Reviewer",
+    });
+    expect(afterReassignBack.deskBadgeCount).toBe(1);
+
+    // (b) Agent reassigns an existing agent-owned issue to U -> card appears;
+    // also verify another human assigning to U names that human, and system falls back.
+    const existingAgentIssue = await issuesSvc.create(companyId, {
+      title: "Approve production cutover",
+      status: "in_progress",
+      priority: "high",
+      assigneeAgentId: workerId,
+      createdByAgentId: workerId,
+    });
+    expect((await attention.list(companyId, { userId: userU, actor: actorU, view: "mine" })).items.map((item) => item.subject.id))
+      .not.toContain(existingAgentIssue.id);
+
+    await issuesSvc.update(existingAgentIssue.id, {
+      assigneeAgentId: null,
+      assigneeUserId: userU,
+      actorAgentId: workerId,
+    });
+    const peerHandedIssue = await issuesSvc.create(companyId, {
+      title: "Sign off Q4 plan",
+      status: "todo",
+      priority: "low",
+      assigneeUserId: userU,
+      createdByUserId: userV,
+    });
+    const systemHandedIssue = await issuesSvc.create(companyId, {
+      title: "System handoff check",
+      status: "todo",
+      priority: "medium",
+      assigneeUserId: userU,
+    });
+    const feedAfterReassign = await attention.list(companyId, { userId: userU, actor: actorU, view: "mine" });
+    const byId = new Map(feedAfterReassign.items.map((item) => [item.subject.id, item]));
+    expect(byId.get(existingAgentIssue.id)).toMatchObject({
+      sourceKind: "assigned_issue",
+      severity: "high",
+      whyNow: "Assigned to you by Worker",
+    });
+    expect(byId.get(peerHandedIssue.id)).toMatchObject({
+      sourceKind: "assigned_issue",
+      severity: "low",
+      whyNow: "Assigned to you by Bob Teammate",
+    });
+    expect(byId.get(systemHandedIssue.id)).toMatchObject({
+      sourceKind: "assigned_issue",
+      severity: "medium",
+      whyNow: "Assigned to you",
+    });
+
+    // (c) U creates an issue assigned to themselves, and separately assigns an existing one to themselves -> no card.
+    const selfCreated = await issuesSvc.create(companyId, {
+      title: "My own task",
+      status: "todo",
+      assigneeUserId: userU,
+      createdByUserId: userU,
+    });
+    const unassignedIssue = await issuesSvc.create(companyId, {
+      title: "Self-claimed task",
+      status: "todo",
+      createdByAgentId: workerId,
+    });
+    await issuesSvc.update(unassignedIssue.id, {
+      assigneeUserId: userU,
+      actorUserId: userU,
+    });
+    const afterSelfAssign = await attention.list(companyId, { userId: userU, actor: actorU, view: "mine" });
+    expect(afterSelfAssign.items.map((item) => item.subject.id)).not.toContain(selfCreated.id);
+    expect(afterSelfAssign.items.map((item) => item.subject.id)).not.toContain(unassignedIssue.id);
+
+    // (d) Moved to done, cancelled, or backlog -> gone; blocked and in_review do not emit assigned_issue.
+    await issuesSvc.update(createdByAgent.id, { status: "done", actorUserId: userU });
+    await issuesSvc.update(peerHandedIssue.id, { status: "cancelled", actorUserId: userU });
+    await issuesSvc.update(systemHandedIssue.id, { status: "backlog", actorUserId: userU });
+    const blockedHandoff = await issuesSvc.create(companyId, {
+      title: "Blocked handoff out of scope",
+      status: "blocked",
+      assigneeUserId: userU,
+      createdByAgentId: workerId,
+    });
+    const inReviewHandoff = await issuesSvc.create(companyId, {
+      title: "In-review handoff handled by review source",
+      status: "in_review",
+      assigneeUserId: userU,
+      createdByAgentId: workerId,
+    });
+    const afterStatusMoves = await attention.list(companyId, { userId: userU, actor: actorU, view: "mine" });
+    const assignedIdsAfterMoves = afterStatusMoves.items
+      .filter((item) => item.sourceKind === "assigned_issue")
+      .map((item) => item.subject.id);
+    expect(assignedIdsAfterMoves).toEqual([existingAgentIssue.id]);
+    expect(assignedIdsAfterMoves).not.toContain(blockedHandoff.id);
+    expect(assignedIdsAfterMoves).not.toContain(inReviewHandoff.id);
+
+    // (f) Issue also has a pending interaction addressed to U -> one card for that issue, not two.
+    const interactionId = randomUUID();
+    await db.insert(issueThreadInteractions).values({
+      id: interactionId,
+      companyId,
+      issueId: existingAgentIssue.id,
+      kind: "ask_user_questions",
+      status: "pending",
+      title: "Clarify cutover window",
+      createdByAgentId: workerId,
+      addresseeUserId: userU,
+      effectiveResolverPolicy: "human_only",
+      payload: {
+        version: 1,
+        questions: [{ id: "q1", prompt: "Preferred window?", options: [], selectionMode: "single", required: true, allowOther: true }],
+      },
+    });
+    const withInteractionFeed = await attention.list(companyId, { userId: userU, actor: actorU, view: "mine" });
+    const withInteractionSummary = await attention.summary(companyId, { userId: userU, actor: actorU });
+    const cardsForExisting = withInteractionFeed.items.filter(
+      (item) => item.subject.id === existingAgentIssue.id || item.relatedIssue?.id === existingAgentIssue.id,
+    );
+    expect(cardsForExisting).toHaveLength(1);
+    expect(cardsForExisting[0]!.sourceKind).toBe("issue_thread_interaction");
+    expect(withInteractionFeed.countsBySourceKind.assigned_issue).toBe(0);
+    expect(withInteractionSummary.countsBySourceKind.assigned_issue).toBe(0);
+    expect(withInteractionSummary.viewCounts.mine).toBe(withInteractionFeed.viewCounts.mine);
+
+    // Remove the pending interaction, verify linked pending approval also deduplicates (AC4),
+    // then verify (e) reassigned to an agent -> gone.
+    await db.update(issueThreadInteractions).set({ status: "cancelled" }).where(eq(issueThreadInteractions.id, interactionId));
+    expect((await attention.list(companyId, { userId: userU, actor: actorU, view: "mine" }))
+      .items.some((item) => item.sourceKind === "assigned_issue" && item.subject.id === existingAgentIssue.id)).toBe(true);
+
+    const linkedApprovalId = randomUUID();
+    await db.insert(approvals).values({
+      id: linkedApprovalId,
+      companyId,
+      type: "request_board_approval",
+      status: "pending",
+      requestedByAgentId: workerId,
+      payload: { title: "Approve cutover" },
+    });
+    await db.insert(issueApprovals).values({
+      companyId,
+      issueId: existingAgentIssue.id,
+      approvalId: linkedApprovalId,
+    });
+    const withApprovalFeed = await attention.list(companyId, { userId: userU, actor: actorU, view: "mine" });
+    const withApprovalSummary = await attention.summary(companyId, { userId: userU, actor: actorU });
+    expect(withApprovalFeed.items.filter((item) => item.sourceKind === "assigned_issue")).toHaveLength(0);
+    expect(withApprovalFeed.items.filter((item) => item.sourceKind === "approval" && item.subject.id === linkedApprovalId)).toHaveLength(1);
+    expect(withApprovalSummary.countsBySourceKind.assigned_issue).toBe(0);
+    await db.update(approvals).set({ status: "approved" }).where(eq(approvals.id, linkedApprovalId));
+
+    await issuesSvc.update(existingAgentIssue.id, {
+      assigneeAgentId: workerId,
+      assigneeUserId: null,
+      actorAgentId: workerId,
+    });
+    expect((await attention.list(companyId, { userId: userU, actor: actorU, view: "mine" }))
+      .items.some((item) => item.sourceKind === "assigned_issue" && item.subject.id === existingAgentIssue.id)).toBe(false);
+
+    // Legacy fallback (Option B / AC6): direct DB rows with no `issue.user_handoff` activity row —
+    // pre-rollout agent-created handoff shows while self-created stays out; hidden issue stays out.
+    const legacyAgentHandoffId = randomUUID();
+    const legacySelfCreatedId = randomUUID();
+    const legacyHiddenId = randomUUID();
+    const legacyTime = new Date("2026-07-01T10:00:00.000Z");
+    await db.insert(issues).values([
+      {
+        id: legacyAgentHandoffId,
+        companyId,
+        identifier: "HND-901",
+        title: "Legacy agent handoff",
+        status: "todo",
+        priority: "high",
+        assigneeUserId: userU,
+        createdByAgentId: workerId,
+        createdByUserId: null,
+        originKind: "manual",
+        originFingerprint: "legacy-agent",
+        createdAt: legacyTime,
+        updatedAt: legacyTime,
+      },
+      {
+        id: legacySelfCreatedId,
+        companyId,
+        identifier: "HND-902",
+        title: "Legacy self-created task",
+        status: "todo",
+        priority: "medium",
+        assigneeUserId: userU,
+        createdByAgentId: null,
+        createdByUserId: userU,
+        originKind: "manual",
+        originFingerprint: "legacy-self",
+        createdAt: legacyTime,
+        updatedAt: legacyTime,
+      },
+      {
+        id: legacyHiddenId,
+        companyId,
+        identifier: "HND-903",
+        title: "Legacy hidden handoff",
+        status: "todo",
+        priority: "medium",
+        assigneeUserId: userU,
+        createdByAgentId: workerId,
+        createdByUserId: null,
+        hiddenAt: legacyTime,
+        originKind: "manual",
+        originFingerprint: "legacy-hidden",
+        createdAt: legacyTime,
+        updatedAt: legacyTime,
+      },
+    ]);
+
+    const legacyFeed = await attention.list(companyId, { userId: userU, actor: actorU, view: "mine" });
+    const legacyAssigned = legacyFeed.items.filter((item) => item.sourceKind === "assigned_issue");
+    expect(legacyAssigned.map((item) => item.subject.id)).toEqual([legacyAgentHandoffId]);
+    expect(legacyAssigned[0]).toMatchObject({
+      whyNow: "Assigned to you by Worker",
+      severity: "high",
+      activityAt: legacyTime.toISOString(),
+    });
+    expect(legacyFeed.items.map((item) => item.subject.id)).not.toContain(legacySelfCreatedId);
+    expect(legacyFeed.items.map((item) => item.subject.id)).not.toContain(legacyHiddenId);
   });
 });

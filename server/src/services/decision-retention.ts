@@ -1,6 +1,7 @@
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
 import { hasUnresolvedUpstreamTerminalBlocker, recoveryActionAttentionCondition, requiresReviewAttention, terminalBlockerRequiresAttention, ATTENTION_AGENT_ERROR_STATUS, loadTerminalBlockerAutoWakeStates, loadTerminalBlockerRouting, terminalBlockerAutoWakeHoldsCard } from "./attention-source-eligibility.js";
 import { attentionIssueCondition } from "./issue-visibility.js";
+import { latestIssueUserHandoffLateralSql } from "./issue-participation.js";
 import { issueService } from "./issues.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { notifyRetentionWork } from "./retention-work-notifications.js";
@@ -21,10 +22,11 @@ import {
   issueThreadInteractions,
   issues,
 } from "@paperclipai/db";
-import type {
-  AttentionArchiveManifestEntry,
-  AttentionItem,
-  AttentionSourceKind,
+import {
+  RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
+  type AttentionArchiveManifestEntry,
+  type AttentionItem,
+  type AttentionSourceKind,
 } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { logActivity } from "./activity-log.js";
@@ -117,7 +119,7 @@ async function resolveOrigin(
       ? await db.select({ issueId: issueRecoveryActions.sourceIssueId }).from(issueRecoveryActions)
         .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, sourceId)))
         .then((rows) => rows[0]?.issueId ?? null)
-      : (["productivity_review", "blocker_attention", "review"] as string[]).includes(sourceKind) ? sourceId : null;
+      : (["productivity_review", "blocker_attention", "review", "assigned_issue"] as string[]).includes(sourceKind) ? sourceId : null;
     if (issueId) {
       const row = await db.select({ agentId: issues.createdByAgentId, issueId: issues.id }).from(issues)
         .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
@@ -206,7 +208,7 @@ export function decisionRetentionService(
     const tables: Record<AttentionSourceKind, string> = {
       approval: "approvals", join_request: "join_requests", decision: "decisions",
       issue_thread_interaction: "issue_thread_interactions", recovery_action: "issue_recovery_actions",
-      failed_run: "heartbeat_runs", productivity_review: "issues", blocker_attention: "issues", review: "issues",
+      failed_run: "heartbeat_runs", productivity_review: "issues", blocker_attention: "issues", review: "issues", assigned_issue: "issues",
       budget_alert: "budget_incidents", agent_error_alert: "agents", ai_connection_limit: "heartbeat_runs",
     };
     const existingState = () => database.select({ id: decisionRetention.id }).from(decisionRetention).where(and(
@@ -240,9 +242,10 @@ export function decisionRetentionService(
       }]);
       return;
     }
-    if (["review", "blocker_attention", "productivity_review"].includes(input.sourceKind)) {
+    if (["review", "blocker_attention", "productivity_review", "assigned_issue"].includes(input.sourceKind)) {
       const [source] = await database.select().from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.sourceId))).for("update");
       if (!source) throw notFound("Attention source not found");
+      let assignedIssueActivityAt: Date | null = null;
       if (!await existingState()) {
         const [visible] = await database.select({ id: issues.id }).from(issues).where(and(
           eq(issues.companyId, input.companyId), eq(issues.id, source.id), attentionIssueCondition(false),
@@ -278,11 +281,41 @@ export function decisionRetentionService(
             && isProspectiveBlockedTransition(source)
             && !hasUnresolvedUpstreamTerminalBlocker(source.id, attention),
           ) || (terminalBlockerRequiresAttention(attention, autoWake, routing) && terminalIssueId === source.id);
+        } else if (
+          visible
+          && input.sourceKind === "assigned_issue"
+          && (source.status === "todo" || source.status === "in_progress")
+          && source.assigneeUserId
+          && source.originKind !== "issue_productivity_review"
+          && source.originKind !== RESPONSIBILITY_DASHBOARD_ORIGIN_KIND
+        ) {
+          const rawHandoff = await database.execute(sql`
+            SELECT _handoff.assigned_at AS "assignedAt"
+            FROM ${issues}
+            LEFT JOIN LATERAL ${latestIssueUserHandoffLateralSql(input.companyId)} _handoff ON TRUE
+            WHERE ${issues.companyId} = ${input.companyId}
+              AND ${issues.id} = ${source.id}
+              AND _handoff.assigned_at IS NOT NULL
+              AND _handoff.assigned_by_user_id IS DISTINCT FROM ${issues.assigneeUserId}
+            LIMIT 1
+          `);
+          const handoffRow = (Array.isArray(rawHandoff) ? rawHandoff : Array.from(rawHandoff as Iterable<unknown>))[0] as
+            | { assignedAt: Date | string }
+            | undefined;
+          if (handoffRow) {
+            eligible = true;
+            assignedIssueActivityAt = handoffRow.assignedAt instanceof Date
+              ? handoffRow.assignedAt
+              : new Date(handoffRow.assignedAt);
+          }
         }
         if (!eligible) throw notFound("Attention source not found");
       }
       const activityAt = input.sourceKind === "blocker_attention" && source.unblockDescriptor?.owner === "board" && isProspectiveBlockedTransition(source)
-        ? source.blockedTransitionAt : source.updatedAt;
+        ? source.blockedTransitionAt
+        : input.sourceKind === "assigned_issue" && assignedIssueActivityAt
+          ? assignedIssueActivityAt
+          : source.updatedAt;
       await decisionRetentionService(database).syncItems(input.companyId, [{
         sourceKind: input.sourceKind, subject: { id: input.sourceId }, activityAt: activityAt.toISOString(),
       }]);
