@@ -34,6 +34,7 @@ import {
   openToCompanyIssueIds,
 } from "./issue-blocker-cancelled.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
+import { lockCompanyBlockingGraph } from "./issue-blocking-cycles.js";
 import { notifyIssueAttentionRetentionWork } from "./retention-work-notifications.js";
 
 export const ISSUE_BLOCKER_CLEARED_ACTION = "issue.blocker_cleared";
@@ -203,6 +204,9 @@ export async function clearCancelledBlockerFromDependents(tx: Tx, input: {
 }) {
   const { cancelled, plan } = input;
   const companyId = cancelled.companyId;
+  // Take the shared blocking-graph lock before reading dependents, and hold it
+  // through the delete, so cycle repair cannot interleave with clearing edges.
+  await lockCompanyBlockingGraph(tx, companyId);
   const current = await listOpenDependentRows(tx, companyId, cancelled.id);
   skipUnplanned(plan, current);
   const planned = new Set(plan.authorizedDependentIssueIds);

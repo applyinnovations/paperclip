@@ -102,6 +102,7 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { logger } from "../middleware/logger.js";
+import { unresolvedBlockersAfterCycleRepair } from "./issue-blocking-cycles.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { accessService } from "./access.js";
 import {
@@ -1113,8 +1114,11 @@ export function buildHostServices(
         status: issue.status,
       });
     }
-    const relations = await issues.getRelationSummaries(issue.id);
-    const unresolvedBlockers = relations.blockedBy.filter((blocker) => blocker.status !== "done");
+    const unresolvedBlockers = await unresolvedBlockersAfterCycleRepair(db, issues.getRelationSummaries, {
+      companyId,
+      issueId: issue.id,
+      pluginId,
+    });
     if (unresolvedBlockers.length > 0) {
       throw new PluginWakeRefusedError("Issue is blocked by unresolved blockers", {
         ...refusal,

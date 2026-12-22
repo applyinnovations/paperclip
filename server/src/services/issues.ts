@@ -10,6 +10,7 @@ import { finishedIdleWake } from "./idle-work-proof.js";
 import { liveBlockedRootIds, readBlockedRootWakeTargetKinds } from "./unblock-wake-target.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
+import { lockCompanyBlockingGraph } from "./issue-blocking-cycles.js";
 import {
   blockerCancelledCommentPresentation,
   blockerReplacedCommentBody,
@@ -8382,7 +8383,13 @@ export function issueService(db: Db) {
       adjacency.set(row.blockerIssueId, list);
     }
 
+    // APP-1402 / APP-5688: re-asserting an existing blocker cannot create a new
+    // cycle, so a pre-existing cycle never makes unrelated updates of its members fail.
+    const existingBlockerIds = new Set(
+      rows.filter((row) => row.blockedIssueId === issueId).map((row) => row.blockerIssueId),
+    );
     for (const blockerIssueId of blockerIssueIds) {
+      if (existingBlockerIds.has(blockerIssueId)) continue;
       // Breadth-first search from the issue being updated along existing
       // "blocks" edges, remembering how each issue was reached so the
       // denial can name the existing chain that the new edge would close.
@@ -8490,6 +8497,9 @@ export function issueService(db: Db) {
     publications: ActivityPublication[],
   ) {
     if (plan.disposition === "repoint" && plan.repointBlockerIssueId) {
+      // Take the shared blocking-graph lock before reading dependents so the
+      // summary snapshot matches the graph locked inside repointDependentsOfCancelledIssue.
+      await lockCompanyBlockingGraph(tx, cancelled.companyId);
       const current = await listOpenDependentRows(tx, cancelled.companyId, cancelled.id);
       const repointed = await repointCancelledIssueDependents(tx, cancelled, plan.repointBlockerIssueId, actor,
         publications, plan.authorizedDependentIssueIds);
@@ -8551,6 +8561,8 @@ export function issueService(db: Db) {
     if (deduped.some((candidate) => candidate === issueId)) {
       throw unprocessable("Issue cannot be blocked by itself");
     }
+    // APP-1402 / APP-5688: excludes cycle repair while edges change (shared between writers).
+    await lockCompanyBlockingGraph(dbOrTx, companyId);
 
     if (deduped.length > 0) {
       const lockedIssueIds = [issueId, ...deduped].sort();
@@ -13872,6 +13884,7 @@ export function issueService(db: Db) {
             parsedIncident.companyId === existing.companyId
           ) {
             await notifyExternalConversationSettlement(tx, { companyId: existing.companyId, issueId: parsedIncident.issueId });
+            await lockCompanyBlockingGraph(tx, existing.companyId);
             await tx
               .delete(issueRelations)
               .where(
