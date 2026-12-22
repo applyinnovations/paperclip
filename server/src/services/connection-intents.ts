@@ -996,7 +996,7 @@ function createConnectionIntentService(db: Db) {
     const ranked = () => [...candidates, ...yieldedRoutes].sort((a, b) => b.score - a.score || a.item.name.localeCompare(b.item.name))
       .slice(0, 40).map(({ item }) => item);
     // Aggregator routes need a recorded provider choice before connection_request.
-    const rankedResult = async (suggestions = false) => {
+    const rankedResult = async (suggestions = false): Promise<ConnectionsSearchResult> => {
       const results = ranked();
       if (results.some(item => item.source === "aggregator")) return discoverySuggestions(results);
       // Only a single unconnected tool result can tell the agent to configure it.
