@@ -69,7 +69,8 @@ import {
   undeliveredLegacyUserCommentIds,
 } from "../explicit-native-continuation.js";
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
-import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
+import { getExecutionBlocker, hasPendingRunCleanup, pendingRunCleanupRunIds } from "../execution-blocker.js";
+import { isHandedOffOutgoingRunForIssue } from "../../run-task-ownership.js";
 import { nativeManualAdmissionHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import { taskChatRetrySourceCleanupPending } from "../chat-channels/task-retry-authority.js";
 import { validateNativeWorkspaceReconstruction } from "../native-runtime/native-workspace-reconstruction.js";
@@ -463,17 +464,24 @@ class RunAdmissionClosedDuringClaim extends Error {}
 const unsavedWakeAdmissions = new Set<object>();
 export function unsavedWakeAdmissionCount() { return unsavedWakeAdmissions.size; }
 
-export async function notifyOtherAgentsQueuedOnSettledIssue(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
-  "companyId" | "agentId" | "runtimeMode" | "contextSnapshot">): Promise<boolean> {
+export async function listOtherAgentsQueuedOnSettledIssue(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "companyId" | "agentId" | "runtimeMode" | "contextSnapshot"> & { resultJson?: Record<string, unknown> | null }): Promise<string[]> {
   const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
-  if (run.runtimeMode !== "native" || !issueId) return false;
-  const [waiting] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+  const handedOffIssue = Boolean(issueId && readNonEmptyString(parseObject(run.resultJson).issueHandoffIssueId) === issueId);
+  if ((run.runtimeMode !== "native" && !handedOffIssue) || !issueId) return [];
+  const waiting = await db.selectDistinct({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId),
     eq(heartbeatRuns.status, "queued"),
     ne(heartbeatRuns.agentId, run.agentId),
     sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
-  )).limit(1);
-  if (!waiting) return false;
+  ));
+  return waiting.map((row) => row.agentId);
+}
+
+export async function notifyOtherAgentsQueuedOnSettledIssue(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "companyId" | "agentId" | "runtimeMode" | "contextSnapshot"> & { resultJson?: Record<string, unknown> | null }): Promise<boolean> {
+  const waitingAgentIds = await listOtherAgentsQueuedOnSettledIssue(db, run);
+  if (waitingAgentIds.length === 0) return false;
   await db.transaction(tx => notifyQueuedRunDispatch(tx, { companyId: run.companyId }));
   return true;
 }
@@ -1519,6 +1527,37 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // new isolated workspace), so its cleanup continues without holding it.
         if (!previous?.supersededByFreshContinuation && await hasPendingRunCleanup(tx, run.companyId, previousRunId)) {
           return declined("predecessor_cleanup_pending", previousRunId);
+        }
+      }
+      // A run that self-handed off to a review/approval stage stays running to
+      // finish its final response and workspace/sandbox cleanup while the
+      // participant's run is already queued. Keep the queued run safely queued
+      // until the outgoing handed-off run finishes and releases its resources.
+      const handedOffPredecessors = ownsIssue && issueId
+        ? await tx.select({
+            id: heartbeatRuns.id,
+            status: heartbeatRuns.status,
+            supersededByFreshContinuation: sql<boolean>`${heartbeatRuns.resultJson} ? 'freshContinuationSupersededAt'`,
+          }).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, run.companyId),
+            sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+            sql`${heartbeatRuns.resultJson}->>'issueHandoffIssueId' = ${issueId}`,
+            ne(heartbeatRuns.id, run.id),
+          ))
+        : [];
+      for (const handedOff of handedOffPredecessors) {
+        if (!isHeartbeatRunTerminalStatus(handedOff.status) || liveRunExecutions.has(handedOff.id)) {
+          return declined("predecessor_still_executing", handedOff.id);
+        }
+      }
+      const terminalHandedOffIds = handedOffPredecessors
+        .filter((handedOff) => !handedOff.supersededByFreshContinuation)
+        .map((handedOff) => handedOff.id);
+      if (terminalHandedOffIds.length > 0) {
+        const pendingCleanup = await pendingRunCleanupRunIds(tx, run.companyId, terminalHandedOffIds);
+        const blockingId = terminalHandedOffIds.find((id) => pendingCleanup.has(id));
+        if (blockingId) {
+          return declined("predecessor_cleanup_pending", blockingId);
         }
       }
       return { ownsIssue, blocked: false };
@@ -2642,7 +2681,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const issueId = run.issueId ?? readNonEmptyString(parseObject(run.contextSnapshot).issueId);
     if (!issueId) return;
     for (const [runId, backoff] of claimBackoffs) {
-      if (backoff.issueId === issueId) claimBackoffs.delete(runId);
+      if (backoff.issueId === issueId) {
+        claimBackoffs.delete(runId);
+        declinedAgedClaimAt.delete(runId);
+      }
     }
   }
 
@@ -4506,9 +4548,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (
             activeExecutionRun &&
             !manualExecutionHold &&
-            !EXECUTION_PATH_HEARTBEAT_RUN_STATUSES.includes(
+            (!EXECUTION_PATH_HEARTBEAT_RUN_STATUSES.includes(
               activeExecutionRun.status as (typeof EXECUTION_PATH_HEARTBEAT_RUN_STATUSES)[number],
-            )
+            ) || isHandedOffOutgoingRunForIssue(activeExecutionRun, issue))
           ) {
             activeExecutionRun = null;
           }
@@ -4666,6 +4708,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 { companyId: issue.companyId, runId: legacyRun.id, issueId: issue.id },
               );
               if (await cancelSupersededQueuedHolder(legacyRun, Boolean(legacyManualHold), "legacy_lookup")) {
+                continue;
+              }
+              if (!legacyManualHold && isHandedOffOutgoingRunForIssue(legacyRun, issue)) {
                 continue;
               }
               activeExecutionRun = legacyRun;

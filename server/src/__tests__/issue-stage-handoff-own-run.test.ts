@@ -176,33 +176,57 @@ describeEmbeddedPostgres("agent stage handoff from its own run", () => {
   it.each([
     ["a legacy run", false],
     ["a sandboxed legacy run", true],
-  ])("does not cancel %s that submits its own work, and wakes the reviewer exactly once", async (_label, sandboxed) => {
+  ])("does not cancel %s that submits its own work, queues the reviewer immediately, and starts it once the outgoing run settles", async (_label, sandboxed) => {
     const s = await seed(sandboxed ? "SHS" : "SHL");
+    let leaseId: string | null = null;
     if (sandboxed) {
-      await db.insert(environmentLeases).values({
+      const [lease] = await db.insert(environmentLeases).values({
         companyId: s.companyId,
         issueId: s.issueId,
         heartbeatRunId: s.executorRunId,
         status: "active",
         provider: "kubernetes",
         providerLeaseId: `sandbox-${s.executorRunId}`,
-      });
+      }).returning({ id: environmentLeases.id });
+      leaseId = lease!.id;
     }
 
     await submitForReview(s);
 
     expect(await runStatus(s.executorRunId)).toBe("running");
+    // APP-4710: the reviewer run must be queued immediately on self-submit even
+    // while the caller continues producing its final response, without starting
+    // concurrently with the outgoing run.
+    let queuedReviewerRunId = "";
     await vi.waitFor(async () => {
-      const wakes = await reviewerWakes(s);
-      expect(wakes.map(wake => [
-        wake.status,
-        (wake.payload?._paperclipWakeContext as Record<string, unknown> | undefined)?.wakeReason,
-      ])).toEqual([["deferred_issue_execution", "execution_review_requested"]]);
+      const runs = await reviewerRuns(s);
+      expect(runs).toHaveLength(1);
+      expect(runs[0]).toMatchObject({
+        status: "queued",
+        startedAt: null,
+        contextSnapshot: expect.objectContaining({ issueId: s.issueId, wakeReason: "execution_review_requested" }),
+      });
+      queuedReviewerRunId = runs[0]!.id;
     });
-    expect(await reviewerRuns(s)).toHaveLength(0);
+    const wakesWhileRunning = await reviewerWakes(s);
+    expect(wakesWhileRunning.map(wake => [wake.status, wake.runId])).toEqual([["queued", queuedReviewerRunId]]);
     // No reconciliation hold is created by the handoff itself.
     expect(await db.select().from(issueRecoveryActions)
       .where(eq(issueRecoveryActions.sourceIssueId, s.issueId))).toHaveLength(0);
+
+    // A duplicate stage wake while the reviewer run is queued must coalesce
+    // into the existing queued run instead of creating a second reviewer run.
+    const dupWake = await heartbeatService(db).wakeup(s.reviewerAgentId, {
+      source: "assignment",
+      triggerDetail: "system",
+      reason: "execution_review_requested",
+      payload: { issueId: s.issueId, mutation: "update" },
+      requestedByActorType: "agent",
+      requestedByActorId: s.executorAgentId,
+      contextSnapshot: { issueId: s.issueId, taskId: s.issueId, wakeReason: "execution_review_requested", source: "issue.execution_stage" },
+    });
+    expect(dupWake?.id).toBe(queuedReviewerRunId);
+    expect(await reviewerRuns(s)).toHaveLength(1);
 
     // The outgoing run can still comment but can no longer change the issue.
     const lateEdit = await request(app(ownRunActor(s)))
@@ -213,16 +237,92 @@ describeEmbeddedPostgres("agent stage handoff from its own run", () => {
     expect((await db.select({ title: issues.title }).from(issues).where(eq(issues.id, s.issueId)))[0]?.title)
       .toBe("Build the change");
 
-    // The handing-off run exits; its release promotes the reviewer's wake.
-    await heartbeatService(db).cancelRun(s.executorRunId, "Run exited after handoff");
+    // While the outgoing run is still running, the queued reviewer run stays
+    // queued rather than racing the outgoing run's workspace/sandbox cleanup.
+    await heartbeatService(db).resumeQueuedRunsForAgent(s.companyId, s.reviewerAgentId);
+    expect(await runStatus(queuedReviewerRunId)).toBe("queued");
+
+    // If the outgoing run exits (succeeded or cancelled) and its sandbox lease
+    // finishes releasing, the already-queued reviewer run starts immediately.
+    if (leaseId) {
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, s.executorRunId));
+      // Lease still active -> reviewer run still waits for sandbox cleanup.
+      await heartbeatService(db).resumeQueuedRunsForAgent(s.companyId, s.reviewerAgentId);
+      expect(await runStatus(queuedReviewerRunId)).toBe("queued");
+
+      await db.update(environmentLeases).set({
+        status: "released",
+        releasedAt: new Date(),
+        cleanupStatus: "success",
+      }).where(eq(environmentLeases.id, leaseId));
+      await heartbeatService(db).releaseIssueExecutionAndPromote({ id: s.executorRunId, companyId: s.companyId });
+    } else {
+      await heartbeatService(db).cancelRun(s.executorRunId, "Run exited after handoff");
+    }
+
     await vi.waitFor(async () => {
       const runs = await reviewerRuns(s);
       expect(runs).toHaveLength(1);
-      expect(runs[0]!.contextSnapshot).toMatchObject({ issueId: s.issueId, wakeReason: "execution_review_requested" });
+      expect(runs[0]!.id).toBe(queuedReviewerRunId);
+      expect(runs[0]!.status).not.toBe("queued");
     });
     const wakes = await reviewerWakes(s);
-    expect(wakes).toHaveLength(1);
-    expect(wakes[0]!.status).not.toBe("deferred_issue_execution");
+    expect(wakes.filter(wake => wake.status === "deferred_issue_execution")).toHaveLength(0);
+  });
+
+  it("queues and starts a second-round reviewer run immediately on resubmission after an earlier completed handoff", async () => {
+    const s = await seed("SHR2");
+    // Round 1 already completed: outgoing run handed off and succeeded, reviewer
+    // requested changes, and a second executor run is now active.
+    const secondExecutorRunId = randomUUID();
+    await db.update(heartbeatRuns).set({
+      status: "succeeded",
+      finishedAt: new Date(),
+      resultJson: { issueHandoffIssueId: s.issueId },
+    }).where(eq(heartbeatRuns.id, s.executorRunId));
+    await db.insert(heartbeatRuns).values({
+      id: secondExecutorRunId,
+      companyId: s.companyId,
+      agentId: s.executorAgentId,
+      invocationSource: "assignment",
+      triggerDetail: "system",
+      status: "running",
+      runtimeMode: "legacy",
+      startedAt: new Date(),
+      contextSnapshot: { issueId: s.issueId, taskId: s.issueId, wakeReason: "execution_changes_requested" },
+    });
+    await db.update(issues).set({
+      executionRunId: secondExecutorRunId,
+      checkoutRunId: secondExecutorRunId,
+    }).where(eq(issues.id, s.issueId));
+
+    const round2 = { ...s, executorRunId: secondExecutorRunId };
+    await submitForReview(round2);
+
+    expect(await runStatus(secondExecutorRunId)).toBe("running");
+    let queuedReviewerRunId = "";
+    await vi.waitFor(async () => {
+      const runs = await reviewerRuns(s);
+      expect(runs).toHaveLength(1);
+      expect(runs[0]).toMatchObject({
+        status: "queued",
+        startedAt: null,
+        contextSnapshot: expect.objectContaining({ issueId: s.issueId, wakeReason: "execution_review_requested" }),
+      });
+      queuedReviewerRunId = runs[0]!.id;
+    });
+
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, secondExecutorRunId));
+    await heartbeatService(db).releaseIssueExecutionAndPromote({ id: secondExecutorRunId, companyId: s.companyId });
+
+    await vi.waitFor(async () => {
+      const runs = await reviewerRuns(s);
+      expect(runs).toHaveLength(1);
+      expect(runs[0]!.id).toBe(queuedReviewerRunId);
+      expect(runs[0]!.status).not.toBe("queued");
+    });
   });
 
   it("promotes a stage wake that was deferred behind a run cancelled after doing provider work", async () => {

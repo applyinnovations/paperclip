@@ -124,6 +124,7 @@ import {
   shouldQueueFollowupForRunningIssueWake,
   DEFERRED_WAKE_CONTEXT_KEY,
   createHeartbeatQueue,
+  listOtherAgentsQueuedOnSettledIssue,
   notifyOtherAgentsQueuedOnSettledIssue,
   unsavedWakeAdmissionCount,
 } from "./heartbeat/queue.js";
@@ -4609,9 +4610,17 @@ export function heartbeatService(
         }
         await startNextQueuedRunForAgent(run.agentId);
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) {
-          await notifyOtherAgentsQueuedOnSettledIssue(db, latestRun).catch(err => {
-            logger.warn({ err, runId: run.id }, "failed to wake the task's next owner after execution cleanup");
-          });
+          const waitingAgentIds = await listOtherAgentsQueuedOnSettledIssue(db, latestRun).catch(() => []);
+          if (waitingAgentIds.length > 0) {
+            await notifyOtherAgentsQueuedOnSettledIssue(db, latestRun).catch(err => {
+              logger.warn({ err, runId: run.id }, "failed to wake the task's next owner after execution cleanup");
+            });
+            for (const waitingAgentId of waitingAgentIds) {
+              await startNextQueuedRunForAgent(waitingAgentId).catch(err => {
+                logger.warn({ err, runId: run.id, waitingAgentId }, "failed to dispatch queued successor after execution cleanup");
+              });
+            }
+          }
         }
       }
     }

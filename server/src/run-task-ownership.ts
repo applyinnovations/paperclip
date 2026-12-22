@@ -1,6 +1,30 @@
 import { forbidden } from "./errors.js";
 
 /**
+ * True when a run has handed this issue to an execution-stage participant and
+ * was left running to finish its turn while ownership moved to another agent.
+ */
+export function isHandedOffOutgoingRunForIssue(
+  run: {
+    companyId: string;
+    agentId: string;
+    resultJson?: Record<string, unknown> | null;
+  } | null | undefined,
+  issue: {
+    id: string;
+    companyId: string;
+    assigneeAgentId: string | null;
+  },
+): boolean {
+  return Boolean(
+    run &&
+    run.companyId === issue.companyId &&
+    run.resultJson?.issueHandoffIssueId === issue.id &&
+    run.agentId !== issue.assigneeAgentId,
+  );
+}
+
+/**
  * A run that handed its own task to a person keeps running to finish its turn,
  * but it no longer owns the task. Reject its later task mutations, legacy or
  * native, so the person's task cannot be changed by the outgoing run.
