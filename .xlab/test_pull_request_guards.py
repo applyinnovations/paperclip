@@ -9,9 +9,11 @@ Verifies:
          marker from `server/src/services/workspace-wip-persistence.ts`),
          always exiting non-zero so WIP never passes the required merge gate
        - Automated WIP autosave commits on stale branches
-     and passes through to `nix develop path:./.xlab --command .xlab/ci.sh` on
+     and passes through to `nix develop "$devshell" --command .xlab/ci.sh` on
      modern non-WIP commits (including the repository's real `.xlab/ci.sh` and
-     `.xlab/ci_scope.py`).
+     `.xlab/ci_scope.py`), where `$devshell` is the lean `path:./.xlab#js`
+     unless a changed path may need cargo (APP-8312; checked against
+     `.xlab/ci_scope.py` for every tracked file).
   2. `.xlab/ci.sh` (`CI_TEST_SCOPE=changed`) exports
      `PAPERCLIP_VITEST_HOOK_TIMEOUT_MS` (default `120000`, caller-overridable)
      and propagates it to vitest in both overlapped parallel and sequential
@@ -84,7 +86,7 @@ def extract_pull_request_script(manifest_path=PR_MANIFEST):
 class PullRequestGuardScriptTests(unittest.TestCase):
     def setUp(self):
         self.script = extract_pull_request_script()
-        self.assertIn("nix develop path:./.xlab --command .xlab/ci.sh", self.script)
+        self.assertIn('nix develop "$devshell" --command .xlab/ci.sh', self.script)
 
     def _run_extracted_script(
         self,
@@ -297,9 +299,10 @@ python3 -c 'import json, os, sys; open(sys.argv[1], "w").write(json.dumps({{"arg
                     self.assertIsNotNone(nix_call, "Modern commit must invoke nix develop")
                     self.assertEqual(nix_call["CI_TEST_SCOPE"], "changed")
                     self.assertEqual(nix_call["CI_BASE_REF"], "origin/ci-base")
+                    # HEAD is origin/ci-base: nothing changed, so the lean shell.
                     self.assertEqual(
                         nix_call["argv"],
-                        ["develop", "path:./.xlab", "--command", ".xlab/ci.sh"],
+                        ["develop", "path:./.xlab#js", "--command", ".xlab/ci.sh"],
                     )
 
     def test_pull_request_manifest_preserves_zero_pvcs_and_cancel_in_progress(self):
@@ -307,6 +310,220 @@ python3 -c 'import json, os, sys; open(sys.argv[1], "w").write(json.dumps({{"arg
         self.assertIn('pipelinesascode.tekton.dev/cancel-in-progress: "true"', text)
         self.assertNotIn("volumeClaimTemplate", text)
         self.assertNotIn("storageClassName:", text)
+
+    def _toolchain_for_pr(self, changed_files, shell_cmd):
+        """Run the extracted SCRIPT on a PR that changes changed_files; return nix's argv."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            env = dict(gitfixture.git_env(os.environ), PATH=f"{repo / 'bin'}:{os.environ['PATH']}")
+            env.pop("BASH_ENV", None)
+
+            def git(*args):
+                return subprocess.check_output([REAL_GIT, *args], cwd=repo, env=env, text=True).strip()
+
+            git("init", "-q", "-b", "xlab")
+            (repo / ".xlab").mkdir()
+            (repo / ".xlab/ci.sh").write_text(CI_SH.read_text())
+            (repo / ".xlab/ci_scope.py").touch()
+            git("add", ".")
+            git("commit", "-qm", "base")
+            git("update-ref", "refs/remotes/origin/ci-base", "HEAD")
+            git("switch", "-qc", "pr")
+            for rel in changed_files:
+                (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                body = 'execFileSync("cargo", ["build"]);\n' if "builds-runnerd-itself" in rel else "changed\n"
+                (repo / rel).write_text(body)
+            git("add", ".")
+            git("commit", "-qm", "change")
+            (repo / "bin").mkdir()
+            marker = repo / "bin" / "nix-argv.json"
+            stub = repo / "bin" / "nix"
+            stub.write_text(
+                "#!/usr/bin/env bash\n"
+                f"python3 -c 'import json, sys; open(sys.argv[1], \"w\").write(json.dumps(sys.argv[2:]))' {str(marker)!r} \"$@\"\n"
+            )
+            stub.chmod(0o755)
+            proc = subprocess.run([*shell_cmd, "-c", self.script], cwd=repo, env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}")
+            return json.loads(marker.read_text()), proc.stdout
+
+    def test_non_rust_pull_requests_use_the_js_shell(self):
+        cases = {
+            "server": ["server/src/app.ts", "server/src/__tests__/issues-service.test.ts"],
+            "ui": ["ui/src/App.tsx"],
+            "docs": ["doc/DEVELOPING.md", "README.md", "docs/guide.md"],
+            "xlab": [".xlab/README.md", ".xlab/dev.sh", ".tekton/pull-request.yaml"],
+            "runner-e2e support": ["tests/runner-e2e/catalog.ts"],
+            "mixed": ["server/src/app.ts", "ui/src/App.tsx", "packages/shared/src/index.ts", "cli/src/index.ts"],
+            "file with a space": ["doc/a file.md"],
+        }
+        for label, files in cases.items():
+            for shell_cmd in (("sh", "-eu"), ("bash", "-euo", "pipefail")):
+                with self.subTest(case=label, shell=shell_cmd[0]):
+                    argv, stdout = self._toolchain_for_pr(files, shell_cmd)
+                    self.assertEqual(argv, ["develop", "path:./.xlab#js", "--command", ".xlab/ci.sh"])
+                    self.assertIn("test-affected toolchain: path:./.xlab#js", stdout)
+
+    def test_rust_full_scope_or_unknown_pull_requests_use_the_full_shell(self):
+        cases = {
+            "runner": "packages/paperclip-runner/src/index.ts",
+            "runner rust": "packages/paperclip-runner/runner/src/main.rs",
+            "eval kernel": "packages/paperclip-eval-kernel/src/index.ts",
+            "lockfile": "pnpm-lock.yaml",
+            "flake": ".xlab/flake.lock",
+            "checkpoint": ".xlab/upstream-checkpoint.json",
+            "shared script": "scripts/run-tsc.mjs",
+            "patch": "patches/foo@1.0.0.patch",
+            "runner binary test": "server/src/__tests__/dev-runner-native-binary.test.ts",
+            "runner api test": "server/src/services/native-runtime/runner-api.integration.test.ts",
+            "unknown top-level": "maps/README.md",
+            "root Dockerfile": "Dockerfile",
+            "test that runs cargo": "server/src/__tests__/builds-runnerd-itself.test.ts",
+        }
+        for label, path in cases.items():
+            with self.subTest(case=label):
+                argv, stdout = self._toolchain_for_pr(["server/src/app.ts", path], ("sh", "-eu"))
+                self.assertEqual(argv, ["develop", "path:./.xlab", "--command", ".xlab/ci.sh"])
+                self.assertIn(f"test-affected toolchain: path:./.xlab ({path} changed)", stdout)
+
+
+def extract_devshell_function(script):
+    """`cargo_call`, `devshell_calls_cargo` and `devshell_needs_full` from the extracted SCRIPT."""
+    lines = script.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("cargo_call="))
+    func = next(i for i, line in enumerate(lines) if line.startswith("devshell_needs_full() {"))
+    end = next(i for i in range(func + 1, len(lines)) if lines[i] == "}")
+    return "\n".join(lines[start : end + 1]) + "\n"
+
+
+def tekton_devshell_choices(paths, cwd=REPO, content=True):
+    """{path: "full" | "js"} as .tekton/pull-request.yaml decides for each path alone (in cwd).
+
+    content=False skips the grep/sed check for tests that run cargo, which
+    forks per file: only for paths where neither the file nor anything it
+    imports contains "cargo", so the check could not match.
+    """
+    program = extract_devshell_function(extract_pull_request_script())
+    if not content:
+        program += "devshell_calls_cargo() { return 1; }\n"
+    program += (
+        'while IFS= read -r p; do\n'
+        '  if devshell_needs_full "$p"; then echo full; else echo js; fi\n'
+        'done\n'
+    )
+    env = {k: v for k, v in os.environ.items() if k != "BASH_ENV"}
+    out = subprocess.run(
+        ["sh", "-eu", "-c", program], input="".join(f"{p}\n" for p in paths),
+        capture_output=True, text=True, check=True, env=env, cwd=cwd,
+    ).stdout.split()
+    assert len(out) == len(paths), (len(out), len(paths))
+    return dict(zip(paths, out))
+
+
+class TektonDevshellMatchesCiScopeTests(unittest.TestCase):
+    """APP-8312: the #js shell (no cargo, no GCC) only for paths ci_scope.py never builds with cargo."""
+
+    @classmethod
+    def setUpClass(cls):
+        import ci_scope
+        import dev_loop
+
+        cls.ci_scope = ci_scope
+        cls.test_file_re = dev_loop.TEST_FILE_RE
+        cls.packages = ci_scope.discover_workspaces(ci_scope.REPO_ROOT)
+        try:
+            cls.tracked = subprocess.run(
+                [REAL_GIT, "-C", str(REPO), "ls-files"], check=True, capture_output=True, text=True,
+            ).stdout.splitlines()
+        except (OSError, subprocess.CalledProcessError):
+            raise unittest.SkipTest("not a git checkout")
+
+    def _needs_cargo(self, path):
+        selected = [path] if self.test_file_re.search(path) else []
+        plan = self.ci_scope.plan_scope([path], self.packages, selected_tests=selected)
+        self.assertEqual(plan["needs_cargo"], plan["mode"] == "full" or plan["needs_runner_rust"]
+                         or any(self.ci_scope.calls_cargo(t) for t in selected), path)
+        return plan["needs_cargo"]
+
+    def _mentions_cargo(self, path):
+        """Whether the file, or a file it imports as devshell_calls_cargo resolves them, contains "cargo"."""
+        if not path.endswith(self.ci_scope.JS_SOURCE_SUFFIXES):
+            return False
+        try:
+            text = (REPO / path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return False
+        if "cargo" in text:
+            return True
+        directory = path.rsplit("/", 1)[0]
+        for spec in re.findall(r"""from\s*["'](\.\.?/[^"']*)["']""", text):
+            stem = spec[:-3] if spec.endswith(".js") else spec
+            for candidate in (spec, f"{stem}.ts", f"{stem}.tsx", f"{spec}.ts"):
+                try:
+                    if "cargo" in (REPO / directory / candidate).read_text(encoding="utf-8"):
+                        return True
+                except (OSError, UnicodeDecodeError):
+                    continue
+        return False
+
+    def test_js_shell_never_chosen_for_a_tracked_path_that_needs_cargo(self):
+        mention = [p for p in self.tracked if self._mentions_cargo(p)]
+        mention_set = set(mention)
+        choices = tekton_devshell_choices([p for p in self.tracked if p not in mention_set], content=False)
+        choices.update(tekton_devshell_choices(mention))
+        wrong = sorted(p for p, choice in choices.items() if choice == "js" and self._needs_cargo(p))
+        self.assertEqual(wrong, [], "pull-request.yaml picks #js for paths ci_scope.py builds with cargo")
+        # And the lean shell covers what it is for: nearly everything outside the runner.
+        outside_runner = [p for p in self.tracked if not p.startswith("packages/paperclip-runner/")]
+        js = sum(1 for p in outside_runner if choices[p] == "js")
+        self.assertGreater(js / len(outside_runner), 0.9)
+
+    def test_every_full_scope_path_and_prefix_uses_the_full_shell(self):
+        paths = sorted(self.ci_scope.FULL_SCOPE_EXACT) + [
+            f"{prefix}example/file.txt" for prefix in self.ci_scope.FULL_SCOPE_PREFIXES
+        ]
+        choices = tekton_devshell_choices(paths)
+        self.assertEqual(sorted(p for p, c in choices.items() if c != "full"), [])
+
+    def test_runner_binary_test_names_use_the_full_shell(self):
+        paths = [
+            "packages/paperclip-runner/test/anything.test.ts",
+            "server/scripts/prepare-runner-vendor.test.mjs",
+            "server/src/__tests__/runner-binary-smoke.test.ts",
+            "server/src/__tests__/dev-runner-native-binary.test.ts",
+            "server/src/__tests__/runnerd-launch.test.ts",
+            "server/src/services/native-runtime/runner-api.integration.test.ts",
+            "tests/runner-e2e/runnerd-journey.test.ts",
+        ]
+        for path in paths:
+            self.assertTrue(self._needs_cargo(path), path)
+        choices = tekton_devshell_choices(paths)
+        self.assertEqual(sorted(p for p, c in choices.items() if c != "full"), [])
+
+    def test_tests_that_run_cargo_themselves_use_the_full_shell(self):
+        # Neither name matches RUNNER_BINARY_TEST_RE: one calls cargo, the
+        # other through the helper it imports.
+        direct = "server/src/__tests__/dot-runner.test.ts"
+        via_helper = "server/src/services/native-runtime/native-ingress-bootstrap-retry.integration.test.ts"
+        for path in (direct, via_helper):
+            with self.subTest(path=path):
+                self.assertIsNone(self.ci_scope.RUNNER_BINARY_TEST_RE.search(path))
+                self.assertTrue(self.ci_scope.calls_cargo(path))
+                plan = self.ci_scope.plan_scope([path], self.packages, selected_tests=[path])
+                self.assertFalse(plan["needs_runner_rust"])
+                self.assertTrue(plan["needs_cargo"])
+                self.assertEqual(tekton_devshell_choices([path])[path], "full")
+        # Naming cargo is not running it.
+        for path in ("tests/runner-e2e/native-completion-admission.test.ts",
+                     "server/src/services/native-runtime/native-session-executor.test.ts"):
+            with self.subTest(path=path):
+                self.assertFalse(self.ci_scope.calls_cargo(path))
+
+    def test_unrecognised_paths_default_to_the_full_shell(self):
+        paths = ["new-top-level/file.ts", "packages/new-package/src/index.ts", "Dockerfile", ".dockerignore",
+                 "packages/adapters/AUTHORING.md", "announcements/current.json"]
+        choices = tekton_devshell_choices(paths)
+        self.assertEqual(sorted(p for p, c in choices.items() if c != "full"), [])
 
 
 def checks_step_specs(manifest_path=PR_MANIFEST):
@@ -371,6 +588,12 @@ class TestAffectedCpuRequestTests(unittest.TestCase):
                 # stepSpecs merge into nix-v1's step, so leaving memory and
                 # limits out keeps nix-v1's memory request and limit.
                 self.assertEqual(spec, "computeResources: { requests: { cpu: 10m } }\n")
+
+    def test_run_keeps_its_memory_request_limit_and_pod_cpu_request(self):
+        specs = checks_step_specs()
+        self.assertEqual(specs["run"], "computeResources:\nrequests: { cpu: 2500m, memory: 11Gi }\nlimits: { memory: 24Gi }\n")
+        declared = sum(cpu_millis(re.search(r"cpu: ([0-9.]+m?)", spec).group(1)) for spec in specs.values())
+        self.assertEqual(declared + self.UNLISTED_NIX_V1_STEPS * self.LIMIT_RANGE_DEFAULT_MILLIS, 2630)
 
     def test_two_pods_leave_half_the_quota_cpu_for_other_ci(self):
         specs = checks_step_specs()

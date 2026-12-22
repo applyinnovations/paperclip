@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Pull request checks for the xlab branch. Run inside the .xlab toolchain:
 #   nix develop path:./.xlab --command .xlab/ci.sh
+# (test-affected starts change-scoped runs that need no cargo in the lean
+# path:./.xlab#js shell; this script re-enters the full one when its plan
+# needs cargo after all.)
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 export COREPACK_HOME="${COREPACK_HOME:-$PWD/.xlab/.cache/corepack}"
@@ -8,9 +11,10 @@ export CI=true
 
 # CI_TEST_SCOPE picks what runs:
 #   full (default)  everything below, then the whole suite in one process
-#   changed         change-scoped PR checks: .xlab tests, ci-test-map check,
+#   changed         change-scoped PR checks: .xlab tests (when the change
+#                   touches .xlab/, .tekton/ or a path they read), ci-test-map check,
 #                   fast-skip for docs/fork-meta-only PRs, scoped install,
-#                   low-memory typecheck, emit-only build (skipping unchanged
+#                   typecheck (two checkers on >= 16 GiB cgroups), emit-only build (skipping unchanged
 #                   workspace packages and unchanged Rust builds), and the
 #                   tests the PR adds, changes or maps via ci-test-map.txt
 #   lane            one lane of the nightly full suite (CI_TEST_LANE, from
@@ -24,6 +28,74 @@ shard_total=${CI_TEST_SHARD_TOTAL:-1}
 shard_index=${CI_TEST_SHARD_INDEX:-1}
 run_static=true
 lane_steps=()
+# Read and drop ci.sh's own control variables so the tests never see them
+# (the run-failure redactor masks short host values as whole tokens, APP-1694).
+#   XLAB_CI_PRECHECKS_DONE=1  set when the Rust guard below re-enters this
+#                             script in the full shell: the .xlab tests and
+#                             the pnpm pin already ran
+#   XLAB_CI_RUST_REEXEC=1     set on that re-entry, so it happens at most once
+#   XLAB_CI_MEMORY_LIMIT_BYTES  test hook: the cgroup memory limit to assume
+#                             (a byte count or "max") instead of reading it
+ci_prechecks_done=${XLAB_CI_PRECHECKS_DONE:-0}
+ci_rust_reexec=${XLAB_CI_RUST_REEXEC:-0}
+ci_memory_limit_override=${XLAB_CI_MEMORY_LIMIT_BYTES:-}
+unset XLAB_CI_PRECHECKS_DONE XLAB_CI_RUST_REEXEC XLAB_CI_MEMORY_LIMIT_BYTES
+
+# This container's cgroup memory limit: a byte count, "max" (none) or
+# "unknown" (no cgroup file to read).
+ci_memory_limit() {
+  if [ -n "$ci_memory_limit_override" ]; then
+    printf '%s\n' "$ci_memory_limit_override"
+    return 0
+  fi
+  local file value
+  for file in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
+    if [ -r "$file" ]; then
+      value=""
+      read -r value <"$file" || true
+      printf '%s\n' "${value:-unknown}"
+      return 0
+    fi
+  done
+  printf 'unknown\n'
+}
+
+# Whether the limit is at least 16 GiB or there is none (cgroup v2 "max", or
+# v1's near-2^63 "unlimited"). An unreadable limit counts as small. 16 GiB is
+# scripts/run-tsc.mjs's LOW_MEMORY_LIMIT_BYTES: test-affected's run step has
+# a 24Gi limit, agent sandboxes 8-12 GiB.
+ci_memory_limit_value=$(ci_memory_limit)
+ci_large_memory=false
+case $ci_memory_limit_value in
+  max) ci_large_memory=true ;;
+  *)
+    if [[ "$ci_memory_limit_value" =~ ^[0-9]+$ ]] &&
+      { (( ${#ci_memory_limit_value} >= 19 )) || (( ci_memory_limit_value >= 17179869184 )); }; then
+      ci_large_memory=true
+    fi
+    ;;
+esac
+
+# Typecheck memory mode (APP-8312, as .xlab/dev_loop.py does since APP-4905).
+# On a >= 16 GiB cgroup the server's layered typecheck runs without
+# --singleThreaded and with two checkers: 5.59 GiB cold / 1.10 GiB warm peak,
+# about half the warm time of one thread. Below 16 GiB it stays single
+# threaded. An explicit PAPERCLIP_TYPECHECK_LOW_MEMORY=0|1 always wins.
+# Commands that run server/package.json's typecheck (which does not cap
+# --checkers) or every workspace at once keep low memory unless the caller
+# says otherwise: typecheck_fallback_low_memory.
+case ${PAPERCLIP_TYPECHECK_LOW_MEMORY:-} in
+  0 | 1)
+    typecheck_low_memory=$PAPERCLIP_TYPECHECK_LOW_MEMORY
+    typecheck_fallback_low_memory=$PAPERCLIP_TYPECHECK_LOW_MEMORY
+    ;;
+  *)
+    typecheck_low_memory=1
+    $ci_large_memory && typecheck_low_memory=0
+    typecheck_fallback_low_memory=1
+    ;;
+esac
+server_layer_typecheck_cmd="node scripts/typecheck-layers.mjs"
 
 if [[ ! "$shard_total" =~ ^[1-9][0-9]*$ ]]; then
   echo "invalid CI_TEST_SHARD_TOTAL=${shard_total} (must be a positive integer)" >&2
@@ -367,8 +439,22 @@ prepare_test_user() {
 }
 
 if $run_static; then
-  # The fork's own CI scripts (.xlab/*.py, intake-push.sh).
-  step xlab-scripts env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .xlab -p 'test_*.py'
+  # The fork's own CI scripts (.xlab/*.py, intake-push.sh), one module per
+  # process, several at a time (.xlab/run_xlab_tests.py). A change-scoped
+  # pull request runs them only when it touches .xlab/, .tekton/ or a path
+  # they read (ci_scope.py xlab-scripts-needed, APP-8312); lane and full runs
+  # always do.
+  xlab_scripts_rc=0
+  if [ "$scope" = changed ] && [ "$ci_prechecks_done" = 1 ]; then
+    xlab_scripts_rc=1
+    echo "::: xlab-scripts already ran before re-entering the full toolchain"
+  elif [ "$scope" = changed ]; then
+    python3 -I .xlab/ci_scope.py xlab-scripts-needed "${CI_BASE_REF:?set CI_BASE_REF to the target branch ref}" ||
+      xlab_scripts_rc=$?
+  fi
+  if [ "$xlab_scripts_rc" != 1 ]; then
+    step xlab-scripts env PYTHONDONTWRITEBYTECODE=1 python3 .xlab/run_xlab_tests.py
+  fi
 fi
 
 # A pull request whose pnpm manifests (pnpm-lock.yaml, pnpm-workspace.yaml,
@@ -378,7 +464,7 @@ fi
 # publishing the pnpm store, and every later run then reinstalls about 7 GB
 # from the registry; between 5 and 14 Dec 2026 only a push-pipeline warning
 # said so (APP-6685).
-if [ "$scope" = changed ] && [ "${XLAB_PNPM_PIN_CHECK:-1}" != "0" ] && [ -x .xlab/pnpm_cache.sh ]; then
+if [ "$scope" = changed ] && [ "$ci_prechecks_done" != 1 ] && [ "${XLAB_PNPM_PIN_CHECK:-1}" != "0" ] && [ -x .xlab/pnpm_cache.sh ]; then
   pin_log=$(mktemp /tmp/ci-pnpm-pin.XXXXXX)
   if ! run_step_logged pnpm-pin "$pin_log" .xlab/pnpm_cache.sh check-pin --probe; then
     ci_failed_logs+=("$pin_log")
@@ -484,6 +570,27 @@ sys.exit(0 if any(not ci_scope.is_non_code_path(p) for p in paths) else 1)
   needs_plugin_sdk_deps=$(jq -r '.needs_plugin_sdk_deps' <<<"$scope_json")
   needs_runner_ts_deps=$(jq -r '.needs_runner_ts_deps' <<<"$scope_json")
   needs_runner_rust=$(jq -r '.needs_runner_rust' <<<"$scope_json")
+  needs_cargo=$(jq -r 'if has("needs_cargo") then .needs_cargo else (.mode == "full" or .needs_runner_rust) end' <<<"$scope_json")
+
+  # .tekton/pull-request.yaml starts most pull requests in the lean #js shell
+  # (no cargo, no GCC) from their changed paths alone (APP-8312). The plan is
+  # the authority, tests selected through ci-test-map.txt included: full
+  # scope builds and typechecks every workspace, the runner's among them,
+  # runner_rust builds paperclip-runnerd, and some selected tests run cargo
+  # themselves. Re-enter the full shell once rather than fail halfway.
+  if [ "$needs_cargo" = true ] && ! command -v cargo >/dev/null 2>&1; then
+    if [ "${XLAB_DEV_SHELL:-}" = js ] && [ "$ci_rust_reexec" != 1 ] && command -v nix >/dev/null 2>&1; then
+      echo "::: ci-scope needs cargo (mode=${scope_mode}, runner_rust=${needs_runner_rust}) and this is the #js shell: re-running in nix develop path:./.xlab"
+      trap - EXIT
+      rm -rf "$digest_dir"
+      exec env XLAB_CI_RUST_REEXEC=1 XLAB_CI_PRECHECKS_DONE=1 \
+        nix develop path:./.xlab --command bash "$PWD/.xlab/ci.sh"
+    fi
+    ci_current_step=toolchain
+    echo "error: ci-scope needs cargo (mode=${scope_mode}, runner_rust=${needs_runner_rust}: ${scope_reason}) but cargo is not on PATH (XLAB_DEV_SHELL=${XLAB_DEV_SHELL:-unset})" >&2
+    echo "error: run .xlab/ci.sh in the full toolchain: nix develop path:./.xlab --command .xlab/ci.sh" >&2
+    exit 1
+  fi
 fi
 
 # Restore the pnpm store published to niks3 and install the way
@@ -648,9 +755,22 @@ run_changed_vitest_suites() {
   # still override via PAPERCLIP_VITEST_HOOK_TIMEOUT_MS.
   export PAPERCLIP_VITEST_HOOK_TIMEOUT_MS="${PAPERCLIP_VITEST_HOOK_TIMEOUT_MS:-120000}"
   if [ ${#server_tests[@]} -gt 0 ]; then
+    # server/vitest.config.ts runs one file at a time unless
+    # PAPERCLIP_VITEST_MAX_WORKERS says otherwise, and test-affected spent
+    # 416-967 s on 5-17 server files that way while typecheck and build had
+    # finished (21 Dec 2026). Each file boots its own embedded Postgres, so
+    # files can run side by side: two at a time on a >= 16 GiB cgroup when
+    # there are at least two (APP-8312). Lanes, full runs (pnpm test:run),
+    # smaller cgroups and an explicit caller value keep their own setting.
+    local server_workers=()
+    if [ "$scope" = changed ] && [ -z "${PAPERCLIP_VITEST_MAX_WORKERS:-}" ] &&
+      [ ${#server_tests[@]} -ge 2 ] && $ci_large_memory; then
+      server_workers=(PAPERCLIP_VITEST_MAX_WORKERS=2)
+      echo "::: test server: ${#server_tests[@]} files, 2 at a time (cgroup memory limit ${ci_memory_limit_value})"
+    fi
     log_file="$digest_dir/changed-server.log"
     rc=0
-    run_step_logged "test server" "$log_file" "${as_test_user[@]}" pnpm exec vitest run "${vitest_retry[@]}" \
+    run_step_logged "test server" "$log_file" "${as_test_user[@]}" env "${server_workers[@]}" pnpm exec vitest run "${vitest_retry[@]}" \
       --reporter=default --reporter=json --outputFile.json="$digest_dir/vitest-server.json" \
       "${server_tests[@]}" || rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -800,21 +920,33 @@ run_scoped_static_and_build() {
           fi
         done
         if [ ${#other_tc_filters[@]} -gt 0 ]; then
-          step typecheck env PAPERCLIP_TYPECHECK_LOW_MEMORY=1 \
+          step typecheck env PAPERCLIP_TYPECHECK_LOW_MEMORY="$typecheck_low_memory" \
             pnpm --workspace-concurrency="$wc" "${other_tc_filters[@]}" typecheck || {
             rc=$?; record_static_failure "typecheck" "$rc"; return "$rc"
           }
         fi
-        step "typecheck @paperclipai/server" env PAPERCLIP_TYPECHECK_LOW_MEMORY=1 \
-          bash -euo pipefail -c 'cd server && eval "$1"' _ "$server_fast_typecheck_cmd" || {
+        local server_tc_cmd=$server_fast_typecheck_cmd server_tc_low_memory=$typecheck_fallback_low_memory
+        if [ "$server_tc_cmd" = "$server_layer_typecheck_cmd" ]; then
+          server_tc_low_memory=$typecheck_low_memory
+          if [ "$typecheck_low_memory" = 0 ]; then
+            server_tc_cmd="$server_tc_cmd --checkers 2"
+          fi
+        fi
+        echo "::: typecheck @paperclipai/server: PAPERCLIP_TYPECHECK_LOW_MEMORY=${server_tc_low_memory} ${server_tc_cmd} (cgroup memory limit ${ci_memory_limit_value})"
+        step "typecheck @paperclipai/server" env PAPERCLIP_TYPECHECK_LOW_MEMORY="$server_tc_low_memory" \
+          bash -euo pipefail -c 'cd server && eval "$1"' _ "$server_tc_cmd" || {
           rc=$?; record_static_failure "typecheck @paperclipai/server" "$rc"; return "$rc"
         }
       else
-        local tc_filters=()
+        local tc_filters=() tc_low_memory=$typecheck_low_memory
         for pkg in "${tc_packages[@]}"; do
           tc_filters+=(--filter "$pkg")
+          # server/package.json's own typecheck does not cap --checkers.
+          if [ "$pkg" = "@paperclipai/server" ]; then
+            tc_low_memory=$typecheck_fallback_low_memory
+          fi
         done
-        step typecheck env PAPERCLIP_TYPECHECK_LOW_MEMORY=1 \
+        step typecheck env PAPERCLIP_TYPECHECK_LOW_MEMORY="$tc_low_memory" \
           pnpm --workspace-concurrency="$wc" "${tc_filters[@]}" typecheck || {
           rc=$?; record_static_failure "typecheck" "$rc"; return "$rc"
         }
@@ -985,7 +1117,8 @@ else
     if [ "${XLAB_TYPECHECK_CACHE:-1}" != "0" ] && [ -x .xlab/typecheck_cache.sh ]; then
       XLAB_TYPECHECK_CACHE_LOCAL_SAVE=0 .xlab/typecheck_cache.sh restore --fallback-ok --base "${diff_base:-HEAD}" || true
     fi
-    step typecheck env PAPERCLIP_TYPECHECK_LOW_MEMORY=1 \
+    # Every workspace, the server's uncapped typecheck among them.
+    step typecheck env PAPERCLIP_TYPECHECK_LOW_MEMORY="$typecheck_fallback_low_memory" \
       pnpm -r --workspace-concurrency="$workspace_concurrency" typecheck
   fi
   step build env PAPERCLIP_TSC_EMIT_ONLY=1 \
