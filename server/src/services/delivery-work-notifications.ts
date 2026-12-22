@@ -40,7 +40,6 @@ export const DELIVERY_QUEUES = {
   providerTraceRetention: "provider-trace-retention",
   heartbeatRunRetention: "heartbeat-run-retention",
   heartbeatRunEventRetention: "heartbeat-run-event-retention",
-  pluginWebhookDeliveryRetention: "plugin-webhook-delivery-retention",
   nativeRunnerEvidenceRetention: "native-runner-evidence-retention",
   skillVersionRetention: "skill-version-retention",
   externalObjectRefresh: "external-object-refresh",
