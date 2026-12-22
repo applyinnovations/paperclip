@@ -84,7 +84,7 @@ import {
   type LoginCommandKey,
 } from "./login-command.js";
 import { logger } from "../middleware/logger.js";
-import { redactPluginHostErrorMessage } from "./plugin-host-error-redaction.js";
+import { formatPluginHostError } from "./plugin-host-error-redaction.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { context as otelContext } from "@opentelemetry/api";
 import { traceparentFromContextToken } from "../instrumentation.js";
@@ -3031,30 +3031,47 @@ export function createPluginWorkerHandle(
       });
     } catch (err) {
       // Handlers and the libraries they wrap can echo their arguments (URLs,
-      // headers, bound query values) into the message, so scrub it before it
-      // reaches the log or the worker (APP-335).
-      const errorMessage = redactPluginHostErrorMessage(err instanceof Error ? err.message : String(err));
+      // headers, bound query values) into the message, so scrub it and extract
+      // a bounded, redacted cause chain before it reaches the log or the worker
+      // (APP-335, APP-4687).
+      const formattedError = formatPluginHostError(err);
       // An expected refusal (e.g. waking a blocked issue) is an outcome the
       // plugin asked about, not a host fault: log it below `error` with the
       // issue and reason, and hand the worker the typed data (APP-2766).
       const wakeRefusal = isPluginWakeRefusedError(err) ? err.data : undefined;
       if (wakeRefusal) {
         log.info(
-          { method, issueId: wakeRefusal.issueId, code: wakeRefusal.reason, refusal: wakeRefusal, err: errorMessage },
+          {
+            method,
+            issueId: wakeRefusal.issueId,
+            code: wakeRefusal.reason,
+            refusal: wakeRefusal,
+            err: formattedError.message,
+            ...(formattedError.cause ? { cause: formattedError.cause } : {}),
+          },
           "host handler refused wake request",
         );
       } else {
-        log.error({ method, err: errorMessage }, "host handler error");
+        log.error(
+          {
+            method,
+            err: formattedError.message,
+            ...(formattedError.cause ? { cause: formattedError.cause } : {}),
+          },
+          "host handler error",
+        );
       }
       try {
         sendMessage(
           createErrorResponse(
             request.id,
             errorCodeForWorkerHostError(err),
-            errorMessage,
+            formattedError.message,
             // Only a closed refusal reason crosses the bridge, so a plugin can
             // classify the refusal without reading Core's message text.
-            wakeRefusal ?? hostCallRefusalErrorData(err),
+            wakeRefusal ??
+              hostCallRefusalErrorData(err) ??
+              (formattedError.cause ? { cause: formattedError.cause } : undefined),
           ),
         );
       } catch {
