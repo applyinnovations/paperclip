@@ -1979,6 +1979,105 @@ describe("issue execution policy transitions", () => {
         completedStageIds: [],
       });
     });
+
+    it("in_review after a completed workflow resets all stages and preserves reviewRequest even when a stage was added after completion (APP-4270)", () => {
+      const policy = twoStagePolicy();
+      const reviewStageId = policy.stages[0].id;
+      const priorDecisionId = "55555555-5555-4555-8555-555555555555";
+      const reviewRequest = { instructions: "Head moved to d93d6f1 and touched sensitive paths; please re-review." };
+      const result = applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_progress",
+          assigneeAgentId: coderAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: {
+            status: "completed",
+            currentStageId: null,
+            currentStageIndex: null,
+            currentStageType: null,
+            currentParticipant: null,
+            returnAssignee: { type: "agent", agentId: coderAgentId, userId: null },
+            reviewRequest: null,
+            completedStageIds: [reviewStageId],
+            lastDecisionId: priorDecisionId,
+            lastDecisionOutcome: "approved",
+            cycleDecisionIds: [priorDecisionId],
+            completionRequested: false,
+          },
+        },
+        policy,
+        requestedStatus: "in_review",
+        requestedAssigneePatch: {},
+        actor: { agentId: coderAgentId },
+        reviewRequest,
+      });
+
+      expect(result.workflowControlledAssignment).toBe(true);
+      expect(result.patch).toMatchObject({
+        status: "in_review",
+        assigneeAgentId: qaAgentId,
+        assigneeUserId: null,
+      });
+      expect(result.patch.executionState).toMatchObject({
+        status: "pending",
+        currentStageId: reviewStageId,
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: qaAgentId, userId: null },
+        returnAssignee: { type: "agent", agentId: coderAgentId, userId: null },
+        reviewRequest,
+        completedStageIds: [],
+        cycleDecisionIds: [],
+        changesRequestedCount: 0,
+        completionRequested: false,
+      });
+    });
+
+    it("in_review after a completed workflow uses the reassigned executor as returnAssignee (APP-4270)", () => {
+      const policy = twoStagePolicy();
+      const reviewStageId = policy.stages[0].id;
+      const approvalStageId = policy.stages[1].id;
+      const result = applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_progress",
+          assigneeAgentId: coderAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: {
+            status: "completed",
+            currentStageId: null,
+            currentStageIndex: null,
+            currentStageType: null,
+            currentParticipant: null,
+            // Previously executed by the sole approver; reassigned to coderAgentId before restarting review.
+            returnAssignee: { type: "user", agentId: null, userId: ctoUserId },
+            reviewRequest: null,
+            completedStageIds: [reviewStageId, approvalStageId],
+            lastDecisionId: "66666666-6666-4666-8666-666666666666",
+            lastDecisionOutcome: "approved",
+            cycleDecisionIds: ["66666666-6666-4666-8666-666666666666"],
+          },
+        },
+        policy,
+        requestedStatus: "in_review",
+        requestedAssigneePatch: {},
+        actor: { agentId: coderAgentId },
+      });
+
+      expect(result.patch).toMatchObject({
+        status: "in_review",
+        assigneeAgentId: qaAgentId,
+        assigneeUserId: null,
+      });
+      expect(result.patch.executionState).toMatchObject({
+        status: "pending",
+        currentStageId: reviewStageId,
+        returnAssignee: { type: "agent", agentId: coderAgentId, userId: null },
+        completedStageIds: [],
+        cycleDecisionIds: [],
+      });
+    });
   });
 
   describe("changes requested with no return assignee", () => {

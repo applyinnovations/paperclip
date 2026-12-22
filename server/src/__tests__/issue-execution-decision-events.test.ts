@@ -1540,4 +1540,243 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
       .filter((wake) => !wakeIdsBeforeFinal.includes(wake.id));
     expect(wakesFromFinalApproval).toEqual([]);
   });
+
+  it("lets the executor start a fresh review cycle from a completed workflow via in_review without reusing prior-cycle approvals (APP-4270)", async () => {
+    const seeded = await seedCompany("XRC");
+    const approverAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: approverAgentId,
+      companyId: seeded.companyId,
+      name: "XRC Approver",
+      role: "engineer",
+      status: "idle",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const issueId = randomUUID();
+    const reviewStageId = randomUUID();
+    const approvalStageId = randomUUID();
+    const reviewParticipantId = randomUUID();
+    const approvalParticipantId = randomUUID();
+    const cycle1Sha = REVIEWED_SHA;
+    const cycle2Sha = "fedcba9876543210fedcba9876543210fedcba98";
+
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: seeded.companyId,
+      identifier: "XRC-1",
+      title: "XRC-1",
+      description: "Tracked PR: https://github.com/org/repo/pull/918",
+      status: "in_review",
+      priority: "medium",
+      assigneeAgentId: seeded.reviewerAgentId,
+      executionPolicy: {
+        mode: "normal",
+        commentRequired: true,
+        stages: [
+          {
+            id: reviewStageId,
+            type: "review",
+            approvalsNeeded: 1,
+            requireReviewedSha: true,
+            participants: [{ id: reviewParticipantId, type: "agent", agentId: seeded.reviewerAgentId }],
+          },
+          {
+            id: approvalStageId,
+            type: "approval",
+            approvalsNeeded: 1,
+            participants: [{ id: approvalParticipantId, type: "agent", agentId: approverAgentId }],
+          },
+        ],
+      },
+      executionState: {
+        status: "pending",
+        currentStageId: reviewStageId,
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: seeded.reviewerAgentId, userId: null },
+        returnAssignee: { type: "agent", agentId: seeded.implementerAgentId, userId: null },
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+        completionRequested: false,
+        cycleDecisionIds: [],
+      },
+    });
+
+    // Cycle 1: Reviewer approves stage 1, Approver approves stage 2 -> handed back to executor in_progress with status=completed.
+    const reviewerRun1 = await seedRun(seeded.companyId, seeded.reviewerAgentId, issueId);
+    const review1Res = await request(app(agentActor(seeded.companyId, seeded.reviewerAgentId, reviewerRun1)))
+      .patch(`/api/issues/${issueId}`)
+      .send({
+        decision: "approve",
+        comment: `Cycle 1 reviewed.\n\nReviewed-SHA: ${cycle1Sha}`,
+      });
+    expect(review1Res.status, JSON.stringify(review1Res.body)).toBe(200);
+    const cycle1ReviewId = review1Res.body.executionState.lastDecisionId as string;
+
+    const approverRun1 = await seedRun(seeded.companyId, approverAgentId, issueId);
+    const approve1Res = await request(app(agentActor(seeded.companyId, approverAgentId, approverRun1)))
+      .patch(`/api/issues/${issueId}`)
+      .send({
+        decision: "approve",
+        comment: "Cycle 1 approved.",
+      });
+    expect(approve1Res.status, JSON.stringify(approve1Res.body)).toBe(200);
+    expect(approve1Res.body.status).toBe("in_progress");
+    expect(approve1Res.body.assigneeAgentId).toBe(seeded.implementerAgentId);
+    const cycle1ApprovalId = approve1Res.body.executionState.lastDecisionId as string;
+    expect(approve1Res.body.executionState).toMatchObject({
+      status: "completed",
+      completedStageIds: [reviewStageId, approvalStageId],
+      cycleDecisionIds: [cycle1ReviewId, cycle1ApprovalId],
+      lastDecisionOutcome: "approved",
+    });
+
+    for (const runId of [reviewerRun1, approverRun1]) {
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    }
+
+    // Guard: executor cannot weaken requireReviewedSha on a PR-backed issue while restarting review.
+    const implRun1 = await seedRun(seeded.companyId, seeded.implementerAgentId, issueId);
+    const weakenOnRestartRes = await request(app(agentActor(seeded.companyId, seeded.implementerAgentId, implRun1)))
+      .patch(`/api/issues/${issueId}`)
+      .send({
+        status: "in_review",
+        executionPolicy: {
+          mode: "normal",
+          commentRequired: true,
+          stages: [
+            {
+              id: reviewStageId,
+              type: "review",
+              approvalsNeeded: 1,
+              requireReviewedSha: false,
+              participants: [{ id: reviewParticipantId, type: "agent", agentId: seeded.reviewerAgentId }],
+            },
+            {
+              id: approvalStageId,
+              type: "approval",
+              approvalsNeeded: 1,
+              participants: [{ id: approvalParticipantId, type: "agent", agentId: approverAgentId }],
+            },
+          ],
+        },
+      });
+    expect(weakenOnRestartRes.status, JSON.stringify(weakenOnRestartRes.body)).toBe(422);
+    expect(weakenOnRestartRes.body.details).toMatchObject({ code: "reviewed_sha_relax_reason_required" });
+
+    // Guard: executor also cannot swap stage participants while restarting review.
+    const swapParticipantOnRestartRes = await request(app(agentActor(seeded.companyId, seeded.implementerAgentId, implRun1)))
+      .patch(`/api/issues/${issueId}`)
+      .send({
+        status: "in_review",
+        executionPolicy: {
+          mode: "normal",
+          commentRequired: true,
+          stages: [
+            {
+              id: reviewStageId,
+              type: "review",
+              approvalsNeeded: 1,
+              requireReviewedSha: true,
+              participants: [{ id: reviewParticipantId, type: "agent", agentId: approverAgentId }],
+            },
+            {
+              id: approvalStageId,
+              type: "approval",
+              approvalsNeeded: 1,
+              participants: [{ id: approvalParticipantId, type: "agent", agentId: approverAgentId }],
+            },
+          ],
+        },
+      });
+    expect(swapParticipantOnRestartRes.status, JSON.stringify(swapParticipantOnRestartRes.body)).toBe(422);
+    expect(swapParticipantOnRestartRes.body.details).toMatchObject({ code: "execution_policy_stages_protected" });
+
+    // PR head moved: executor restarts the review cycle directly with status: "in_review" + reviewRequest.
+    const reviewRequest = { instructions: `Rebuilt PR head ${cycle2Sha}; please re-review.` };
+    const restartRes = await request(app(agentActor(seeded.companyId, seeded.implementerAgentId, implRun1)))
+      .patch(`/api/issues/${issueId}`)
+      .send({
+        status: "in_review",
+        reviewRequest,
+      });
+    expect(restartRes.status, JSON.stringify(restartRes.body)).toBe(200);
+    expect(restartRes.body.status).toBe("in_review");
+    expect(restartRes.body.assigneeAgentId).toBe(seeded.reviewerAgentId);
+    expect(restartRes.body.executionState).toMatchObject({
+      status: "pending",
+      currentStageId: reviewStageId,
+      currentStageIndex: 0,
+      currentStageType: "review",
+      currentParticipant: { type: "agent", agentId: seeded.reviewerAgentId, userId: null },
+      returnAssignee: { type: "agent", agentId: seeded.implementerAgentId, userId: null },
+      reviewRequest,
+      completedStageIds: [],
+      cycleDecisionIds: [],
+      completionRequested: false,
+    });
+
+    // Guards in Cycle 2: executor cannot jump to done using Cycle 1's approvals.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, implRun1));
+    const implRun2 = await seedRun(seeded.companyId, seeded.implementerAgentId, issueId);
+    const prematureDoneRes = await request(app(agentActor(seeded.companyId, seeded.implementerAgentId, implRun2)))
+      .patch(`/api/issues/${issueId}`)
+      .send({ status: "done", comment: "Trying to skip Cycle 2" });
+    expect(prematureDoneRes.status, JSON.stringify(prematureDoneRes.body)).toBe(422);
+    expect(prematureDoneRes.body.details).toMatchObject({ code: "active_reviewer_required" });
+
+    // Cycle 2: Reviewer approves stage 1 -> advances to approval stage (does not reuse Cycle 1's approval).
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, implRun2));
+    const reviewerRun2 = await seedRun(seeded.companyId, seeded.reviewerAgentId, issueId);
+    const review2Res = await request(app(agentActor(seeded.companyId, seeded.reviewerAgentId, reviewerRun2)))
+      .patch(`/api/issues/${issueId}`)
+      .send({
+        decision: "approve",
+        comment: `Cycle 2 reviewed.\n\nReviewed-SHA: ${cycle2Sha}`,
+      });
+    expect(review2Res.status, JSON.stringify(review2Res.body)).toBe(200);
+    expect(review2Res.body.status).toBe("in_review");
+    expect(review2Res.body.assigneeAgentId).toBe(approverAgentId);
+    const cycle2ReviewId = review2Res.body.executionState.lastDecisionId as string;
+    expect(review2Res.body.executionState).toMatchObject({
+      status: "pending",
+      currentStageId: approvalStageId,
+      currentStageIndex: 1,
+      completedStageIds: [reviewStageId],
+      cycleDecisionIds: [cycle2ReviewId],
+    });
+
+    // Cycle 2: Approver approves stage 2 -> returns to executor with only Cycle 2 decision IDs.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, reviewerRun2));
+    const approverRun2 = await seedRun(seeded.companyId, approverAgentId, issueId);
+    const approve2Res = await request(app(agentActor(seeded.companyId, approverAgentId, approverRun2)))
+      .patch(`/api/issues/${issueId}`)
+      .send({
+        decision: "approve",
+        comment: "Cycle 2 approved.",
+      });
+    expect(approve2Res.status, JSON.stringify(approve2Res.body)).toBe(200);
+    expect(approve2Res.body.status).toBe("in_progress");
+    expect(approve2Res.body.assigneeAgentId).toBe(seeded.implementerAgentId);
+    const cycle2ApprovalId = approve2Res.body.executionState.lastDecisionId as string;
+    expect(approve2Res.body.executionState).toMatchObject({
+      status: "completed",
+      completedStageIds: [reviewStageId, approvalStageId],
+      cycleDecisionIds: [cycle2ReviewId, cycle2ApprovalId],
+      lastDecisionOutcome: "approved",
+    });
+
+    // Executor closes the issue as done with fresh Cycle 2 approvals.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, approverRun2));
+    const implRun3 = await seedRun(seeded.companyId, seeded.implementerAgentId, issueId);
+    const doneRes = await request(app(agentActor(seeded.companyId, seeded.implementerAgentId, implRun3)))
+      .patch(`/api/issues/${issueId}`)
+      .send({ status: "done", comment: "Merged and delivered." });
+    expect(doneRes.status, JSON.stringify(doneRes.body)).toBe(200);
+    expect(doneRes.body.status).toBe("done");
+  });
 });
