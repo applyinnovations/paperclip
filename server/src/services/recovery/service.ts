@@ -213,6 +213,7 @@ import {
   executeIssuePostCommitActions,
   type IssuePostCommitAction,
 } from "../issues.js";
+import { childrenNotWaitingOnSource, repairBlockingCyclesBeforeRecovery } from "./blocking-cycle-recovery.js";
 import {
   applyIssueMonitorPolicyTransition,
   normalizeIssueExecutionPolicy,
@@ -4225,8 +4226,12 @@ export function recoveryService(
       escalated: 0,
       resolved: 0,
       skipped: 0,
+      blockerCycleEdgesRemoved: 0,
       issueIds: [] as string[],
     };
+    // APP-1402 / APP-5688: a blocking cycle can never settle and makes blocker
+    // updates of its members fail; break cycles upstream of these sources first.
+    result.blockerCycleEdgesRemoved = await repairBlockingCyclesBeforeRecovery(db, rows);
     for (const { action, issue } of rows) {
       // Only the board's stop confirmation, or the resource's own release, settles this request:
       // the reserved resource stays reserved however the task ends.
@@ -4295,12 +4300,14 @@ export function recoveryService(
         action.ownerType !== "board" &&
         wakePolicyType !== STRANDED_RUNTIME_RECOVERY_WAKE_POLICY_TYPE &&
         sourceState.hasDurableWaitingPath;
+      // APP-1402 / APP-5688: a child that already waits on the source cannot carry it forward.
+      const usableChildIds = await childrenNotWaitingOnSource(db, issue, healthyChildren);
       if (
         durablePathRestored ||
-        healthyChildren.length > 0 ||
+        usableChildIds.length > 0 ||
         hasNewSourcePath
       ) {
-        if (healthyChildren.length > 0 && !sourceState.hasDurableWaitingPath) {
+        if (usableChildIds.length > 0 && !sourceState.hasDurableWaitingPath) {
           const blockerIds = await existingUnresolvedBlockerIssueIds(
             issue.companyId,
             issue.id,
@@ -4311,7 +4318,7 @@ export function recoveryService(
               blockedByIssueIds: [
                 ...new Set([
                   ...blockerIds,
-                  ...healthyChildren.map((child) => child.id),
+                  ...usableChildIds,
                 ]),
               ],
             });
@@ -4333,7 +4340,7 @@ export function recoveryService(
           outcome: "restored",
           resolutionNote: durablePathRestored
             ? `durable_path_restored:${sourceState.durablePathReason ?? "unknown"}`
-            : healthyChildren.length > 0
+            : usableChildIds.length > 0
               ? "durable_path_restored:healthy_child"
               : "new_source_execution_path",
         });

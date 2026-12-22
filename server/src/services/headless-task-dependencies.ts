@@ -16,6 +16,7 @@ import {
 import { badRequest, conflict, notFound } from "../errors.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { lockCompanyBlockingGraph } from "./issue-blocking-cycles.js";
 import {
   allowsUnchanneledScope,
   appendBoardEvent,
@@ -355,6 +356,7 @@ export async function mutateTaskDependencies(
     await tx.execute(
       sql`SELECT pg_advisory_xact_lock(hashtextextended(${`${actor.companyId}:issue_deps`}, 0))`,
     );
+    await lockCompanyBlockingGraph(tx, actor.companyId);
 
     await tx.execute(
       sql`SELECT id FROM issues WHERE id = ${issueId} AND company_id = ${actor.companyId} FOR UPDATE`,

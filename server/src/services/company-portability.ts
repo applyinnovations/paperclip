@@ -2,6 +2,7 @@ import { publishActivity, type ActivityPublication } from "./activity-log.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
+import { lockCompanyBlockingGraph } from "./issue-blocking-cycles.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { createAgentLifecycle, requestAgentHireInTransaction, initializeImportedAgentConfigurationInTransaction, scheduleAgentLifecycle } from "./agent-lifecycle.js";
 import { agentAppearanceSchema, agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, type AgentRunnerChoice } from "@paperclipai/shared";
@@ -6830,6 +6831,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           if (relationRows.length > 0) {
             const relationCompanyId = targetCompany.id;
             await db.transaction(async tx => {
+              await lockCompanyBlockingGraph(tx, relationCompanyId);
               await notifyAttentionRetentionWork(tx, { companyId: relationCompanyId });
               await notifyIssueRecovery(tx, { companyId: relationCompanyId, everyTask: true });
               await tx
