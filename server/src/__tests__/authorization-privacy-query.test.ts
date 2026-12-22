@@ -372,4 +372,89 @@ describe("privacy ancestry query work", () => {
     expect(totalIssueRowsExamined).toBeLessThan(200);
   });
 
+  it("bypasses recursive privacy walk for open children of open parents while enforcing restricted parents and multi-principal intersection", async () => {
+    const f = await seedPrivacyFixture(db, { name: "open children", count: 1200, participated: 0, history: 0, comments: 0 });
+    const [openProject, privateProject] = await db.insert(projects).values([
+      { companyId: f.companyId, name: "Open project", visibility: "open" },
+      { companyId: f.companyId, name: "Private project", visibility: "private" },
+    ]).returning();
+    const [agent] = await db.insert(agents).values({ companyId: f.companyId, name: "Search agent", adapterType: "process" }).returning();
+    await db.insert(companyMemberships).values({
+      companyId: f.companyId,
+      principalType: "user",
+      principalId: f.userId,
+      status: "active",
+      membershipRole: "operator",
+    });
+
+    // Wire 1,150 open children with non-null project_id and privacy_parent_issue_id
+    // pointing to open roots in the open project (production issue shape).
+    await db.update(issues).set({ projectId: openProject!.id, createdByUserId: "other-user" }).where(eq(issues.companyId, f.companyId));
+    const rootId = f.ids[0]!;
+    const openChildIds = f.ids.slice(1, f.ids.length - 4);
+    await db.update(issues).set({ privacyParentIssueId: rootId }).where(inArray(issues.id, openChildIds));
+
+    // Edge cases at the tail:
+    // - privateParent -> childOfPrivateParent (open child of private parent: must stay hidden)
+    // - privateProjectParent -> childOfPrivateProjectParent (open child of private-project parent: must stay hidden)
+    const privateParentId = f.ids[f.ids.length - 4]!;
+    const childOfPrivateParentId = f.ids[f.ids.length - 3]!;
+    const privateProjectParentId = f.ids[f.ids.length - 2]!;
+    const childOfPrivateProjectParentId = f.ids[f.ids.length - 1]!;
+    await db.update(issues).set({ visibility: "private" }).where(eq(issues.id, privateParentId));
+    await db.update(issues).set({ privacyParentIssueId: privateParentId }).where(eq(issues.id, childOfPrivateParentId));
+    await db.update(issues).set({ projectId: privateProject!.id }).where(eq(issues.id, privateProjectParentId));
+    await db.update(issues).set({ privacyParentIssueId: privateProjectParentId }).where(eq(issues.id, childOfPrivateProjectParentId));
+    await db.execute(sql`ANALYZE issues`);
+    await db.execute(sql`ANALYZE projects`);
+
+    const hiddenIds = new Set([privateParentId, childOfPrivateParentId, privateProjectParentId, childOfPrivateProjectParentId]);
+    const expectedVisible = f.ids.filter((id) => !hiddenIds.has(id)).sort();
+
+    const agentActor: AuthorizationActor = {
+      type: "agent",
+      agentId: agent!.id,
+      companyId: f.companyId,
+      onBehalfOfUserId: f.userId,
+      authorizingUserId: f.userId,
+    };
+    const boardActor: AuthorizationActor = { type: "board", userId: f.userId, authorizingUserId: f.userId };
+
+    for (const actor of [boardActor, agentActor]) {
+      const condition = await issueReadSqlCondition(db, actor);
+      const query = db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, f.companyId), condition)).orderBy(issues.id);
+      expect((await query).map((row) => row.id)).toEqual(expectedVisible);
+
+      // Negated predicate must stay strictly two-valued (never NULL).
+      const denied = await db.select({ id: issues.id }).from(issues).where(
+        and(eq(issues.companyId, f.companyId), sql`not (${condition})`),
+      );
+      expect(denied.map((row) => row.id).sort()).toEqual([...hiddenIds].sort());
+
+      const statement = query.toSQL();
+      await db.execute(sql`set jit=off`);
+      const [explain] = await db.$client.unsafe(`explain (analyze,buffers,format json) ${statement.sql}`, statement.params as never[]);
+      const work = recursiveIssueWork(explain["QUERY PLAN"][0].Plan);
+      expect(work.recursiveNodes).toBeGreaterThan(0);
+      // Only the 4 restricted tasks/children should ever enter the recursive walk;
+      // the 1,196 open roots and open children must bypass it completely.
+      expect(work.inspectedRows).toBeLessThanOrEqual(20);
+    }
+
+    // Granting only the agent on privateParent must not expose childOfPrivateParent
+    // until the responsible user also holds access.
+    await db.insert(issueAccessGrants).values({ issueId: privateParentId, subjectType: "agent", subjectId: agent!.id, source: "explicit" });
+    const agentCond = await issueReadSqlCondition(db, agentActor);
+    const afterAgentGrant = (await db.select({ id: issues.id }).from(issues).where(
+      and(eq(issues.companyId, f.companyId), eq(issues.id, childOfPrivateParentId), agentCond),
+    )).map((r) => r.id);
+    expect(afterAgentGrant).toEqual([]);
+
+    await db.insert(issueAccessGrants).values({ issueId: privateParentId, subjectType: "user", subjectId: f.userId, source: "explicit" });
+    const afterBothGrants = (await db.select({ id: issues.id }).from(issues).where(
+      and(eq(issues.companyId, f.companyId), eq(issues.id, childOfPrivateParentId), agentCond),
+    )).map((r) => r.id);
+    expect(afterBothGrants).toEqual([childOfPrivateParentId]);
+  });
+
 });

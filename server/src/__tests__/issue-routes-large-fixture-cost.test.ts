@@ -81,6 +81,8 @@ describe.skipIf(!support.supported)("issue routes on a production-sized company"
 
     const [company] = await raw(`insert into companies (name, issue_prefix) values ('Large fixture', 'APP') returning id`);
     companyId = company!.id as string;
+    const [project] = await raw(`insert into projects (company_id, name, status, visibility) values ($1, 'Main', 'in_progress', 'open') returning id`, [companyId]);
+    const projectId = project!.id as string;
     await raw(`insert into agents (company_id, name, status, adapter_type)
       select $1, 'agent-' || g, 'active', 'process' from generate_series(1, 10) g`, [companyId]);
     const words = "alpha beta gamma delta queue backlog deploy runner sandbox review merge release budget heartbeat issue "
@@ -89,15 +91,15 @@ describe.skipIf(!support.supported)("issue routes on a production-sized company"
     await raw(`create or replace function pg_temp.words(seed int, n int) returns text language sql immutable as $$
       select string_agg((string_to_array('${words}', ' '))[1 + ((seed * 7919 + g * 104729) % 30)], ' ')
       from generate_series(1, n) g $$`);
-    await raw(`insert into issues (company_id, title, description, status, priority, identifier, issue_number,
+    await raw(`insert into issues (company_id, project_id, title, description, status, priority, identifier, issue_number,
         assignee_agent_id, created_at, updated_at)
-      select $1, pg_temp.words(g, 6), pg_temp.words(g, 300),
+      select $1, $3, pg_temp.words(g, 6), pg_temp.words(g, 300),
         (array['done','done','done','done','cancelled','todo','in_progress','blocked','in_review','backlog'])[1 + (g % 10)],
         (array['low','medium','high','critical'])[1 + (g % 4)], 'APP-' || g, g,
         (select id from agents where company_id = $1 order by name offset (g % 10) limit 1),
         now() - (g || ' minutes')::interval, now() - (g || ' minutes')::interval
-      from generate_series(1, $2::int) g`, [companyId, ISSUES]);
-    await raw(`update issues set parent_id = p.id from issues p
+      from generate_series(1, $2::int) g`, [companyId, ISSUES, projectId]);
+    await raw(`update issues set parent_id = p.id, privacy_parent_issue_id = p.id from issues p
       where issues.company_id = $1 and p.company_id = $1 and issues.issue_number > 50 and issues.issue_number % 10 <> 0
         and p.issue_number = 1 + (issues.issue_number * 7) % (issues.issue_number - 1)`, [companyId]);
     await raw(`insert into issue_comments (company_id, issue_id, body, created_at)
