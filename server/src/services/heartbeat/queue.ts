@@ -4342,6 +4342,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               companyId: issue.companyId, runId: freshSourceRunId, trigger: "continuation_wake", delivery: "record",
               ...(explicitWakeSignal ? { explicitWake: true } : {}),
             }) : null;
+            if (fresh?.kind === "repeated_failure_blocked") return { kind: "skipped" as const };
             if (fresh?.kind !== "continued" && fresh?.kind !== "already_continued") return deferBlockedExecution(continuationHold());
             return { kind: "skipped" as const };
           }

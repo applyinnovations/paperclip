@@ -7,6 +7,8 @@ import { issueService } from "../issues.js";
 import { REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "../remote-workspace-writer-hold.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { agentRecoveryQueueIsFull } from "../recovery-queue-admission.js";
+import { blockIssueForRepeatedRecoveryFailure, readConsecutiveDeterministicRecoveryFailure }
+  from "./deterministic-recovery-loop-breaker.js";
 
 export const LEGACY_WORKSPACE_REHOME_SCHEMA = "paperclip.legacy-workspace-rehome.v1";
 export const LEGACY_WORKSPACE_REHOME_OUTCOME = "legacy_shared_workspace_rehomed";
@@ -129,6 +131,19 @@ export async function deliverPendingRecoveryWakes(db: Db, wake: RehomeWakeup, sc
       eq(agentWakeupRequests.companyId, row.companyId), sql`${agentWakeupRequests.payload}->>'issueId' = ${row.issueId}`,
       sql`${agentWakeupRequests.payload}->>'recoveryActionId' = ${row.actionId}`, isNotNull(agentWakeupRequests.runId))).limit(1) : [];
     let accepted = !owed || Boolean(delivered);
+    if (!accepted) {
+      const repeated = await readConsecutiveDeterministicRecoveryFailure(db, { companyId: row.companyId, issueId: row.issueId });
+      if (repeated.tripped) {
+        await db.transaction(tx => blockIssueForRepeatedRecoveryFailure(tx as unknown as Db, {
+          companyId: row.companyId, issueId: row.issueId, streak: repeated,
+        }));
+        await db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
+          array[${kind.key}::text, 'wake'], ${JSON.stringify("not_owed")}::jsonb)` })
+          .where(and(eq(issueRecoveryActions.companyId, row.companyId), eq(issueRecoveryActions.id, row.actionId),
+            sql`${wakeField(kind.key, "wake")} = 'pending'`));
+        continue;
+      }
+    }
     // A few recovery runs per agent at a time: this one waits its turn, without
     // counting as a refusal, and is offered again on the next pass.
     if (!accepted && await agentRecoveryQueueIsFull(db, row.companyId, row.agentId!)) {
