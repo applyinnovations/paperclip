@@ -521,6 +521,128 @@ class ServerVitestWorkersTests(unittest.TestCase):
             self.assertNotIn(key, env)
 
 
+POD_CGROUP = "/kubepods/burstable/pod0123/cri-containerd-abcd"
+
+
+def write_sysroot(root, *, proc_cgroup=None, files=None, meminfo_kib=None):
+    """A fake / for ci.sh's XLAB_CI_SYSROOT: /proc/self/cgroup, cgroup files
+    relative to /sys/fs/cgroup, and /proc/meminfo's MemTotal."""
+    root = pathlib.Path(root)
+    (root / "sys/fs/cgroup").mkdir(parents=True)
+    (root / "sys/fs/cgroup/cgroup.controllers").write_text("cpu memory pids\n", encoding="utf-8")
+    (root / "proc/self").mkdir(parents=True)
+    if proc_cgroup is not None:
+        (root / "proc/self/cgroup").write_text(proc_cgroup, encoding="utf-8")
+    for rel, text in (files or {}).items():
+        target = root / "sys/fs/cgroup" / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    if meminfo_kib is not None:
+        (root / "proc/meminfo").write_text(
+            f"MemTotal:       {meminfo_kib} kB\nMemFree:        1024 kB\n", encoding="utf-8"
+        )
+    return root
+
+
+class RealPodMemoryProbeTests(unittest.TestCase):
+    """APP-8346: the probe reads the run step's own cgroup, as test-affected's
+    pod lays it out, not only the XLAB_CI_MEMORY_LIMIT_BYTES hook.
+
+    nix-v1's run step is privileged, so it keeps the host cgroup namespace:
+    /sys/fs/cgroup is the node's root (no memory.max there) and the step's
+    limit sits under the path /proc/self/cgroup names. Before APP-8346 ci.sh
+    read only /sys/fs/cgroup/memory.max, saw "unknown" and stayed single
+    threaded with serial server vitest.
+    """
+
+    def _run(self, **sysroot):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = write_sysroot(pathlib.Path(tmp) / "sysroot", **sysroot)
+            fx = ChangedCiFixture(tmp, pr_files={"server/src/app.ts": "export {};\n", **SERVER_TESTS_2})
+            proc = fx.run(memory=None, extra_env={"XLAB_CI_SYSROOT": str(root)})
+            self.assertEqual(proc.returncode, 0, describe(proc))
+            typecheck, vitest = fx.server_typecheck_calls(), fx.vitest_calls()
+            self.assertEqual((len(typecheck), len(vitest)), (1, 1), describe(proc))
+            self.assertNotIn("XLAB_CI_SYSROOT", json.dumps(fx.recorded()))
+            return proc, typecheck[0], vitest[0]["env"]
+
+    def assertLarge(self, proc, typecheck, vitest_env, limit):
+        self.assertIn(f"::: memory: cgroup memory limit {limit} ", proc.stdout)
+        self.assertIn("large=true", proc.stdout)
+        self.assertEqual(typecheck["argv"], ["scripts/typecheck-layers.mjs", "--checkers", "2"])
+        self.assertEqual(typecheck["env"].get("PAPERCLIP_TYPECHECK_LOW_MEMORY"), "0")
+        self.assertIn(
+            "::: typecheck @paperclipai/server: PAPERCLIP_TYPECHECK_LOW_MEMORY=0 "
+            f"node scripts/typecheck-layers.mjs --checkers 2 (cgroup memory limit {limit})",
+            proc.stdout,
+        )
+        self.assertIn(f"::: test server: 2 files, 2 at a time (cgroup memory limit {limit})", proc.stdout)
+        self.assertEqual(vitest_env.get("PAPERCLIP_VITEST_MAX_WORKERS"), "2")
+
+    def assertSmall(self, proc, typecheck, vitest_env):
+        self.assertIn("large=false", proc.stdout)
+        self.assertEqual(typecheck["argv"], ["scripts/typecheck-layers.mjs"])
+        self.assertEqual(typecheck["env"].get("PAPERCLIP_TYPECHECK_LOW_MEMORY"), "1")
+        self.assertNotIn("PAPERCLIP_VITEST_MAX_WORKERS", vitest_env)
+
+    def test_host_cgroup_namespace_reads_the_containers_own_limit(self):
+        proc, typecheck, vitest = self._run(
+            proc_cgroup=f"0::{POD_CGROUP}\n",
+            files={
+                "kubepods/memory.max": f"{64 * GIB}\n",
+                "kubepods/burstable/memory.max": "max\n",
+                "kubepods/burstable/pod0123/memory.max": "max\n",
+                f"{POD_CGROUP.lstrip('/')}/memory.max": f"{24 * GIB}\n",
+            },
+            meminfo_kib=8 * 1024 * 1024,
+        )
+        self.assertLarge(proc, typecheck, vitest, 24 * GIB)
+        self.assertIn(f"/sys/fs/cgroup{POD_CGROUP}/memory.max", proc.stdout)
+
+    def test_no_limit_on_the_container_or_pod_is_large(self):
+        # The pod Verifier saw on APP-8314: an 11Gi request and no limit series.
+        proc, typecheck, vitest = self._run(
+            proc_cgroup=f"0::{POD_CGROUP}\n",
+            files={
+                "kubepods/burstable/pod0123/memory.max": "max\n",
+                f"{POD_CGROUP.lstrip('/')}/memory.max": "max\n",
+            },
+        )
+        self.assertLarge(proc, typecheck, vitest, "max")
+
+    def test_tightest_ancestor_limit_wins(self):
+        proc, typecheck, vitest = self._run(
+            proc_cgroup=f"0::{POD_CGROUP}\n",
+            files={
+                "kubepods/memory.max": f"{12 * GIB}\n",
+                f"{POD_CGROUP.lstrip('/')}/memory.max": "max\n",
+            },
+        )
+        self.assertSmall(proc, typecheck, vitest)
+        self.assertIn(f"cgroup memory limit {12 * GIB} (/sys/fs/cgroup/kubepods/memory.max)", proc.stdout)
+
+    def test_private_namespace_sandbox_limit_stays_small(self):
+        proc, typecheck, vitest = self._run(
+            proc_cgroup="0::/\n", files={"memory.max": f"{8 * GIB}\n"}, meminfo_kib=64 * 1024 * 1024
+        )
+        self.assertSmall(proc, typecheck, vitest)
+
+    def test_cgroup_v1_container_path(self):
+        proc, typecheck, vitest = self._run(
+            proc_cgroup=f"12:pids:{POD_CGROUP}\n5:memory:{POD_CGROUP}\n",
+            files={f"memory{POD_CGROUP}/memory.limit_in_bytes": "9223372036854771712\n"},
+        )
+        self.assertLarge(proc, typecheck, vitest, "max")
+
+    def test_no_cgroup_file_falls_back_to_mem_total(self):
+        proc, typecheck, vitest = self._run(proc_cgroup=f"0::{POD_CGROUP}\n", meminfo_kib=64 * 1024 * 1024)
+        self.assertLarge(proc, typecheck, vitest, f"unknown, MemTotal {64 * 1024 * 1024} kB")
+        for meminfo_kib in (8 * 1024 * 1024, None):
+            with self.subTest(meminfo_kib=meminfo_kib):
+                proc, typecheck, vitest = self._run(proc_cgroup=f"0::{POD_CGROUP}\n", meminfo_kib=meminfo_kib)
+                self.assertSmall(proc, typecheck, vitest)
+
+
 class JsShellRustGuardTests(unittest.TestCase):
     """APP-8312: a plan that needs cargo never runs halfway in the #js shell."""
 

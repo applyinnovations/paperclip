@@ -36,38 +36,106 @@ lane_steps=()
 #   XLAB_CI_RUST_REEXEC=1     set on that re-entry, so it happens at most once
 #   XLAB_CI_MEMORY_LIMIT_BYTES  test hook: the cgroup memory limit to assume
 #                             (a byte count or "max") instead of reading it
+#   XLAB_CI_SYSROOT           test hook: a directory standing in for / when
+#                             reading /proc/self/cgroup, /sys/fs/cgroup and
+#                             /proc/meminfo
 ci_prechecks_done=${XLAB_CI_PRECHECKS_DONE:-0}
 ci_rust_reexec=${XLAB_CI_RUST_REEXEC:-0}
 ci_memory_limit_override=${XLAB_CI_MEMORY_LIMIT_BYTES:-}
-unset XLAB_CI_PRECHECKS_DONE XLAB_CI_RUST_REEXEC XLAB_CI_MEMORY_LIMIT_BYTES
+ci_sysroot=${XLAB_CI_SYSROOT:-}
+unset XLAB_CI_PRECHECKS_DONE XLAB_CI_RUST_REEXEC XLAB_CI_MEMORY_LIMIT_BYTES XLAB_CI_SYSROOT
 
-# This container's cgroup memory limit: a byte count, "max" (none) or
-# "unknown" (no cgroup file to read).
+# The tightest memory limit file under cgroup mount $1 on the way from this
+# process's cgroup $2 (a path from /proc/self/cgroup) up to the mount's root,
+# as "<value> <file>": a byte count, "max" when no level sets one, or the
+# file's text when it is neither (counted as small). Nothing when no level
+# has the file.
+ci_cgroup_limit_under() {
+  local mount=$1 rel=$2 file_name=$3 dir best="" best_file="" value
+  case $rel in
+    */../* | */.. | ../* | ..) rel=/ ;;
+  esac
+  rel=${rel%/}
+  dir=$mount$rel
+  while :; do
+    if [ -r "$dir/$file_name" ]; then
+      value=""
+      read -r value <"$dir/$file_name" || true
+      if [[ "$value" =~ ^[0-9]+$ ]] && (( ${#value} <= 18 )); then
+        if [ -z "$best" ] || [ "$best" = max ] || (( value < best )); then
+          best=$value best_file=$dir/$file_name
+        fi
+      elif [[ "$value" =~ ^[0-9]+$ ]] || [ "$value" = max ]; then
+        # No limit at this level (v2 "max", v1's near-2^63 "unlimited").
+        [ -n "$best" ] || best=max best_file=$dir/$file_name
+      else
+        printf '%s %s\n' "${value:-unknown}" "$dir/$file_name"
+        return 0
+      fi
+    fi
+    [ "$dir" != "$mount" ] && [ -n "$dir" ] || break
+    dir=${dir%/*}
+    [ "${#dir}" -ge "${#mount}" ] || dir=$mount
+  done
+  [ -z "$best" ] || printf '%s %s\n' "$best" "$best_file"
+}
+
+# This container's cgroup memory limit as "<value> <source>": a byte count,
+# "max" (none) or "unknown" (no cgroup file to read). The limit sits on this
+# process's own cgroup, named in /proc/self/cgroup, which is not always the
+# root of /sys/fs/cgroup: nix-v1's run step is privileged, and a privileged
+# container keeps the host's cgroup namespace, so /sys/fs/cgroup is the
+# node's root cgroup (which has no memory.max) and the step's 24Gi limit is
+# in its kubepods/.../<container> directory (APP-8346).
 ci_memory_limit() {
   if [ -n "$ci_memory_limit_override" ]; then
-    printf '%s\n' "$ci_memory_limit_override"
+    printf '%s XLAB_CI_MEMORY_LIMIT_BYTES\n' "$ci_memory_limit_override"
     return 0
   fi
-  local file value
-  for file in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
-    if [ -r "$file" ]; then
-      value=""
-      read -r value <"$file" || true
-      printf '%s\n' "${value:-unknown}"
-      return 0
-    fi
-  done
-  printf 'unknown\n'
+  local cgroups=/sys/fs/cgroup v2_path=/ v1_path=/ line controllers path found
+  if [ -r "$ci_sysroot/proc/self/cgroup" ]; then
+    while IFS= read -r line; do
+      controllers=${line#*:}
+      path=${controllers#*:}
+      controllers=${controllers%%:*}
+      case ${line%%:*}:$controllers in
+        0:) v2_path=$path ;;
+        *:memory | *:memory,* | *:*,memory | *:*,memory,*) v1_path=$path ;;
+      esac
+    done <"$ci_sysroot/proc/self/cgroup"
+  fi
+  found=$(ci_cgroup_limit_under "$ci_sysroot$cgroups" "$v2_path" memory.max)
+  [ -n "$found" ] || found=$(ci_cgroup_limit_under "$ci_sysroot$cgroups/memory" "$v1_path" memory.limit_in_bytes)
+  if [ -n "$found" ]; then
+    printf '%s\n' "${found/" $ci_sysroot/"/" /"}"
+    return 0
+  fi
+  printf 'unknown no-cgroup-file\n'
 }
 
 # Whether the limit is at least 16 GiB or there is none (cgroup v2 "max", or
-# v1's near-2^63 "unlimited"). An unreadable limit counts as small. 16 GiB is
-# scripts/run-tsc.mjs's LOW_MEMORY_LIMIT_BYTES: test-affected's run step has
-# a 24Gi limit, agent sandboxes 8-12 GiB.
-ci_memory_limit_value=$(ci_memory_limit)
+# v1's near-2^63 "unlimited"). 16 GiB is scripts/run-tsc.mjs's
+# LOW_MEMORY_LIMIT_BYTES: test-affected's run step has a 24Gi limit, agent
+# sandboxes 8-12 GiB. With no cgroup file to read at all, the machine's
+# MemTotal is the only ceiling: large when it is at least 16 GiB (as
+# scripts/run-tsc.mjs and .xlab/dev_loop.py treat an unreadable limit as none),
+# small when it is below or unreadable too.
+ci_memory_limit_found=$(ci_memory_limit)
+ci_memory_limit_value=${ci_memory_limit_found%% *}
+ci_memory_limit_source=${ci_memory_limit_found#* }
 ci_large_memory=false
 case $ci_memory_limit_value in
   max) ci_large_memory=true ;;
+  unknown)
+    ci_mem_total_kib=""
+    if [ "$ci_memory_limit_source" = no-cgroup-file ] && [ -r "$ci_sysroot/proc/meminfo" ]; then
+      ci_mem_total_kib=$(sed -n 's/^MemTotal:[[:space:]]*\([0-9]\{1,15\}\) kB$/\1/p' "$ci_sysroot/proc/meminfo")
+    fi
+    if [ -n "$ci_mem_total_kib" ]; then
+      ci_memory_limit_value="unknown, MemTotal ${ci_mem_total_kib} kB"
+      (( ci_mem_total_kib >= 16777216 )) && ci_large_memory=true
+    fi
+    ;;
   *)
     if [[ "$ci_memory_limit_value" =~ ^[0-9]+$ ]] &&
       { (( ${#ci_memory_limit_value} >= 19 )) || (( ci_memory_limit_value >= 17179869184 )); }; then
@@ -75,6 +143,7 @@ case $ci_memory_limit_value in
     fi
     ;;
 esac
+echo "::: memory: cgroup memory limit ${ci_memory_limit_value} (${ci_memory_limit_source}), large=${ci_large_memory}"
 
 # Typecheck memory mode (APP-8312, as .xlab/dev_loop.py does since APP-4905).
 # On a >= 16 GiB cgroup the server's layered typecheck runs without
