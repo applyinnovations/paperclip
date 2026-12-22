@@ -1,6 +1,6 @@
 # Turn off PostgreSQL JIT for Paperclip's database sessions
 
-- Branch: `APP-2256-get-api-companies-id-issues-default-page-and-get-api-issues-id-take-9-10-s-on-the-grown-paperclip-db` ([#271](https://github.com/applyinnovations/paperclip/pull/271)); `APP-2968-make-free-text-issue-search-return-within-the-sandbox-bridge-budget` ([#281](https://github.com/applyinnovations/paperclip/pull/281)); `APP-4741-task-search-still-exceeds-the-2-s-production-sandbox-acceptance-target-after-281`
+- Branch: `APP-2256-get-api-companies-id-issues-default-page-and-get-api-issues-id-take-9-10-s-on-the-grown-paperclip-db` ([#271](https://github.com/applyinnovations/paperclip/pull/271)); `APP-2968-make-free-text-issue-search-return-within-the-sandbox-bridge-budget` ([#281](https://github.com/applyinnovations/paperclip/pull/281)); `APP-4741-task-search-still-exceeds-the-2-s-production-sandbox-acceptance-target-after-281` ([#536](https://github.com/applyinnovations/paperclip/pull/536))
 - Upstream status: Not yet offered; generic upstream candidate (any deployment on a PostgreSQL build with LLVM JIT is affected)
 - Disposition: upstream-pr — one generic seam (`DATABASE_JIT` startup parameter plus `runTaskSearchStatement`'s `SET LOCAL jit = off`); offer together, drop if upstream sets `jit` itself
 - Review-by: 2027-03-14
