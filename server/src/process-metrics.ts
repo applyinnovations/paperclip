@@ -18,6 +18,8 @@
  *   `process.memoryUsage()` sample by `pool` (rss, heap_total, heap_used,
  *   external, array_buffers), so a growing worker shows which pool grows
  *   (APP-2077; the V8 heap cap does not bound external or array buffers).
+ * - `paperclip_workspace_source_quarantine_persistent`, the sweep count by
+ *   key and reason after three quarantined sweeps, until the next successful claim.
  * - `paperclip_sandbox_transfers_*`, the transfer limiter's active and queued
  *   counts and its cap.
  * - `paperclip_environment_provider_unavailable_total`, environment provider
@@ -63,7 +65,7 @@ import { plugins, type Db } from "@paperclipai/db";
 import { ne } from "drizzle-orm";
 import { receiptRetentionDeleted } from "./services/run-usage-receipt-retention.js";
 import { Counter, Gauge, Registry, collectDefaultMetrics } from "@prometheus-io/client";
-import { workspaceSourceGateStats } from "./services/workspace-source-lock.js";
+import { persistentWorkspaceSourceQuarantines, workspaceSourceGateStats } from "./services/workspace-source-lock.js";
 import { environmentProviderWaitCounts } from "./services/environment-provider-wait-metrics.js";
 import { getSandboxTransferLimiter, type SandboxTransferLimiterSnapshot } from "./services/sandbox-transfer-limiter.js";
 import { registerBlockerAttentionMetrics, type BlockerAttentionMetricsOptions } from "./services/blocker-attention-metrics.js";
@@ -184,6 +186,18 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
         },
       });
     }
+    new Gauge({
+      name: "paperclip_workspace_source_quarantine_persistent",
+      help: "Sweeps observing a quarantined workspace source since its last successful claim (at least three).",
+      labelNames: ["key", "reason"],
+      registers: [registry],
+      collect() {
+        this.reset();
+        for (const { key, reason, sweeps } of persistentWorkspaceSourceQuarantines(db)) {
+          this.set({ key, reason }, sweeps);
+        }
+      },
+    });
   }
 
   const readRss = sources.readProcessRssBytes ?? readProcRssBytes;

@@ -44,9 +44,9 @@ const sourceLocks = new AsyncLocalStorage<SourceLockScope>();
 const sourceLockAncestry = new AsyncLocalStorage<readonly SourceLockScope[]>();
 // A sweep can start from a notification inside an unrelated company's lock.
 // Keep the ancestry fence, but never borrow that transaction or wait on a writer.
-const sweepScope = new AsyncLocalStorage<{ busy: Set<string>; active: boolean }>();
+const sweepScope = new AsyncLocalStorage<{ busy: Set<string>; quarantined: Set<string>; active: boolean }>();
 export function withWorkspaceSweep<T>(work: () => Promise<T>): Promise<T> {
-  const scope = { busy: new Set<string>(), active: true };
+  const scope = { busy: new Set<string>(), quarantined: new Set<string>(), active: true };
   return sourceLocks.exit(() => sweepScope.run(scope, async () => {
     try { return await work(); } finally { scope.active = false; }
   }));
@@ -98,6 +98,38 @@ export function inWorkspaceSweep() { return sweepScope.getStore()?.active === tr
 export class IsolatedRepositorySourceBusy extends Error {}
 export type WorkspaceSourceLockWait = { waitMs: number; signal?: AbortSignal };
 
+const PERSISTENT_QUARANTINE_SWEEP_THRESHOLD = 3;
+type Quarantine = { reason: string; sweeps: number; firstSeenAt: string; signaled: boolean };
+const quarantinesByDb = new WeakMap<Db, Map<string, Quarantine>>();
+
+function observeQuarantine(db: Db, key: string, reason: string) {
+  const sweep = sweepScope.getStore();
+  if (!sweep?.active || sweep.quarantined.has(key)) return;
+  sweep.quarantined.add(key);
+
+  let quarantines = quarantinesByDb.get(db);
+  if (!quarantines) quarantinesByDb.set(db, quarantines = new Map());
+  let entry = quarantines.get(key);
+  if (!entry) {
+    entry = { reason, sweeps: 0, firstSeenAt: new Date().toISOString(), signaled: false };
+    quarantines.set(key, entry);
+  }
+  entry.reason = reason;
+  entry.sweeps++;
+  if (!entry.signaled && entry.sweeps >= PERSISTENT_QUARANTINE_SWEEP_THRESHOLD) {
+    entry.signaled = true;
+    logger.error({
+      event: "workspace_source.quarantine_persistent", key, reason, sweeps: entry.sweeps, firstSeenAt: entry.firstSeenAt,
+    }, "workspace source quarantine persisted across sweeps");
+  }
+}
+
+export function* persistentWorkspaceSourceQuarantines(db: Db) {
+  for (const [key, entry] of quarantinesByDb.get(db) ?? []) {
+    if (entry.signaled) yield { key, reason: entry.reason, sweeps: entry.sweeps };
+  }
+}
+
 async function claimHold(scope: SourceLockScope, key: string) {
   // The advisory lock is ours; an earlier holder that lost it may still be
   // running, and then the source is not.
@@ -105,10 +137,17 @@ async function claimHold(scope: SourceLockScope, key: string) {
   const claim = await claimWorkspaceSourceHold(key, scope.holderId, scope.writes, scope.db);
   assertActive(scope);
   if (!claim.claimed) {
-    logger.warn({ key, reason: claim.reason, previous: claim.previous }, "workspace source is quarantined: an earlier holder lost its lock and has not stopped");
+    observeQuarantine(scope.db, key, claim.reason);
+    logger.warn({ key, reason: claim.reason, previous: claim.previous }, claim.reason === "hold_record_unreadable"
+      ? "workspace source is quarantined: hold record is unreadable"
+      : "workspace source is quarantined: an earlier holder lost its lock and has not stopped");
     throw new WorkspaceSourceQuarantined(key, claim.reason);
   }
-  if (claim.tookOverFrom) {
+  quarantinesByDb.get(scope.db)?.delete(key);
+  if (claim.recoveredReason) {
+    logger.warn({ key, reason: claim.recoveredReason, proof: claim.proof },
+      "workspace source hold recovered from unreadable hold record");
+  } else if (claim.tookOverFrom) {
     logger.warn({ key, previous: claim.tookOverFrom, proof: claim.proof }, "workspace source hold taken over from a holder proven stopped");
   }
   if (!scope.holds.includes(key)) scope.holds.push(key);

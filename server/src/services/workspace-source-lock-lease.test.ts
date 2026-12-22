@@ -12,7 +12,10 @@ import * as writerLease from "./single-replica-lease.js";
 import { currentControllerBootId, currentProcessStartedAtMs } from "./controller-process-identity.js";
 import { registerControllerInstanceDb, resetControllerInstanceLeaseForTests } from "./controller-instance-lease.js";
 import { currentLocalOwnerStamp, proveOwnerGone } from "./owner-proof.js";
-import { beginWorkspaceSourceHolder, endWorkspaceSourceHolder, readWorkspaceSourceHold, releaseWorkspaceSourceHolds, workspaceSourceHoldsDirectory } from "./workspace-source-holds.js";
+import {
+  beginWorkspaceSourceHolder, claimWorkspaceSourceHold, endWorkspaceSourceHolder,
+  readWorkspaceSourceHold, releaseWorkspaceSourceHolds, workspaceSourceHoldsDirectory,
+} from "./workspace-source-holds.js";
 import {
   assertCurrentWorkspaceSourceHeld, currentWorkspaceSourceSignal, IsolatedRepositorySourceBusy, WorkspaceLockLeaseLost,
   WorkspaceSourceQuarantined, withIsolatedRepositorySourceLock, withWorkspaceSourceLocks,
@@ -371,7 +374,11 @@ describePostgres("workspace source lock holder lifetime", () => {
         expect(verify).not.toHaveBeenCalled();
         await seed();
         await expectQuarantine("different_host");
-        expect(verify).toHaveBeenCalledWith(db);
+        await fs.writeFile(file, "{");
+        await expectQuarantine("hold_record_unreadable");
+        verify.mockResolvedValueOnce({ held: true, bootId: randomUUID(), epoch: lease.epoch });
+        await expectQuarantine("hold_record_unreadable");
+        expect(verify.mock.calls).toEqual([[db], [db], [db]]);
       } finally { verify.mockRestore(); }
     });
 
@@ -398,6 +405,12 @@ describePostgres("workspace source lock holder lifetime", () => {
     it("cannot use another database client's writer lease", async () => {
       await seed();
       await expectQuarantine("different_host", other);
+      await fs.writeFile(file, "{");
+      await expectQuarantine("hold_record_unreadable", other);
+      expect(await claimWorkspaceSourceHold(key, holderId)).toEqual({
+        claimed: false, previous: null, reason: "hold_record_unreadable",
+      });
+      expect(await fs.readFile(file, "utf8")).toBe("{");
     });
 
     it("keeps a running holder from this boot quarantined", async () => {
@@ -412,11 +425,61 @@ describePostgres("workspace source lock holder lifetime", () => {
         where datname = current_database() and application_name = 'paperclip-single-replica'`);
       await vi.waitFor(() => expect(onLost).toHaveBeenCalledOnce());
       await expectQuarantine("different_host");
-    });
-
-    it("keeps corrupt records quarantined", async () => {
       await fs.writeFile(file, "{");
       await expectQuarantine("hold_record_unreadable");
+    });
+
+    it.each(["{", "", JSON.stringify({ version: 1, key, holderId, owner: null })])(
+      "recovers unreadable hold %j once under a live writer lease", async contents => {
+        await fs.writeFile(file, contents);
+        const warn = vi.spyOn(logger, "warn");
+        try {
+          await withIsolatedRepositorySourceLock(db, companyId, issueId, async () => {
+            expect(await readWorkspaceSourceHold(key)).toMatchObject({
+              version: 1, key, holderId: expect.any(String), owner: { bootId: lease.bootId }, serverBootEpoch: lease.epoch,
+            });
+          });
+          await expect(fs.stat(file)).rejects.toMatchObject({ code: "ENOENT" });
+          await withIsolatedRepositorySourceLock(db, companyId, issueId, async () => {});
+          const message = "workspace source hold recovered from unreadable hold record";
+          expect(warn.mock.calls.filter(call => call[1] === message)).toEqual([[
+            { key, reason: "hold_record_unreadable", proof: {
+              reason: "single_replica_lease", ...lease, priorBootId: null, priorHostname: null, priorServerBootEpoch: null,
+            } }, message,
+          ]]);
+        } finally { warn.mockRestore(); }
+      },
+    );
+
+    it.each(["false", undefined])("explains unreadable quarantine with single-replica mode %s", async value => {
+      vi.stubEnv("PAPERCLIP_SINGLE_REPLICA", value);
+      await fs.writeFile(file, "{");
+      const warn = vi.spyOn(logger, "warn");
+      try {
+        await expectQuarantine("hold_record_unreadable");
+        expect(warn).toHaveBeenCalledWith({ key, reason: "hold_record_unreadable", previous: null },
+          "workspace source is quarantined: hold record is unreadable");
+      } finally { warn.mockRestore(); }
+    });
+
+    it("protects only a running holder's own keys until it stops", async () => {
+      const unrelated = randomUUID();
+      beginWorkspaceSourceHolder(holderId);
+      try {
+        expect(await claimWorkspaceSourceHold(key, holderId, undefined, db)).toMatchObject({ claimed: true });
+        await fs.writeFile(file, "{");
+        await expectQuarantine("holder_running");
+      } finally { endWorkspaceSourceHolder(holderId); }
+
+      beginWorkspaceSourceHolder(unrelated);
+      const otherKey = sourceKey(companyId, randomUUID());
+      try {
+        expect(await claimWorkspaceSourceHold(otherKey, unrelated, undefined, db)).toMatchObject({ claimed: true });
+        await withIsolatedRepositorySourceLock(db, companyId, issueId, async () => {});
+      } finally {
+        await releaseWorkspaceSourceHolds([otherKey], unrelated);
+        endWorkspaceSourceHolder(unrelated);
+      }
     });
   });
 
