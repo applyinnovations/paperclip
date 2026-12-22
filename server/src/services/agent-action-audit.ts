@@ -1,11 +1,12 @@
 import { dashboardActivityCondition, dashboardAuditConversationCondition } from "./responsibility-privacy.js";
-import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import { activityLog, heartbeatRuns, issueComments, issueDocuments, issues } from "@paperclipai/db";
 import { createActivityDetailsRedactor } from "./activity-log.js";
 import { badRequest } from "../errors.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
+import { ISSUE_USER_HANDOFF_ACTION } from "./issue-participation.js";
 
 export interface AgentActionAuditFilters {
   companyId: string;
@@ -58,7 +59,8 @@ export function agentActionAuditService(db: Db) {
       const effectiveResponsibleUserId = sql<string | null>`coalesce(${activityLog.responsibleUserId}, ${heartbeatRuns.responsibleUserId})`;
       const conditions = [eq(activityLog.companyId, filters.companyId),
         dashboardActivityCondition(filters.dashboardUserId), dashboardAuditConversationCondition(filters.dashboardUserId),
-        sql<boolean>`${activityLog.entityType} <> 'case'`];
+        sql<boolean>`${activityLog.entityType} <> 'case'`,
+        ne(activityLog.action, ISSUE_USER_HANDOFF_ACTION)];
       // Preserve the historical agent-audit query unless the caller opts into
       // the unified all-actors feed explicitly.
       if (filters.actorScope !== "all") conditions.push(isNotNull(activityLog.agentId));
