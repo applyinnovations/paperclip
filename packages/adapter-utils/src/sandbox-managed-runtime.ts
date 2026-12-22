@@ -29,6 +29,8 @@ import {
   type GitWorkspaceSnapshot,
   integrateImportedGitHead,
   readGitWorkspaceSnapshot,
+  trackedWorkspaceNames,
+  readImportedIgnoredPaths,
   readManagedWorkspaceRepositories,
   listProjectRepositoryStagingPaths,
   copyCloneTree,
@@ -96,12 +98,16 @@ const SANDBOX_WORKSPACE_HEAVY_DIR_NAMES = [
   ".svelte-kit",
   ".pnpm-store",
 ] as const;
-const SANDBOX_WORKSPACE_HEAVY_DIR_EXCLUDES = SANDBOX_WORKSPACE_HEAVY_DIR_NAMES.flatMap((entry) => [
-  entry,
-  `${entry}/*`,
-  `*/${entry}`,
-  `*/${entry}/*`,
-]);
+
+function heavyDirExcludes(tracked: readonly string[]): string[] {
+  return recursiveExcludes(SANDBOX_WORKSPACE_HEAVY_DIR_NAMES.filter(name => !tracked.includes(name)));
+}
+
+function recursiveExcludes(names: readonly string[]): string[] {
+  return names.flatMap(entry => [
+    entry, `${entry}/*`, `*/${entry}`, `*/${entry}/*`,
+  ]);
+}
 
 export interface SandboxRemoteExecutionSpec {
   transport: "sandbox";
@@ -192,7 +198,8 @@ export interface SandboxManagedRuntimeAsset {
  * this ONE resolution, so the three sites never drift apart.
  *
  * - `git`: `localPath` is a Git work tree. `ignoredPaths` are its ignored
- *   entries, already re-relativized to `localPath` (see
+ *   entries. `trackedNames` lists heavy names used by tracked paths. Both are
+ *   relative to `localPath` (see
  *   `resolveReferencedSourceIgnore`).
  * - `other`: `localPath` is not a Git work tree. The staging path keeps
  *   today's fixed heavy-directory excludes.
@@ -204,7 +211,7 @@ export interface SandboxManagedRuntimeAsset {
  *   diagnostic, an absolute host path, or a basename.
  */
 export type ReferencedSourceIgnoreResolution =
-  | { kind: "git"; ignoredPaths: string[] }
+  | { kind: "git"; ignoredPaths: string[]; trackedNames?: string[] }
   | { kind: "other" }
   | { kind: "failed"; reason: string };
 
@@ -264,15 +271,17 @@ export function escapeTarExcludeLiteral(entry: string): string {
   return entry.replace(/\\/g, "\\\\").replace(/([*?[])/g, "\\$1");
 }
 
-/**
- * The tar `--exclude` entries a referenced project's resolved ignore set
- * contributes, on top of the fixed heavy-directory excludes every site
- * already applies. Empty for `other` (today's fixed excludes are enough)
- * and for `failed` (the project is not staged at all, so no exclude list
- * matters).
- */
+/** Share the same default filters with SSH and the ACPX content signature. */
+export function referencedSourceSkipNames(resolution: ReferencedSourceIgnoreResolution): Set<string> {
+  const tracked = resolution.kind === "git" ? resolution.trackedNames : undefined;
+  return new Set([".git", ...SANDBOX_WORKSPACE_HEAVY_DIR_NAMES.filter(name => !tracked?.includes(name))]);
+}
+
 export function referencedSourceIgnoreExcludeEntries(resolution: ReferencedSourceIgnoreResolution): string[] {
-  return resolution.kind === "git" ? resolution.ignoredPaths.map(escapeTarExcludeLiteral) : [];
+  return mergeExcludes(
+    recursiveExcludes([...referencedSourceSkipNames(resolution)]),
+    resolution.kind === "git" ? resolution.ignoredPaths.map(escapeTarExcludeLiteral) : [],
+  );
 }
 
 /**
@@ -444,10 +453,12 @@ function isCheckpointCaptureCapacityError(error: unknown): boolean {
  */
 export async function resolveReferencedSourceIgnore(localPath: string): Promise<ReferencedSourceIgnoreResolution> {
   let scan: Awaited<ReturnType<typeof readReferencedSourceGitIgnoredPaths>> = null;
+  let trackedNames: string[] = [];
   let failureReason: string | null = null;
   for (let attempt = 0; attempt <= REFERENCED_SOURCE_IGNORE_SCAN_RETRY_DELAYS_MS.length; attempt += 1) {
     try {
       scan = await readReferencedSourceGitIgnoredPaths(localPath);
+      if (scan) trackedNames = await trackedWorkspaceNames(localPath, SANDBOX_WORKSPACE_HEAVY_DIR_NAMES);
       failureReason = null;
       break;
     } catch (error) {
@@ -476,6 +487,7 @@ export async function resolveReferencedSourceIgnore(localPath: string): Promise<
   }
   return {
     kind: "git",
+    ...(trackedNames.length ? { trackedNames } : {}),
     ignoredPaths: reRelativizeIgnoredPathsToLocalPath({ ignoredPaths: scan.ignoredPaths, offset }),
   };
 }
@@ -1472,26 +1484,63 @@ export async function prepareSandboxManagedRuntime(input: {
     throw new Error(`Workspace ignore scan failed: ${directoryIgnore.reason}`);
   }
   const gitIgnoredExcludes = directoryIgnore?.kind === "git" ? directoryIgnore.ignoredPaths : undefined;
+  // The shallow clone carries committed bytes, but the dirty overlay and
+  // both sides of the baseline merge must cover the same tracked paths.
+  const trackedNames = new Set(directoryIgnore?.kind === "git" ? directoryIgnore.trackedNames : []);
+  async function collectTrackedNames(root: string, snapshot: GitWorkspaceSnapshot) {
+    for (const name of await trackedWorkspaceNames(root, SANDBOX_WORKSPACE_HEAVY_DIR_NAMES, snapshot.headCommit)) trackedNames.add(name);
+    for (const child of snapshot.repositories ?? []) await collectTrackedNames(path.join(root, child.path), child.snapshot);
+  }
+  if (syncWorkspace && input.workspaceFileMode !== "all") {
+    if (gitSnapshot) await collectTrackedNames(input.workspaceLocalDir, gitSnapshot);
+    else for (const repo of repositories) await collectTrackedNames(path.join(input.workspaceLocalDir, repo.path), repo.snapshot);
+  }
+  const heavyExcludes = input.workspaceFileMode === "all" ? [] : heavyDirExcludes([...trackedNames]);
   const workspaceArchiveExclude = mergeExcludes(
     [".paperclip-runtime"],
     repositoryMetadataExcludes,
     repositoryStagingExcludes,
-    input.workspaceFileMode === "all" ? [] : SANDBOX_WORKSPACE_HEAVY_DIR_EXCLUDES,
+    heavyExcludes,
     input.workspaceFileMode === "all" && !gitSnapshot ? [] : [...GIT_ARCHIVE_EXCLUDES],
     input.workspaceExclude,
     gitIgnoredExcludes,
   );
-  const restoreExclude = mergeExcludes(
+  const fixedRestoreExclude = mergeExcludes(
     repositoryMetadataExcludes,
     repositoryStagingExcludes,
-    input.workspaceFileMode === "all" ? [] : SANDBOX_WORKSPACE_HEAVY_DIR_EXCLUDES,
     input.workspaceFileMode === "all" && !gitSnapshot ? [] : [...GIT_ARCHIVE_EXCLUDES],
     [".paperclip-runtime"],
     input.preserveAbsentOnRestore,
     input.workspaceExclude,
     gitIgnoredExcludes,
   );
-  const workspaceRestoreExclude = mergeExcludes(restoreExclude, repositories.map((repo) => repo.path));
+  const restoreExclude = mergeExcludes(fixedRestoreExclude, heavyExcludes);
+
+  async function resolveRestoreBaseline(importedHead: string | null, tempDir: string, signal?: AbortSignal): Promise<DirectorySnapshot> {
+    // A commit can introduce the first tracked file under a formerly
+    // excluded name. Include it in full exports and sparse checkpoints
+    // before moving HEAD. Keep baseline names for committed deletions.
+    let restoreIgnored = ignoredPaths;
+    const restoreNames = new Set(trackedNames);
+    if (importedHead && importedHead !== gitSnapshot?.headCommit && input.workspaceFileMode !== "all") {
+      const ignored = workspacePathMatcher(ignoredPaths);
+      let overlaps = false;
+      try {
+        const names = await trackedWorkspaceNames(
+          input.workspaceLocalDir, SANDBOX_WORKSPACE_HEAVY_DIR_NAMES, importedHead, signal,
+          relative => { overlaps ||= ignored.matches(relative); },
+        );
+        for (const name of names) restoreNames.add(name);
+      } finally { ignored.close(); }
+      if (overlaps) restoreIgnored = await readImportedIgnoredPaths(input.workspaceLocalDir, importedHead, tempDir, signal);
+    }
+    const workspaceRestoreExclude = mergeExcludes(
+      fixedRestoreExclude, repositories.map(repo => repo.path),
+      restoreNames.size !== trackedNames.size ? heavyDirExcludes([...restoreNames]) : heavyExcludes,
+    );
+    return { ...baselineSnapshot!, exclude: workspaceRestoreExclude, ignoredPaths: restoreIgnored };
+  }
+
   // The baseline "before" snapshot: a recursive walk of the whole workspace that
   baselineSnapshot = syncWorkspace
     ? (input.workspaceBaseline ??
@@ -1552,14 +1601,6 @@ export async function prepareSandboxManagedRuntime(input: {
   // failure message. Per-project failure isolation keeps the run and the other
   // projects going; this list makes each failure a first-class, reported outcome.
   const additionalSourceFailures: AdditionalSourceStagingFailure[] = [];
-  // Additional projects stage as plain trees. Drop the heavy build/cache dirs a
-  // reference tree does not need, and `.git` — additional sources never carry
-  // git-history semantics (anchor-only). Each project also drops its OWN
-  // resolved Git-ignored paths (or keeps this fixed set as-is for a non-Git
-  // source) — see `resolveReferencedSourceIgnore` and the per-project merge
-  // below.
-  const additionalSourceBaseExclude = mergeExcludes(SANDBOX_WORKSPACE_HEAVY_DIR_EXCLUDES, [".git"]);
-
   // Every delegated post-upload command (extract/wipe/remove-deleted/asset merge)
   // must run under the run-specific timeout (`spec.timeoutMs`), not the provider
   // sync client's default timeout — the two can differ, and before staging was
@@ -1966,10 +2007,7 @@ export async function prepareSandboxManagedRuntime(input: {
               throw new Error(`referenced project ignore resolution failed: ${ignoreResolution.reason}`);
             }
             const remoteProjectDir = path.posix.join(runtimeRootDir, label);
-            const exclude = mergeExcludes(
-              additionalSourceBaseExclude,
-              referencedSourceIgnoreExcludeEntries(ignoreResolution),
-            );
+            const exclude = referencedSourceIgnoreExcludeEntries(ignoreResolution);
             await emitRuntimeStatus(input.onRuntimeProgress, "config_sync", "Syncing referenced project to environment");
             await stageConfinedSyncIn({
               files: [{
@@ -2082,7 +2120,7 @@ export async function prepareSandboxManagedRuntime(input: {
                 throw new Error("Project repository escaped its workspace");
               }
               const nestedExclude = mergeExcludes(
-                baselineSnapshot!.exclude.flatMap((entry) =>
+                fixedRestoreExclude.flatMap((entry) =>
                   entry.startsWith(prefix) ? [entry.slice(prefix.length)]
                     : entry.startsWith("*/") ? [entry] : []),
               );
@@ -2100,7 +2138,7 @@ export async function prepareSandboxManagedRuntime(input: {
                 workspaceExclude: nestedExclude,
                 workspaceBaseline: await selectDirectorySnapshot(baselineSnapshot!, {
                   prefix,
-                  exclude: mergeExcludes(input.workspaceFileMode === "all" ? [] : SANDBOX_WORKSPACE_HEAVY_DIR_EXCLUDES, [...GIT_ARCHIVE_EXCLUDES], [".paperclip-runtime"], nestedExclude),
+                  exclude: mergeExcludes(heavyExcludes, [...GIT_ARCHIVE_EXCLUDES], [".paperclip-runtime"], nestedExclude),
                   ignoredPaths: input.workspaceFileMode === "all" ? undefined : repository.snapshot.ignoredPaths,
                 }),
                 onRuntimeProgress: input.onRuntimeProgress,
@@ -2237,6 +2275,8 @@ export async function prepareSandboxManagedRuntime(input: {
                 }
 
                 signal?.throwIfAborted();
+                const restoreBaseline = await resolveRestoreBaseline(importedHead, tempDir, signal);
+                const workspaceRestoreExclude = restoreBaseline.exclude;
                 await emitRuntimeStatus(input.onRuntimeProgress, "restore", "Restoring workspace from environment");
                 const extractedDir = path.join(tempDir, "workspace");
                 let sparseSupported = false;
@@ -2248,8 +2288,8 @@ export async function prepareSandboxManagedRuntime(input: {
                 }
                 signal?.throwIfAborted();
                 if (sparseSupported) {
-                  const checkpointBaseline = repositories.length === 0 ? baselineSnapshot! : await selectDirectorySnapshot(baselineSnapshot!, {
-                    omit: repositories.map((repo) => repo.path), exclude: workspaceRestoreExclude, ignoredPaths,
+                  const checkpointBaseline = repositories.length === 0 ? restoreBaseline : await selectDirectorySnapshot(baselineSnapshot!, {
+                    omit: repositories.map((repo) => repo.path), exclude: workspaceRestoreExclude, ignoredPaths: restoreBaseline.ignoredPaths,
                   });
                   try {
                     const inputManifest = path.join(tempDir, "checkpoint-baseline.sqlite");
@@ -2297,7 +2337,7 @@ export async function prepareSandboxManagedRuntime(input: {
                       if (error instanceof Error && error.message.includes("Unsafe workspace archive symlink")) Object.assign(error, { code: "WORKSPACE_RESTORE_UNSAFE_ARCHIVE" });
                       throw error;
                     } finally { await input.client.remove(remoteRoot).catch(() => undefined); }
-                  } finally { if (checkpointBaseline !== baselineSnapshot) await disposeDirectorySnapshot(checkpointBaseline); }
+                  } finally { if (checkpointBaseline !== restoreBaseline) await disposeDirectorySnapshot(checkpointBaseline); }
                 }
                 signal?.throwIfAborted();
                 if (input.workspaceCheckpoint && !checkpointSnapshot) await input.onWorkspaceCheckpoint?.({ mode: "full", scannedEntries: null, changedFiles: null, payloadBytes: null }).catch(() => undefined);
@@ -2370,8 +2410,8 @@ export async function prepareSandboxManagedRuntime(input: {
                 const gitHeadToIntegrate = importedHead;
                 signal?.throwIfAborted();
                 await withWorkspaceRestoreStep("directory_merge", async () => {
-                  const mergeBaseline = repositories.length === 0 ? baselineSnapshot! : await selectDirectorySnapshot(baselineSnapshot!, {
-                    omit: repositories.map((repo) => repo.path), exclude: workspaceRestoreExclude, ignoredPaths,
+                  const mergeBaseline = repositories.length === 0 ? restoreBaseline : await selectDirectorySnapshot(baselineSnapshot!, {
+                    omit: repositories.map((repo) => repo.path), exclude: workspaceRestoreExclude, ignoredPaths: restoreBaseline.ignoredPaths,
                   });
                   try {
                     await mergeDirectoryWithBaseline({
@@ -2400,7 +2440,7 @@ export async function prepareSandboxManagedRuntime(input: {
                           }
                         : undefined,
                     });
-                  } finally { if (mergeBaseline !== baselineSnapshot) await disposeDirectorySnapshot(mergeBaseline); }
+                  } finally { if (mergeBaseline !== restoreBaseline) await disposeDirectorySnapshot(mergeBaseline); }
                 });
               } finally {
                 await disposeDirectorySnapshot(checkpointSnapshot ?? null);

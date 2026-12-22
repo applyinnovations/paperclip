@@ -1,6 +1,6 @@
 # Bound workspace restore I/O and stop fenced finalizers
 
-- Branch: `APP-7755-build-parallelize-workspace-restore-merge-exclude-regenerable-dirs-and-propagate-finalization-abortsignal-paper`
+- Branch: `APP-7755-build-parallelize-workspace-restore-merge-exclude-regenerable-dirs-and-propagate-finalization-abortsignal-paper` · [APP-8343 PR](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+head%3AAPP-8343-fix-sandbox-workspace-restore-excluding-git-tracked-vendor-paths-and-triggering-corrupting-wip-autosave-pushes)
 - Upstream status: Not yet offered
 - Disposition: upstream-pr
 - Review-by: 2027-03-15
@@ -11,3 +11,9 @@ preserving preflight, parent ordering and file sync before publication. Omit
 regenerable directories from default sandbox transfers. Pass lease cancellation
 through live and resumed saves, snapshots and merge operations. Keep the lock
 until started writes settle and clean up unpublished temporary files.
+
+APP-8343 keeps tracked source in the overlay and restore merge. Apply each
+recursive directory exclusion only when the Git index and relevant commits
+contain no path with that name. Recheck collapsed ignores that hide incoming
+tracked files. Use the same referenced-project filters for sandbox and SSH
+transfers and the ACPX content signature.
