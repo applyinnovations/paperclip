@@ -26,6 +26,7 @@ REAL_GIT = real_git()
 DEV_SH = HERE / "dev.sh"
 PNPM_INSTALL_SH = HERE / "pnpm_install.sh"
 DEV_LOOP_PY = HERE / "dev_loop.py"
+RUN_XLAB_TESTS = HERE / "run_xlab_tests.py"
 PRE_PUSH_HOOK = HERE / "pre-push-hook.sh"
 CI_SCOPE = HERE / "ci_scope.py"
 CI_TEST_MAP = HERE / "ci_test_map.py"
@@ -63,7 +64,8 @@ def _create_sandbox_repo(root):
     # Copy the real .xlab scripts into the temp repo.
     xlab = root / ".xlab"
     xlab.mkdir(parents=True, exist_ok=True)
-    for src in (DEV_SH, PNPM_INSTALL_SH, DEV_LOOP_PY, PRE_PUSH_HOOK, CI_SCOPE, CI_TEST_MAP, FORK_GUARD, DENYLIST):
+    for src in (DEV_SH, PNPM_INSTALL_SH, DEV_LOOP_PY, PRE_PUSH_HOOK, CI_SCOPE, CI_TEST_MAP, FORK_GUARD, DENYLIST,
+                RUN_XLAB_TESTS):
         dst = xlab / src.name
         shutil.copy2(src, dst)
         if src in (DEV_SH, DEV_LOOP_PY, PRE_PUSH_HOOK, FORK_GUARD):

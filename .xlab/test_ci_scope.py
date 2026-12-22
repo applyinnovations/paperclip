@@ -4,11 +4,13 @@ python3 -m unittest discover -s .xlab -p 'test_*.py'
 """
 
 import json
+import os
 import pathlib
 import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -516,6 +518,101 @@ class RealWorkspaceScopeTest(unittest.TestCase):
             pkg = pathlib.Path(tmp) / "package.json"
             pkg.write_text(json.dumps({"scripts": {"typecheck": "tsc --noEmit"}}), encoding="utf-8")
             self.assertIsNone(ci_scope.server_fast_typecheck_command(pkg))
+
+
+class XlabScriptsNeededTest(unittest.TestCase):
+    """APP-8312: change-scoped PRs run the .xlab tests only when they can see the change."""
+
+    def test_xlab_tekton_full_scope_and_manifests_trigger(self):
+        for path in (
+            ".xlab/ci.sh",
+            ".xlab/test_ci_scope.py",
+            ".xlab/flake.lock",
+            ".tekton/pull-request.yaml",
+            "pnpm-lock.yaml",
+            "package.json",
+            "patches/foo@1.0.0.patch",
+            "scripts/run-tsc.mjs",
+            "server/package.json",
+            "ui/package.json",
+            "packages/shared/package.json",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(ci_scope.xlab_scripts_needed(["docs/a.md", path]), path)
+
+    def test_paths_the_xlab_sources_name_trigger(self):
+        # Read from the real checkout by test_ci_scope.py / ci_scope.py.
+        for path in (
+            "ui/src/lib/announcement-preview.ts",
+            "packages/paperclip-runner/spec/capability/source-contract.json",
+            "scripts/storybook-catalog.mjs",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(ci_scope.xlab_scripts_needed([path]), path)
+
+    def test_ordinary_code_and_docs_changes_skip(self):
+        # Built at run time: a path written out in an .xlab source would count
+        # as one the tests read.
+        fresh = uuid.uuid4().hex
+        self.assertIsNone(ci_scope.xlab_scripts_needed([]))
+        self.assertIsNone(ci_scope.xlab_scripts_needed([
+            f"server/src/services/{fresh}.ts",
+            f"server/src/__tests__/{fresh}.test.ts",
+            f"ui/src/components/{fresh}.tsx",
+            f"doc/{fresh}.md",
+            "README.md",
+        ]))
+
+    def test_most_tracked_files_skip(self):
+        tracked = subprocess.run(
+            ["git", "-C", str(ci_scope.REPO_ROOT), "ls-files"], check=True, capture_output=True, text=True,
+        ).stdout.splitlines()
+        outside = [p for p in tracked if not p.startswith(ci_scope.XLAB_SCRIPTS_PREFIXES)]
+        triggered = [p for p in outside if ci_scope.xlab_scripts_needed([p])]
+        self.assertLess(len(triggered) / len(outside), 0.05, triggered[:20])
+
+    def test_cli_exit_codes(self):
+        import gitfixture
+        import xlab_test_git
+
+        real_git = xlab_test_git.real_git()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            bin_dir = pathlib.Path(tmp) / "bin"
+            bin_dir.mkdir()
+            os.symlink(real_git, bin_dir / "git")
+            env = dict(gitfixture.git_env(os.environ), PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+            doc = f"doc/{uuid.uuid4().hex}.md"
+
+            def git(*args):
+                subprocess.run([real_git, "-C", str(repo), *args], check=True, env=env, capture_output=True)
+
+            repo.mkdir()
+            git("init", "-q", "-b", "xlab")
+            (repo / "doc").mkdir()
+            (repo / doc).write_text("a\n")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            git("branch", "ci-base")
+
+            def run():
+                return subprocess.run(
+                    [sys.executable, "-I", str(ci_scope.HERE / "ci_scope.py"), "xlab-scripts-needed", "ci-base"],
+                    cwd=repo, env=env, capture_output=True, text=True,
+                )
+
+            (repo / doc).write_text("b\n")
+            git("commit", "-qam", "docs")
+            proc = run()
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("xlab-scripts skipped", proc.stderr)
+            (repo / ".tekton").mkdir()
+            (repo / ".tekton/x.yaml").write_text("x\n")
+            git("add", ".")
+            git("commit", "-qm", "tekton")
+            proc = run()
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(".tekton/x.yaml changed", proc.stderr)
 
 
 if __name__ == "__main__":

@@ -45,13 +45,18 @@ follow-up to offer it.
 1. Branch from `xlab` as `feat/<topic>` or `fix/<topic>`; keep one concern per
    branch.
 2. Open a PR into `xlab`. `.tekton/pull-request.yaml` runs `.xlab/ci.sh`
-   (`CI_TEST_SCOPE=changed`), which uses [ci_scope.py](ci_scope.py) to scope
-   PR work to what changed since the merge base with `xlab`: docs and
-   fork-meta-only PRs run `.xlab` unit tests and `ci-test-map.txt` validation
-   and fast-skip install/typecheck/build/vitest; code PRs run frozen install,
-   low-memory typecheck and emit-only build for the changed packages and their
-   transitive workspace dependents (skipping unchanged Rust builds), plus the
-   test files the PR adds or changes and the suites
+   (`CI_TEST_SCOPE=changed`) in the lean `path:./.xlab#js` shell unless a
+   changed path may need cargo (then the full shell; `ci.sh` re-enters it if
+   its plan says so after all). `ci.sh` uses [ci_scope.py](ci_scope.py) to
+   scope PR work to what changed since the merge base with `xlab`: the `.xlab`
+   unit tests run (in parallel, [run_xlab_tests.py](run_xlab_tests.py)) when
+   the PR touches `.xlab/`, `.tekton/` or a path they read; every PR validates
+   `ci-test-map.txt` and the pnpm pin; docs and fork-meta-only PRs then
+   fast-skip install/typecheck/build/vitest; code PRs run frozen install,
+   typecheck (two checkers on a `>= 16 GiB` cgroup) and emit-only build for
+   the changed packages and their transitive workspace dependents (skipping
+   unchanged Rust builds), plus the test files the PR adds or changes (server
+   files two at a time on a `>= 16 GiB` cgroup) and the suites
    [ci-test-map.txt](ci-test-map.txt) lists for high-fan-out sources (such as
    `authorization.ts`; a stale rule fails the check). The full suite takes
    hours on one pod, so
@@ -354,8 +359,8 @@ steps push and open the PR. `lookup`, `push`, and `pull-request` run their
 scripts, and read the pin, from a separate read-only `trusted` checkout of
 `/.xlab/` at the run's revision. The `plan` step mounts neither credentials nor
 `trusted`, so nothing `plan` ran can change them. Their tests run in every
-pull request's checks:
-`python3 -m unittest discover -s .xlab -p 'test_*.py'`.
+pull request's checks that touches `.xlab/` or `.tekton/`, and in every
+nightly run: `python3 .xlab/run_xlab_tests.py`.
 
 The publish task pushes `master` and `intake/checkpoint-*` over SSH with
 `paperclip-intake-deploy-key` (tekton-buildkit), a write deploy key for this
@@ -438,8 +443,9 @@ Edit -> .xlab/dev.sh test <file> -> .xlab/dev.sh pr-check -> loop .xlab/dev.sh r
    The gate mirrors Tekton's PR checks:
    - runs `python3 -I .xlab/fork_guard.py check <base> HEAD` (and warns if the
      working tree is dirty);
-   - runs `.xlab` Python unit tests
-     (`python3 -m unittest discover -s .xlab -p 'test_*.py'`);
+   - runs `.xlab` Python unit tests, one module per process, up to
+     `XLAB_TESTS_WORKERS` (default `min(4, CPUs)`) at a time
+     (`python3 .xlab/run_xlab_tests.py`);
    - selects the exact affected test files via `git diff`,
      `.xlab/ci_test_map.py`, working-tree `*.test.*` files, and
      `.xlab/ci_scope.py plan`;

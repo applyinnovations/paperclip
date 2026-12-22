@@ -744,7 +744,7 @@ with pathlib.Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
         xlab.mkdir(parents=True)
         bin_dir.mkdir()
 
-        for name in ("ci.sh", "ci_failure_digest.py", "full_test_lanes.py", "pnpm_install.sh"):
+        for name in ("ci.sh", "ci_failure_digest.py", "full_test_lanes.py", "pnpm_install.sh", "run_xlab_tests.py"):
             shutil.copy2(REPO_ROOT / ".xlab" / name, xlab / name)
         (xlab / "full-test-lanes.txt").write_text("1 serialized 1/1\n", encoding="utf-8")
         (repo / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
