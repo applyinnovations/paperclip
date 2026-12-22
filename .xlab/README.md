@@ -56,7 +56,11 @@ follow-up to offer it.
    typecheck (two checkers on a `>= 16 GiB` cgroup) and emit-only build for
    the changed packages and their transitive workspace dependents (skipping
    unchanged Rust builds), plus the test files the PR adds or changes (server
-   files two at a time on a `>= 16 GiB` cgroup) and the suites
+   files two at a time on a `>= 16 GiB` cgroup; ci.sh reads the tightest
+   `memory.max` on the way up from its own cgroup in `/proc/self/cgroup`,
+   since nix-v1's privileged run step sees the node's root at
+   `/sys/fs/cgroup`, and logs it as `::: memory: cgroup memory limit ...`)
+   and the suites
    [ci-test-map.txt](ci-test-map.txt) lists for high-fan-out sources (such as
    `authorization.ts`; a stale rule fails the check). The full suite takes
    hours on one pod, so
