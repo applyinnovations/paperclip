@@ -18,6 +18,24 @@ export function awaitsProviderTurn(event: PrpEvent): boolean {
   return event.eventType === "turn.completed" && event.payload.awaitingProviderTurn === true;
 }
 
+/**
+ * The acknowledgement a session emits when Paperclip's wait for the provider's
+ * own next turn ends: at the limit, on a person's comment, on Stop, or because
+ * the Runner ended the run (`cause: "run_terminal"`, e.g. before suspension).
+ */
+export function endsProviderTurnWait(event: PrpEvent): boolean {
+  return event.eventType === "item.completed"
+    && event.payload.kind === "interrupt_acknowledgement"
+    && event.payload.status === "provider_turn_wait_ended";
+}
+
+/** True once a wait recorded as starting at `startedAtMs` has reached its limit. */
+export function providerTurnWaitLimitPassed(options: ProviderTurnWaitOptions | undefined, nowMs: number): boolean {
+  const startedAtMs = options?.startedAtMs;
+  return typeof startedAtMs === "number" && Number.isFinite(startedAtMs)
+    && startedAtMs + (options?.capMs ?? PROVIDER_TURN_WAIT_CAP_MS) <= nowMs;
+}
+
 export function providerTurnWaitDeadline(input: {
   startedAtMs: number;
   capMs: number;
@@ -112,9 +130,7 @@ export function createProviderTurnWait(input: {
       if (event.eventType === "turn.started" && event.payload.origin === "provider") idle = false;
     },
     endedBy(event: PrpEvent): boolean {
-      const ended = idle && event.eventType === "item.completed"
-        && event.payload.kind === "interrupt_acknowledgement"
-        && event.payload.status === "provider_turn_wait_ended";
+      const ended = idle && endsProviderTurnWait(event);
       if (ended && ending === null && event.payload.cause === "run_terminal") {
         ending = "runner";
         clearTimeout(timer);
