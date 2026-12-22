@@ -265,6 +265,7 @@ describeEmbeddedPostgres("heartbeat queued-run claim isolation", () => {
   it("keeps a routine run queued while another task holds the routine slot, then runs it once the slot is free", async () => {
     const { companyId, agentId } = await insertAgent();
     const origin = { originKind: "routine_execution", originId: randomUUID(), originFingerprint: "scheduled" };
+    await db.insert(routines).values({ id: origin.originId, companyId, title: "Active", assigneeAgentId: agentId });
     // The earlier task keeps its lock while its failed run waits for a scheduled resume.
     const holderIssueId = randomUUID();
     const holderRunId = randomUUID();
