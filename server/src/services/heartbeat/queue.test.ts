@@ -1,3 +1,4 @@
+import { archivePendingExecutions } from "../routine-execution-cancellation.js";
 import { randomUUID } from "node:crypto";
 import { contextCompactionService } from "../context-compaction.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
@@ -1698,9 +1699,43 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.canStartNewExternalBotWork).not.toHaveBeenCalled();
   });
 
+  it.each(["pause during claim", "reassigned", "preserved"])("rechecks routine ownership at claim for %s", async scenario => {
+    const { company, agent, issue, run } = await fixture("queued");
+    const [routine] = await db.insert(routines).values({
+      companyId: company.id, title: "Intake", assigneeAgentId: agent.id,
+    }).returning();
+    await db.update(issues).set({ originKind: "routine_execution", originId: routine.id, executionRunId: null })
+      .where(eq(issues.id, issue.id));
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(agent);
+    if (scenario === "pause during claim") {
+      deps.treeControlSvc.getActivePauseHoldGate.mockImplementationOnce(async () => {
+        await db.update(routines).set({ status: "paused" }).where(eq(routines.id, routine.id));
+        return null;
+      });
+    } else {
+      const [other] = await db.insert(agents).values({ companyId: company.id, name: "Original owner" }).returning();
+      await db.transaction(async tx => {
+        await tx.update(routines).set({ status: "archived", assigneeAgentId: scenario === "reassigned" ? other.id : agent.id })
+          .where(eq(routines.id, routine.id));
+        if (scenario === "preserved") await archivePendingExecutions(tx as unknown as Db, routine, [issue.id]);
+      });
+    }
+    const claimed = await createHeartbeatQueue(db, deps).claimQueuedRun({ ...run, responsibleUserId: "queue-test-user" });
+    if (scenario === "reassigned") {
+      expect(claimed).toMatchObject({ status: "running" });
+    } else {
+      expect(claimed).toBeNull();
+      const [stopped] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+      expect(stopped).toMatchObject({ status: "cancelled", errorCode: scenario === "preserved" ? "routine_archived" : "routine_paused" });
+    }
+    expect((await db.select().from(issues))[0].status).toBe("todo");
+  });
+
   it("keeps a claim queued while another task of its routine holds the execution slot", async () => {
     const { company, agent, issue, run } = await fixture("queued");
     const origin = { originKind: "routine_execution", originId: crypto.randomUUID(), originFingerprint: "scheduled" };
+    await db.insert(routines).values({ id: origin.originId, companyId: company.id, title: "Active", assigneeAgentId: agent.id });
     await db.update(issues).set({ ...origin, executionRunId: null, executionAgentNameKey: null, executionLockedAt: null })
       .where(eq(issues.id, issue.id));
     // An earlier task of the same routine keeps its lock while its failed run waits for a scheduled resume.

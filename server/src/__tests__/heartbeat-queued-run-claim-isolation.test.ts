@@ -13,6 +13,7 @@ import {
   externalAgentHolds,
   issueComments,
   issues,
+  routines,
   issueThreadInteractions,
 } from "@paperclipai/db";
 import {
@@ -184,6 +185,30 @@ describeEmbeddedPostgres("heartbeat queued-run claim isolation", () => {
       .then((rows) => rows[0] ?? null);
   }
 
+  it.each(["archived", "paused", "missing"])("suppresses pre-existing routine executions when %s", async status => {
+    const { companyId, agentId } = await insertAgent();
+    const routineId = randomUUID();
+    if (status !== "missing") {
+      await db.insert(routines).values({ id: routineId, companyId, title: "Intake", assigneeAgentId: agentId, status });
+    }
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId, companyId, title: "Old execution", status: "todo", assigneeAgentId: agentId,
+      originKind: "routine_execution", originId: routineId,
+    });
+    const { runId, wakeupRequestId } = await insertClaimableRun(companyId, agentId);
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId } }).where(sql`${heartbeatRuns.id} = ${runId}`);
+
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect(await runStatus(runId)).toMatchObject({ status: "cancelled", errorCode: `routine_${status}` });
+    const [wake] = await db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.id} = ${wakeupRequestId}`);
+    expect(wake.status).toBe("cancelled");
+    const [issue] = await db.select().from(issues);
+    expect(issue.status).toBe(status === "paused" ? "todo" : "cancelled");
+    expect(mockAdapterExecute).not.toHaveBeenCalled();
+  });
+
   it("cancels a queued run whose claim is rejected instead of failing recovery", async () => {
     const { companyId, agentId } = await insertAgent();
     const { runId, wakeupRequestId } = await insertUnverifiableInterruptRun(companyId, agentId);
@@ -240,6 +265,7 @@ describeEmbeddedPostgres("heartbeat queued-run claim isolation", () => {
   it("keeps a routine run queued while another task holds the routine slot, then runs it once the slot is free", async () => {
     const { companyId, agentId } = await insertAgent();
     const origin = { originKind: "routine_execution", originId: randomUUID(), originFingerprint: "scheduled" };
+    await db.insert(routines).values({ id: origin.originId, companyId, title: "Active", assigneeAgentId: agentId });
     // The earlier task keeps its lock while its failed run waits for a scheduled resume.
     const holderIssueId = randomUUID();
     const holderRunId = randomUUID();

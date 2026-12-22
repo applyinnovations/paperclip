@@ -83,6 +83,8 @@ export const createRoutineSchema = z.object({
 export type CreateRoutine = z.infer<typeof createRoutineSchema>;
 
 export const updateRoutineSchema = objectWithoutDefaults(createRoutineSchema).partial().extend({
+  /** On archive keep these execution issues open as leads. Queued work cannot start. */
+  preserveIssueIds: z.array(z.string().guid()).optional(),
   baseRevisionId: z.string().guid().optional().nullable(),
   responsibleUserId: z.string().trim().min(1).optional(),
   /**

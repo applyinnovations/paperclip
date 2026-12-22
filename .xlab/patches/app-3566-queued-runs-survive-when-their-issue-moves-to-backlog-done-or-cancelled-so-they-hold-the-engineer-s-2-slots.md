@@ -1,6 +1,6 @@
 # Withdraw queued runs when their issue moves to backlog, done or cancelled
 
-- Branch: `APP-3566-queued-runs-survive-when-their-issue-moves-to-backlog-done-or-cancelled-so-they-hold-the-engineer-s-2-slots`
+- Branch: `APP-3566-queued-runs-survive-when-their-issue-moves-to-backlog-done-or-cancelled-so-they-hold-the-engineer-s-2-slots`; [APP-6376](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+head%3AAPP-6376-routines-cancel-pending-routine-execution-issues-and-suppress-dispatch-when-a-routine-is-archived-or-disabled)
 - Upstream status: Not yet offered; generic bug fix, upstream candidate
 - Disposition: upstream-pr
 
@@ -28,3 +28,18 @@ changes, all in existing seams:
   already do). Later comments on a backlog task still do.
 
 No migration.
+
+## Routine archive and pause (APP-6376)
+
+The same withdrawal policy now covers pending work when a routine is archived.
+A server transaction locks eligible tasks, cancels queued runs and wake receipts,
+and records system comments and an archive activity. The optional
+`preserveIssueIds` keeps leads open. At claim, the queue checks the routine
+before charging an attempt and again under a shared lock. This protects old
+queues, including deleted routines. Pause cancels the wake and leaves the task
+open. Reassigned work belongs to its new owner.
+
+The routine update and heartbeat claim transactions own these locks, so a
+plugin observing the archive after commit cannot close the dispatch race.
+The policy lives in `routine-execution-cancellation.ts`. Remove it when
+upstream provides equivalent archive and claim behavior.

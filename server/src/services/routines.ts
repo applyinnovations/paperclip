@@ -1,3 +1,4 @@
+import { archivePendingExecutions } from "./routine-execution-cancellation.js";
 import { persistRoutineRevision } from "./routine-revision-writes.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -102,7 +103,7 @@ import {
   type WorktreeRunExecutionActivationState,
 } from "./instance-settings.js";
 import { type IssueAssignmentWakeupDeps } from "./issue-assignment-wakeup.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import { planTriggerUpdate } from "./routine-trigger-update-plan.js";
@@ -2840,6 +2841,7 @@ export function routineService(
       if (!responsibleUserId) {
         throw unprocessable("Routine requires a responsible user");
       }
+      const archiveEvents: ActivityPublication[] = [];
       let previousResponsibleUserId: string | null = null;
       const updatedRoutine = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
@@ -2974,6 +2976,9 @@ export function routineService(
           .where(eq(routines.id, id))
           .returning();
         if (!updated) return null;
+        if (updated.status === "archived" && locked.status !== "archived") {
+          archiveEvents.push((await archivePendingExecutions(txDb, locked, patch.preserveIssueIds)).publication);
+        }
         const { routine } = await appendRoutineRevision(txDb, updated, actor, {
           changeSummary: !scheduleChanged ? "Updated routine" : fieldsMatch ? "Updated schedule" : "Updated routine and schedule",
         });
@@ -2987,6 +2992,7 @@ export function routineService(
         }
         return routine;
       });
+      archiveEvents.forEach(publishActivity);
       return updatedRoutine ? { ...updatedRoutine, previousResponsibleUserId } : null;
     },
 

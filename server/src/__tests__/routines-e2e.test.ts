@@ -24,6 +24,7 @@ import {
   heartbeatRuns,
   instanceSettings,
   issues,
+  issueComments,
   principalPermissionGrants,
   projectWorkspaces,
   projects,
@@ -263,6 +264,49 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
 
     return { companyId, agentId, projectId, userId };
   }
+
+  it("drains only unstarted routine executions on archive and audits the batch", async () => {
+    const { companyId, agentId, userId } = await seedFixture();
+    const board = await createApp({ type: "board", source: "local_implicit", userId, isInstanceAdmin: true });
+    const routineId = randomUUID();
+    await db.insert(routines).values({ id: routineId, companyId, title: "Intake", assigneeAgentId: agentId, responsibleUserId: userId });
+    const otherAgent = randomUUID();
+    await db.insert(agents).values({ id: otherAgent, companyId, name: "Other", role: "engineer" });
+    const ids = Array.from({ length: 27 }, () => randomUUID());
+    const [lead, moved, running, done, cancelled, ...pending] = ids;
+    const activeRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: activeRunId, companyId, agentId, invocationSource: "automation", status: "running", startedAt: new Date(),
+    });
+    await db.insert(issues).values(ids.map(id => ({
+      id, companyId, title: "Execution", originKind: "routine_execution", originId: routineId,
+      assigneeAgentId: id === moved ? otherAgent : agentId,
+      status: id === running ? "in_progress" : id === done ? "done" : id === cancelled ? "cancelled" : "todo",
+      executionRunId: id === running ? activeRunId : null,
+    })));
+    const wakes = pending.map(issueId => ({ id: randomUUID(), companyId, agentId, source: "assignment", payload: { issueId } }));
+    await db.insert(agentWakeupRequests).values([...wakes, { ...wakes[0], id: randomUUID() }]);
+    await db.insert(heartbeatRuns).values(wakes.map(wake => ({
+      companyId, agentId, invocationSource: "assignment", status: "queued", wakeupRequestId: wake.id,
+      contextSnapshot: { taskId: wake.payload.issueId },
+    })));
+
+    await request(board).patch(`/api/routines/${routineId}`).send({ status: "archived", preserveIssueIds: [lead] }).expect(200);
+    const rows = await db.select().from(issues);
+    const status = (id: string) => rows.find(row => row.id === id)?.status;
+    expect(pending.map(status)).toEqual(pending.map(() => "cancelled"));
+    expect([lead, moved, running, done, cancelled].map(status)).toEqual(["todo", "todo", "in_progress", "done", "cancelled"]);
+    expect(rows.find(row => row.id === running)?.executionRunId).toBe(activeRunId);
+    const comments = await db.select().from(issueComments);
+    expect(comments.map(c => c.issueId).sort()).toEqual([...pending].sort());
+    expect(comments.every(c => c.authorType === "system" && c.body.includes("archived"))).toBe(true);
+    const runs = await db.select().from(heartbeatRuns);
+    expect(runs.find(r => r.id === activeRunId)?.status).toBe("running");
+    expect(runs.filter(r => r.status === "cancelled" && r.errorCode === "routine_archived")).toHaveLength(pending.length);
+    expect((await db.select().from(agentWakeupRequests)).every(w => w.status === "cancelled")).toBe(true);
+    const [audit] = await db.select().from(activityLog).where(eq(activityLog.action, "routine.archived"));
+    expect(audit?.details).toMatchObject({ cancelledIssues: pending.length, cancelledRuns: pending.length, cancelledWakes: pending.length + 1 });
+  });
 
   function routineResourceRequests(app: express.Express, routineId: string, triggerId = routineId) {
     const path = `/api/routines/${encodeURIComponent(routineId)}`;

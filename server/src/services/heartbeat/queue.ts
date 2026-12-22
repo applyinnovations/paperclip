@@ -1,3 +1,5 @@
+import { suppressInactiveRoutineRun } from "../routine-execution-cancellation.js";
+import { boundRunIssueId } from "../run-task-binding.js";
 import { artifactRecoveryWake } from "../provider-artifact-wait.js";
 import { verifyDependencyBlockedExceptionWake } from "../recovery/blocker-stall-wakeups.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index.js";
@@ -1270,6 +1272,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return null;
     }
 
+    const issueId = readNonEmptyString(context.issueId);
+    const targetId = boundRunIssueId(run);
+    const target = targetId && isUuidLike(targetId) ? await getIssueExecutionContext(run.companyId, targetId) : null;
+    const routineTarget = target?.originKind === "routine_execution" ? target : null;
+    if (routineTarget && await db.transaction(tx =>
+      suppressInactiveRoutineRun(tx as unknown as Db, run, routineTarget))) return null;
+
     if (budgets.recordRunAttempt) {
       const attemptResult = await budgets.recordRunAttempt(run.companyId, {
         agentId: run.agentId,
@@ -1295,7 +1304,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
     }
 
-    const issueId = readNonEmptyString(context.issueId);
     if (issueId && activeRunExecutions.size > 0) {
       // Native finalization publishes success before workspace synchronization,
       // provider suspension, and lease release finish. A queued comment must
@@ -1462,9 +1470,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const responsibleUserId = await resolveResponsibleUserIdForRun({
       run,
       contextSnapshot: context,
-      issueContext: issueId
-        ? await getIssueExecutionContext(run.companyId, issueId)
-        : null,
+      issueContext: issueId === targetId ? target : issueId ? await getIssueExecutionContext(run.companyId, issueId) : null,
       routineEnvContext: {
         routineId: null,
         env: null,
@@ -1474,6 +1480,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // All ordinary and comment claims use the same company-scoped issue
     // lock. A batch may claim several runs before executeRun tracks any owner.
     async function lockIssueExecutionClaim(tx: Db) {
+      if (routineTarget && await suppressInactiveRoutineRun(tx, run, routineTarget)) {
+        return { ownsIssue: false, blocked: true };
+      }
       const [owner] = issueId ? await tx.select({
         assigneeAgentId: issues.assigneeAgentId,
         statusVersion: issues.statusVersion,
@@ -1991,6 +2000,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (predecessor.blocked) return null;
             }
             return tx.transaction(async (reviewTx) => {
+              if (routineTarget && await suppressInactiveRoutineRun(reviewTx as unknown as Db, run, routineTarget)) return null;
               const reviewClaim = await claimQueuedNativeReviewRun(reviewTx as unknown as Db, {
                 run, claimedAt, claimValues,
                 agentNameKey: normalizeAgentNameKey(agent.name),

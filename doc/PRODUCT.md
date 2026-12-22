@@ -211,6 +211,18 @@ save restores its submitted draft and files. If another draft is open, it stays
 intact and offers a retry for the saved request. Each request retains its own
 creation key through retries and reloads.
 
+### Archiving and pausing routines
+
+Archiving a routine cancels its unclaimed To Do tasks and their queued wakes.
+Running, reassigned and closed tasks keep their state. To keep specific tasks
+open as leads, send their UUIDs in `preserveIssueIds` with `status: "archived"`
+in `PATCH /api/routines/:id`. The archive activity records the selected leads
+and cancellation counts. Queued runs for those leads cannot start while the
+routine is archived. Reassign a lead to work on it independently.
+
+Pausing a routine cancels queued runs at dispatch and keeps their tasks open.
+Resuming allows fresh wakes. It does not replay cancelled wakes.
+
 ### Routine responsibility
 
 The routine Overview shows its responsible user beside Default agent. People with
