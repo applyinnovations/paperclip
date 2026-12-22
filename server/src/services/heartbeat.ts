@@ -10,6 +10,7 @@ import { isYieldingRunStarts, refreshRunStartYieldIfStale, RUN_START_YIELD_RECHE
 import { createShutdownRunWait } from "./heartbeat/shutdown-run-wait.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { isContextCompactionRun } from "./context-compaction.js";
+import { isTerminalBlockerManagerWakeContext } from "./attention-source-eligibility.js";
 import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
 import { isVerifiedDependencyInteractionResponse } from "./queued-interaction-response.js";
@@ -796,6 +797,7 @@ export function shouldAutoCheckoutIssueForWake(input: {
   if (!wakeReason) return false;
   if (wakeReason === "issue_comment_mentioned") return false;
   if (wakeReason === "source_scoped_recovery_action") return false;
+  if (isTerminalBlockerManagerWakeContext(input.contextSnapshot)) return false;
   if (wakeReason.startsWith("execution_")) return false;
 
   return true;

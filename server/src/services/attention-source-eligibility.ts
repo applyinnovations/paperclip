@@ -260,6 +260,86 @@ export function terminalBlockerManagerWakeKey(issueId: string, fingerprint: stri
 }
 
 /**
+ * Whether a run's `contextSnapshot` marks a non-assignee manager escalation
+ * wake for a stranded terminal blocker (APP-2066, APP-2322). Always pair with
+ * `verifyTerminalBlockerManagerWake` before granting dispatch or tool
+ * authority.
+ */
+export function isTerminalBlockerManagerWakeContext(
+  contextSnapshot: Record<string, unknown> | null | undefined,
+): boolean {
+  if (!contextSnapshot || contextSnapshot.wakeReason !== ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON) {
+    return false;
+  }
+  const stranded = contextSnapshot.terminalBlockerStranded;
+  if (!stranded || typeof stranded !== "object" || Array.isArray(stranded)) return false;
+  const escalation = (stranded as Record<string, unknown>).escalation;
+  if (!escalation || typeof escalation !== "object" || Array.isArray(escalation)) return false;
+  const ownerAgentId = (escalation as Record<string, unknown>).ownerAgentId;
+  return typeof ownerAgentId === "string" && ownerAgentId.trim().length > 0;
+}
+
+export type TerminalBlockerManagerWakeVerification = "not_applicable" | "authorized" | "stale";
+
+/**
+ * Verifies a terminal-blocker manager escalation wake against its durable
+ * server-created `agent_wakeup_requests` receipt (APP-2322).
+ *
+ * - Returns `"not_applicable"` for ordinary wakes (0 extra DB queries).
+ * - When `currentIssue` is provided (pre-dispatch staleness and retry gates),
+ *   requires the receipt's `idempotencyKey` to still match the blocker's
+ *   current stall fingerprint (`status.statusVersion.assigneeAgentId`); any
+ *   move on the blocker (including reassignment to the manager) returns
+ *   `"stale"`.
+ * - When `currentIssue` is omitted (active-run tool authority), requires only
+ *   that the verified manager receipt belongs to this issue and run, so the
+ *   manager can still comment or finish cleanly after reassigning the blocker.
+ */
+export async function verifyTerminalBlockerManagerWake(
+  dbOrTx: Db,
+  input: {
+    companyId: string;
+    issueId: string;
+    agentId: string;
+    runId?: string | null;
+    wakeupRequestId?: string | null;
+    contextSnapshot: Record<string, unknown> | null | undefined;
+    currentIssue?: { status: string; statusVersion: number; assigneeAgentId: string | null } | null;
+  },
+): Promise<TerminalBlockerManagerWakeVerification> {
+  if (!isTerminalBlockerManagerWakeContext(input.contextSnapshot)) return "not_applicable";
+  if (!input.wakeupRequestId) return "stale";
+  const [wake] = await dbOrTx
+    .select({
+      id: agentWakeupRequests.id,
+      idempotencyKey: agentWakeupRequests.idempotencyKey,
+      runId: agentWakeupRequests.runId,
+    })
+    .from(agentWakeupRequests)
+    .where(and(
+      eq(agentWakeupRequests.id, input.wakeupRequestId),
+      eq(agentWakeupRequests.companyId, input.companyId),
+      eq(agentWakeupRequests.agentId, input.agentId),
+      eq(agentWakeupRequests.requestedByActorType, "system"),
+      eq(agentWakeupRequests.reason, ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON),
+      inArray(agentWakeupRequests.status, ["queued", "claimed"]),
+    ))
+    .limit(1);
+  if (!wake?.idempotencyKey) return "stale";
+  const keyPrefix = `${ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON}:manager:${input.issueId}:`;
+  if (!wake.idempotencyKey.startsWith(keyPrefix)) return "stale";
+  if (input.runId && wake.runId && wake.runId !== input.runId) return "stale";
+  if (input.currentIssue) {
+    const expectedKey = terminalBlockerManagerWakeKey(
+      input.issueId,
+      terminalBlockerAutoWakeFingerprint(input.currentIssue),
+    );
+    if (wake.idempotencyKey !== expectedKey) return "stale";
+  }
+  return "authorized";
+}
+
+/**
  * Whether a stranded terminal blocker needs the board now. An agent-owned
  * blocker that Paperclip is still auto-waking (APP-761) does not: its owner
  * gets the wake first, and the card appears only once a human is needed.
@@ -344,13 +424,42 @@ export function terminalBlockerRoutesToBoard(
   return true;
 }
 
-/** The manager that may take a wake about `agent`'s stalled work, or null. */
-export function reachableManager(agent: { reportsTo: string | null } | undefined,
-  managersById: ReadonlyMap<string, Pick<typeof agents.$inferSelect, "id" | "status" | "runtimeConfig">>) {
-  const manager = agent?.reportsTo ? managersById.get(agent.reportsTo) : undefined;
-  if (!manager || AUTO_WAKE_NON_INVOKABLE_AGENT_STATUSES.includes(manager.status)) return null;
-  return isHeartbeatWakeOnDemandEnabled(manager) ? manager : null;
+type ReachableManagerCandidate = Pick<typeof agents.$inferSelect, "id" | "status" | "runtimeConfig"> & {
+  reportsTo?: string | null;
+  companyId?: string | null;
+};
+
+/**
+ * First invokable manager up `agent`'s `reportsTo` chain that may take a wake
+ * about `agent`'s stalled work, or null (APP-2322). Skips non-invokable or
+ * wake-disabled managers and stops on missing rows, cycles, self-links, or
+ * company mismatches (same chain rule as `addAgentChainCandidates` in
+ * `issue-graph-liveness.ts`).
+ */
+export function reachableManager<T extends ReachableManagerCandidate>(
+  agent: { id?: string | null; companyId?: string | null; reportsTo: string | null } | undefined,
+  managersById: ReadonlyMap<string, T>,
+): T | null {
+  if (!agent?.reportsTo) return null;
+  const seen = new Set<string>();
+  if (agent.id) seen.add(agent.id);
+  const expectedCompanyId = agent.companyId ?? null;
+  let nextManagerId: string | null | undefined = agent.reportsTo;
+  while (nextManagerId) {
+    if (seen.has(nextManagerId)) return null;
+    seen.add(nextManagerId);
+    const manager = managersById.get(nextManagerId);
+    if (!manager) return null;
+    if (expectedCompanyId && manager.companyId && manager.companyId !== expectedCompanyId) return null;
+    if (!AUTO_WAKE_NON_INVOKABLE_AGENT_STATUSES.includes(manager.status) && isHeartbeatWakeOnDemandEnabled(manager)) {
+      return manager;
+    }
+    nextManagerId = manager.reportsTo ?? null;
+  }
+  return null;
 }
+
+const MAX_MANAGER_CHAIN_HOPS = 32;
 
 /**
  * Routing of each terminal blocker, from durable rows only, so the Inbox feed,
@@ -367,8 +476,16 @@ export async function loadTerminalBlockerRouting(db: Db, companyId: string, issu
   }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, ids)));
   if (rows.length === 0) return routing;
   const ownerIds = [...new Set(rows.map(row => row.assigneeAgentId).filter((id): id is string => Boolean(id)))];
+  const agentSelect = {
+    id: agents.id,
+    name: agents.name,
+    status: agents.status,
+    runtimeConfig: agents.runtimeConfig,
+    reportsTo: agents.reportsTo,
+    companyId: agents.companyId,
+  };
   const [owners, blocking] = await Promise.all([
-    ownerIds.length === 0 ? [] : db.select({ id: agents.id, reportsTo: agents.reportsTo }).from(agents)
+    ownerIds.length === 0 ? [] : db.select(agentSelect).from(agents)
       .where(and(eq(agents.companyId, companyId), inArray(agents.id, ownerIds))),
     // The same edges blockedWorkCountMap (attention.ts) starts from.
     db.selectDistinct({ id: issueRelations.issueId }).from(issueRelations)
@@ -378,12 +495,29 @@ export async function loadTerminalBlockerRouting(db: Db, companyId: string, issu
         sql`${issueRelations.relatedIssueId} <> ${issueRelations.issueId}`,
         notInArray(issues.status, ["done", "cancelled"]), isNull(issues.hiddenAt))),
   ]);
-  const managerIds = [...new Set(owners.map(owner => owner.reportsTo).filter((id): id is string => Boolean(id)))];
-  const managers = managerIds.length === 0 ? [] : await db.select({
-    id: agents.id, name: agents.name, status: agents.status, runtimeConfig: agents.runtimeConfig,
-  }).from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, managerIds)));
   const ownersById = new Map(owners.map(owner => [owner.id, owner]));
-  const managersById = new Map(managers.map(manager => [manager.id, manager]));
+  const managersById = new Map(owners.map(owner => [owner.id, owner]));
+  const fetchedIds = new Set(owners.map(owner => owner.id));
+  let pendingManagerIds = [...new Set(
+    owners
+      .map(owner => owner.reportsTo)
+      .filter((id): id is string => typeof id === "string" && id.length > 0 && !fetchedIds.has(id)),
+  )];
+  for (let hop = 0; hop < MAX_MANAGER_CHAIN_HOPS && pendingManagerIds.length > 0; hop += 1) {
+    for (const id of pendingManagerIds) fetchedIds.add(id);
+    const fetched = await db.select(agentSelect).from(agents)
+      .where(and(eq(agents.companyId, companyId), inArray(agents.id, pendingManagerIds)));
+    const nextIds = new Set<string>();
+    for (const manager of fetched) {
+      managersById.set(manager.id, manager);
+      const invokable = !AUTO_WAKE_NON_INVOKABLE_AGENT_STATUSES.includes(manager.status)
+        && isHeartbeatWakeOnDemandEnabled(manager);
+      if (!invokable && manager.reportsTo && !fetchedIds.has(manager.reportsTo)) {
+        nextIds.add(manager.reportsTo);
+      }
+    }
+    pendingManagerIds = [...nextIds];
+  }
   const blockingIds = new Set(blocking.map(row => row.id));
 
   const managerRouted = rows.flatMap((row) => {
