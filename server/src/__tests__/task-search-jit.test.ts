@@ -3,13 +3,14 @@ import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { applyPendingMigrations, companies, createDb, issues, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
+import { applyPendingMigrations, companies, companyMemberships, createDb, issues, projects, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
 import { companySearchQuerySchema } from "@paperclipai/shared";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { companySearchService } from "../services/company-search.js";
 import { issueService } from "../services/issues.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "../services/task-search.js";
 import { runTaskSearchStatement } from "../services/task-search-jit.js";
+import { recursiveIssueWork } from "./helpers/privacy-query-fixture.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 // Embedded PostgreSQL has no LLVM JIT. SEARCH_EVAL_DATABASE_URL points these
@@ -86,6 +87,104 @@ describe.skipIf(!support.supported && !externalUrl)("task search with PostgreSQL
     const executors: unknown[] = [];
     await runTaskSearchStatement(db, false, async (executor) => { executors.push(executor); });
     expect(executors).toEqual([db]);
+  });
+
+  it("bypasses recursive privacy walks during agent free-text search over open child issues while keeping private children hidden", async () => {
+    const childCompanyId = randomUUID();
+    const childPrefix = `C${childCompanyId.slice(0, 6).toUpperCase()}`;
+    const ownerUserId = `owner-${randomUUID()}`;
+    await db.insert(companies).values({ id: childCompanyId, name: "Search Child Privacy", issuePrefix: childPrefix });
+    await db.insert(companyMemberships).values({
+      companyId: childCompanyId,
+      principalType: "user",
+      principalId: ownerUserId,
+      status: "active",
+      membershipRole: "operator",
+    });
+    const [openProject] = await db.insert(projects).values({
+      companyId: childCompanyId,
+      name: "Open search project",
+      visibility: "open",
+    }).returning();
+    const [openRoot] = await db.insert(issues).values({
+      companyId: childCompanyId,
+      projectId: openProject!.id,
+      title: "Root tracking issue",
+      identifier: `${childPrefix}-1`,
+      visibility: "open",
+      createdByUserId: "other-user",
+    }).returning();
+    const [privateRoot] = await db.insert(issues).values({
+      companyId: childCompanyId,
+      projectId: openProject!.id,
+      title: "Private callback bridge root",
+      identifier: `${childPrefix}-2`,
+      visibility: "private",
+      createdByUserId: "other-user",
+    }).returning();
+    const childRows = Array.from({ length: 120 }, (_, i) => ({
+      companyId: childCompanyId,
+      projectId: openProject!.id,
+      parentId: openRoot!.id,
+      privacyParentIssueId: openRoot!.id,
+      title: i % 4 === 0 ? `Sandbox callback bridge worker ${i}` : `Bridge queue task ${i}`,
+      identifier: `${childPrefix}-${i + 10}`,
+      visibility: "open" as const,
+      createdByUserId: "other-user",
+    }));
+    await db.insert(issues).values([
+      ...childRows,
+      {
+        companyId: childCompanyId,
+        projectId: openProject!.id,
+        parentId: privateRoot!.id,
+        privacyParentIssueId: privateRoot!.id,
+        title: "Callback bridge secret child",
+        identifier: `${childPrefix}-999`,
+        visibility: "open",
+        createdByUserId: "other-user",
+      },
+    ]);
+    await db.execute(sql`ANALYZE issues`);
+
+    const childReadCondition = await issueReadSqlCondition(db, {
+      type: "agent",
+      agentId: randomUUID(),
+      companyId: childCompanyId,
+      onBehalfOfUserId: ownerUserId,
+      source: "agent_jwt",
+    });
+
+    const captured: Array<{ query: string; parameters: unknown[] }> = [];
+    const prevDebug = db.$client.options.debug;
+    db.$client.options.debug = (_conn, query, parameters) => {
+      captured.push({ query, parameters: [...parameters] });
+    };
+    let results: Awaited<ReturnType<ReturnType<typeof issueService>["list"]>>;
+    try {
+      results = await issueService(db).list(childCompanyId, {
+        q: "callback bridge",
+        limit: 5,
+        readCondition: childReadCondition,
+      });
+    } finally {
+      db.$client.options.debug = prevDebug;
+    }
+
+    expect(results).toHaveLength(5);
+    expect(results.map((r) => r.identifier)).not.toContain(`${childPrefix}-2`);
+    expect(results.map((r) => r.identifier)).not.toContain(`${childPrefix}-999`);
+
+    const candidateStmt = captured.find((s) => /WITH\s+scored\s+AS\s+MATERIALIZED/i.test(s.query));
+    expect(candidateStmt).toBeDefined();
+    const [explain] = await db.$client.unsafe(
+      `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${candidateStmt!.query}`,
+      candidateStmt!.parameters as never[],
+    );
+    const work = recursiveIssueWork(explain!["QUERY PLAN"][0].Plan);
+    // Only the 2 restricted rows (privateRoot and its child) may enter the recursive walk;
+    // the 120 open child matches must bypass it completely.
+    expect(work.inspectedRows).toBeLessThanOrEqual(8);
   });
 
   it.runIf(process.env.SEARCH_EVAL_SCALE === "1")("keeps agent search p95 under 2 s at 10k tasks / 30k comments", async () => {

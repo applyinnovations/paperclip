@@ -695,22 +695,49 @@ function implicitIssueOwnerCondition(
 /** One predicate for direct reads and SQL pushdown. Grants flow only from a task
  * to its privacy descendants, never from a child to its ancestors or siblings.
  * UNION bounds traversal even if historical data contains a cycle. */
-function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean> {
-  return issuePrivacyConditionFor(issuePrivacyPrincipal(actor));
+export function issueOpenToCompanySqlCondition(): SQL<boolean> {
+  return issuePrivacyConditionForPrincipals([null]);
+}
+
+function issueChannelMemberCondition(principal: ReturnType<typeof issuePrivacyPrincipal>): SQL<boolean> {
+  if (!principal) return sql<boolean>`false`;
+  return sql<boolean>`exists (
+    select 1 from ${channels} ch
+    where ch.id = ${issues.channelId} and ch.company_id = ${issues.companyId} and ch.visibility = 'private'
+      and (
+        ${principal.type === "agent" ? sql`ch.created_by_agent_id = ${principal.id}` : sql`ch.created_by_user_id = ${principal.id}`}
+        or exists (
+          select 1 from ${channelAccessMembers} cm
+          where cm.channel_id = ch.id and cm.subject_type = ${principal.type} and cm.subject_id = ${principal.id}
+        )
+      )
+  )`;
 }
 
 /**
- * True when no privacy rule restricts the issue: it and its privacy ancestors
- * are open and outside private projects. Text that anyone who reads another
- * issue may see (a system comment, say) may name only such an issue. A shared
- * privacy root is not enough: a grant or assignment on one private descendant
- * does not open its siblings or the root.
+ * True when an open task is outside private projects and its direct privacy
+ * parent (if any) is neither private nor in a private project. Because
+ * `privacy_ancestors` only traverses through private or private-project
+ * ancestors, any task satisfying this predicate is guaranteed open without
+ * running the recursive ancestor walk per row.
  */
-export function issueOpenToCompanySqlCondition(): SQL<boolean> {
-  return issuePrivacyConditionFor(null);
+function openUnrestrictedIssueCondition(): SQL<boolean> {
+  return sql<boolean>`coalesce(${issues.visibility} = 'open'
+    and (${issues.projectId} is null or not exists (
+      select 1 from ${projects} pp
+      where pp.id = ${issues.projectId} and pp.company_id = ${issues.companyId} and pp.visibility = 'private'
+    ))
+    and (${issues.privacyParentIssueId} is null or not exists (
+      select 1 from ${issues} rp
+      where rp.id = ${issues.privacyParentIssueId} and rp.company_id = ${issues.companyId}
+        and (rp.visibility = 'private' or exists (
+          select 1 from ${projects} rpp
+          where rpp.id = rp.project_id and rpp.company_id = rp.company_id and rpp.visibility = 'private'
+        ))
+    )), false)`;
 }
 
-function issuePrivacyConditionFor(principal: ReturnType<typeof issuePrivacyPrincipal>): SQL<boolean> {
+function issueRestrictedReadConditionFor(principal: ReturnType<typeof issuePrivacyPrincipal>): SQL<boolean> {
   const implicit = implicitIssueOwnerCondition({
     responsibleUserId: sql`n.responsible_user_id`,
     createdByUserId: sql`n.created_by_user_id`,
@@ -728,44 +755,22 @@ function issuePrivacyConditionFor(principal: ReturnType<typeof issuePrivacyPrinc
     where p.id = n.project_id and p.company_id = n.company_id and p.visibility = 'private'
       and m.subject_type = ${principal.type} and m.subject_id = ${principal.id}
   )` : sql`false`;
-  const issueChannelMember = principal ? sql`exists (
-    select 1 from ${channels} ch
-    where ch.id = ${issues.channelId} and ch.company_id = ${issues.companyId} and ch.visibility = 'private'
-      and (
-        ${principal.type === "agent" ? sql`ch.created_by_agent_id = ${principal.id}` : sql`ch.created_by_user_id = ${principal.id}`}
-        or exists (
-          select 1 from ${channelAccessMembers} cm
-          where cm.channel_id = ch.id and cm.subject_type = ${principal.type} and cm.subject_id = ${principal.id}
-        )
-      )
-  )` : sql`false`;
-  const channelPrivacyGate = sql<boolean>`(${issues.channelId} is null or not exists (
-    select 1 from ${channels} ch
-    where ch.id = ${issues.channelId} and ch.company_id = ${issues.companyId} and ch.visibility = 'private'
-  ) or ${issueChannelMember})`;
-  // A task with no private ancestor (open, no privacy parent, and either no
-  // project or a non-private project) — or one where this principal already
-  // holds implicit access directly on the row — satisfies the privacy check
-  // without running the recursive ancestor walk per row. Private channel gates
-  // stay outside this OR so channel privacy is always enforced, and every branch
-  // is strictly two-valued so `NOT (readable)` never collapses to NULL.
+  const issueChannelMember = issueChannelMemberCondition(principal);
   const directImplicit = implicitIssueOwnerCondition({
     responsibleUserId: sql`${issues.responsibleUserId}`,
     createdByUserId: sql`${issues.createdByUserId}`,
     assigneeUserId: sql`${issues.assigneeUserId}`,
     assigneeAgentId: sql`${issues.assigneeAgentId}`,
   }, principal);
-  const openUnrestricted = sql<boolean>`coalesce(${issues.visibility} = 'open'
-    and ${issues.privacyParentIssueId} is null
-    and (${issues.projectId} is null or not exists (
-      select 1 from ${projects} pp
-      where pp.id = ${issues.projectId} and pp.company_id = ${issues.companyId} and pp.visibility = 'private'
-    )), false)`;
-  return sql<boolean>`coalesce(${channelPrivacyGate} and (${openUnrestricted} or ${directImplicit} or exists (
+  return sql<boolean>`(${directImplicit} or exists (
     with recursive privacy_ancestors as (
-      select p.id, p.company_id, p.privacy_parent_issue_id, p.visibility, p.project_id,
-        p.responsible_user_id, p.created_by_user_id, p.assignee_user_id, p.assignee_agent_id
-      from issues p where p.id = ${issues.id} and p.company_id = ${issues.companyId}
+      select ${issues.id} as id, ${issues.companyId} as company_id,
+        ${issues.privacyParentIssueId} as privacy_parent_issue_id,
+        ${issues.visibility} as visibility, ${issues.projectId} as project_id,
+        ${issues.responsibleUserId} as responsible_user_id,
+        ${issues.createdByUserId} as created_by_user_id,
+        ${issues.assigneeUserId} as assignee_user_id,
+        ${issues.assigneeAgentId} as assignee_agent_id
       union
       (select p.id, p.company_id, p.privacy_parent_issue_id, p.visibility, p.project_id,
         p.responsible_user_id, p.created_by_user_id, p.assignee_user_id, p.assignee_agent_id
@@ -796,18 +801,42 @@ function issuePrivacyConditionFor(principal: ReturnType<typeof issuePrivacyPrinc
           and private_project.company_id = restricted.company_id
         where restricted.visibility = 'private' or private_project.visibility = 'private'
       )
-  )), false)`;
+  ))`;
+}
+
+function issuePrivacyConditionForPrincipals(
+  principals: ReadonlyArray<ReturnType<typeof issuePrivacyPrincipal>>,
+): SQL<boolean> {
+  const channelNotPrivate = sql<boolean>`(${issues.channelId} is null or not exists (
+    select 1 from ${channels} ch
+    where ch.id = ${issues.channelId} and ch.company_id = ${issues.companyId} and ch.visibility = 'private'
+  ))`;
+  const allChannelMembers = sql.join(principals.map(issueChannelMemberCondition), sql` and `);
+  const openUnrestricted = openUnrestrictedIssueCondition();
+  const allRestrictedReads = sql.join(principals.map(issueRestrictedReadConditionFor), sql` and `);
+  // Exact boolean factoring of per-principal `(channelGate AND (openUnrestricted OR restrictedRead))`:
+  // evaluates `channelNotPrivate` and `openUnrestricted` once instead of repeating them per principal,
+  // while keeping every branch strictly two-valued so `NOT (readable)` never collapses to NULL.
+  return sql<boolean>`coalesce(
+    (${channelNotPrivate} or (${allChannelMembers}))
+    and (${openUnrestricted} or (${allRestrictedReads})),
+    false
+  )`;
 }
 
 function issuePrivacyCondition(actor: AuthorizationActor): SQL<boolean> {
-  const own = issuePrivacyPrincipalCondition(actor);
+  const ownPrincipal = issuePrivacyPrincipal(actor);
   const userIds = actor.type === "agent"
     ? [...new Set([actor.onBehalfOfUserId, actor.authorizingUserId].filter((id): id is string => !!id))] : [];
+  const principals = [
+    ownPrincipal,
+    ...userIds.map((userId) => issuePrivacyPrincipal({ type: "board", userId, ignoreInstanceAdmin: true })),
+  ];
+  const privacy = issuePrivacyConditionForPrincipals(principals);
   // Shared agent grants cannot amplify either the task owner or external authorizer.
   return userIds.reduce((condition, userId) => sql<boolean>`(${condition}
-    and ${issuePrivacyPrincipalCondition({ type: "board", userId, ignoreInstanceAdmin: true })}
     and exists (select 1 from ${companyMemberships} m where m.company_id = ${issues.companyId}
-      and m.principal_type = 'user' and m.principal_id = ${userId} and m.status = 'active'))`, own);
+      and m.principal_type = 'user' and m.principal_id = ${userId} and m.status = 'active'))`, privacy);
 }
 export async function canActorReadIssuePrivacy(db: Db | DbTransaction, actor: AuthorizationActor, issue: IssuePrivacyRow) {
   return db.select({ id: issues.id }).from(issues)
