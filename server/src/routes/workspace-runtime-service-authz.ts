@@ -10,6 +10,7 @@ import { isLowTrustRuntimeManagementAllowed } from "../services/low-trust-runtim
 import { resolveCoreTrustPreset, type TrustPresetResolution } from "../services/trust-preset-resolver.js";
 import { WORKSPACE_RUNTIME_ELIGIBLE_ISSUE_STATUSES } from "../services/workspace-runtime-leases.js";
 import { readObject } from "../lib/objects.js";
+import { isInAgentChainOfCommand } from "../services/agent-chain-of-command.js";
 
 const WORKSPACE_RUNTIME_ELIGIBLE_ISSUE_STATUS_LIST: string[] = [...WORKSPACE_RUNTIME_ELIGIBLE_ISSUE_STATUSES];
 
@@ -343,4 +344,48 @@ export async function assertCanManageExecutionWorkspaceRuntimeServices(
     runId: req.actor.runId ?? null,
     issueId: runIssueId,
   };
+}
+
+/**
+ * Branch reconcile / workspace rebind (APP-7450): the Board, or a manager agent.
+ *
+ * An agent must pass the runtime-service checks above (same company, trust
+ * boundary, run scope) and must also be a manager of the work: a CEO with
+ * standard trust, or an agent strictly above the assignee of an open issue
+ * that uses this workspace in the reporting line. The assignee cannot
+ * reconcile its own workspace, and no agent is named in code.
+ */
+export async function assertCanReconcileExecutionWorkspaceAsManager(
+  db: Db,
+  req: Request,
+  input: {
+    companyId: string;
+    executionWorkspaceId: string;
+    sourceIssueId?: string | null;
+  },
+): Promise<WorkspaceRuntimeControlAuthorization> {
+  const authorization = await assertCanManageExecutionWorkspaceRuntimeServices(db, req, input);
+  if (req.actor.type === "board") return authorization;
+  const actorAgentId = req.actor.agentId!;
+  const [actorAgent] = await db.select({ role: agents.role, permissions: agents.permissions }).from(agents)
+    .where(and(eq(agents.id, actorAgentId), eq(agents.companyId, input.companyId)));
+  if (actorAgent?.role === "ceo"
+    && assertLowTrustCanManageRuntimeForActor({ companyId: input.companyId,
+      actorAgent: { id: actorAgentId, companyId: input.companyId, permissions: actorAgent.permissions } }).kind === "standard") {
+    return authorization;
+  }
+  const scope = [
+    eq(issues.executionWorkspaceId, input.executionWorkspaceId),
+    input.sourceIssueId ? eq(issues.id, input.sourceIssueId) : null,
+  ].filter((condition): condition is NonNullable<typeof condition> => condition !== null);
+  const assignees = await db.selectDistinct({ assigneeAgentId: issues.assigneeAgentId }).from(issues).where(and(
+    eq(issues.companyId, input.companyId),
+    isNull(issues.hiddenAt),
+    inArray(issues.status, WORKSPACE_RUNTIME_ELIGIBLE_ISSUE_STATUS_LIST),
+    scope.length === 1 ? scope[0]! : or(...scope),
+  ));
+  for (const { assigneeAgentId } of assignees) {
+    if (assigneeAgentId && await isInAgentChainOfCommand(db, assigneeAgentId, actorAgentId)) return authorization;
+  }
+  throw forbidden("Only the Board or a manager of this workspace's assignee can reconcile or rebind it");
 }

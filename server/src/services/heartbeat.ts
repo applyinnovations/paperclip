@@ -80,6 +80,7 @@ import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
 import { nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import { prepareAndSelectHeartbeatRuntime } from "./heartbeat/runtime-selection.js";
 import { createHeartbeatRunCompletion } from "./heartbeat/run-completion.js";
+import { createWorkspaceSelfHealRetry } from "./heartbeat/workspace-self-heal-retry.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 export {
   MAX_TURN_CONTINUATION_WAKE_REASON,
@@ -1983,6 +1984,7 @@ export function heartbeatService(
     finalizeAgentStatus,
     enqueueWakeup,
     issuesSvc,
+    scheduleWorkspaceSelfHealRetryIfEligible: createWorkspaceSelfHealRetry(db, { scheduleBoundedRetryForRun, appendRunEvent }),
     recovery,
     getCurrentUserRedactionOptions,
     budgetHooks,

@@ -51,6 +51,7 @@ import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, 
 import { recordEnvironmentProviderWaitDecision } from "../environment-provider-wait-metrics.js";
 import { DATABASE_UNAVAILABLE_WAIT_KEY, DATABASE_UNAVAILABLE_WAIT_RETRY_REASON, databaseUnavailableExhaustedEventMessage, databaseUnavailableRetryBudgetSpent, databaseUnavailableWaitFor, recordDatabaseUnavailableWaitDecision, withDatabaseUnavailableWaitRetry } from "../database-unavailable-wait.js";
 import { sandboxLostRetryBudgetSpent, withSandboxLostRetry } from "./sandbox-lost-retry.js";
+import { WORKSPACE_SELF_HEAL_QUARANTINE_ACTION, WORKSPACE_SELF_HEAL_RETRY_REASON, type WorkspaceSelfHealQuarantine } from "../workspace-self-heal.js";
 import { randomUUID } from "node:crypto";
 import {
   and,
@@ -523,6 +524,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       providerArtifactWait?: ProviderArtifactWait;
       preserveWakeContext?: boolean;
       forceFreshSession?: boolean;
+      /** A worktree workspace-self-heal proved safe and moved aside (APP-7450). */
+      workspaceSelfHealQuarantine?: WorkspaceSelfHealQuarantine | null;
     },
   ) {
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
@@ -822,11 +825,15 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             ),
           }
         : {};
+    const selfHealQuarantine = retryReason === WORKSPACE_SELF_HEAL_RETRY_REASON && isWorkspaceValidationFailedRun(run)
+      ? opts?.workspaceSelfHealQuarantine ?? null : null;
     const workspaceValidationRetryPayload =
       retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON &&
       isWorkspaceValidationFailedRun(run)
         ? readWorkspaceValidationPayloadFromRun(run)
-        : null;
+        : selfHealQuarantine
+          ? { ...readWorkspaceValidationPayloadFromRun(run), executionWorkspaceId: selfHealQuarantine.failedExecutionWorkspaceId }
+          : null;
     const shouldQuarantineWorkspaceForRetry =
       workspaceValidationRetryPayload !== null &&
       Object.keys(workspaceValidationRetryPayload).length > 0;
@@ -1388,6 +1395,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
                 sourceIssueId: failedWorkspace.sourceIssueId ?? null,
                 quarantinedAt: now.toISOString(),
                 workspaceValidation: workspaceValidationRetryPayload ?? {},
+                ...(selfHealQuarantine ? { selfHeal: selfHealQuarantine } : {}),
               };
               await tx
                 .update(executionWorkspaces)
@@ -1415,10 +1423,25 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
                 actorId: "heartbeat",
                 agentId: run.agentId,
                 runId: run.id,
-                action: "execution_workspace.workspace_validation_quarantined",
+                action: selfHealQuarantine
+                  ? WORKSPACE_SELF_HEAL_QUARANTINE_ACTION
+                  : "execution_workspace.workspace_validation_quarantined",
                 entityType: "execution_workspace",
                 entityId: failedWorkspace.id,
-                details: quarantine,
+                details: selfHealQuarantine
+                  ? {
+                      ...quarantine,
+                      selfHealReason: readNonEmptyString(workspaceValidationRetryPayload?.reason),
+                      actorType: "system",
+                      actorId: "heartbeat",
+                      agentId: run.agentId,
+                      runId: run.id,
+                      oldWorkspaceId: failedWorkspace.id,
+                      // The retry run realizes and binds the fresh workspace.
+                      newWorkspaceId: null,
+                      safetyVerdict: selfHealQuarantine.safetyVerdict,
+                    }
+                  : quarantine,
               });
               detachWorkspaceFromIssue =
                 issueWorkspace.executionWorkspaceId ===
@@ -2289,6 +2312,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         delayMs?: number;
         preserveWakeContext?: boolean;
         forceFreshSession?: boolean;
+        workspaceSelfHealQuarantine?: WorkspaceSelfHealQuarantine | null;
       },
     ) => {
       const run = await getRun(runId, { unsafeFullResultJson: true });

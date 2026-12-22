@@ -62,6 +62,8 @@ import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, 
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, attachPaperclipSessionMetadataToSessionParams } from "./workspaces.js";
+import type { createWorkspaceSelfHealRetry } from "./workspace-self-heal-retry.js";
+import { isWorkspaceSourceBusyFailure } from "../workspace-self-heal.js";
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { cancellationResultJson, controllerLeaseLossCancellation, readRunCancellation } from "../run-cancellation.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, LegacyControllerLeaseLostError } from "../legacy-controller-lease.js";
@@ -134,6 +136,7 @@ export interface HeartbeatRunCompletionDependencies extends Pick<RunState,
   Pick<HeartbeatRetryDependencies, "finalizeAgentStatus">,
   Pick<ReturnType<typeof createHeartbeatQueue>, "enqueueWakeup"> {
   issuesSvc: Pick<ReturnType<typeof issueService>, "addComment">;
+  scheduleWorkspaceSelfHealRetryIfEligible?: ReturnType<typeof createWorkspaceSelfHealRetry>;
   recovery: Pick<ReturnType<typeof recoveryService>, "reconcileLegacyContinuation" | "reconcileResolvedDependencyWakeBackstop">;
   getCurrentUserRedactionOptions: () => Promise<CurrentUserRedactionOptions>;
   budgetHooks: BudgetServiceHooks;
@@ -2133,6 +2136,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
                   : scheduleBoundedRetryForRun(livenessRun, failedAgent)
             : scheduleNativePreDispatchRetry(livenessRun, failedAgent).then(nativeRetry => nativeRetry
               ?? scheduleInteractionContinuationInfrastructureRetryIfEligible(livenessRun, failedAgent))
+              // APP-7450: a busy source or a broken worktree proven safe to replace heals itself.
+              .then(retry => retry ?? dependencies.scheduleWorkspaceSelfHealRetryIfEligible?.(livenessRun, failedAgent,
+                { sourceBusy: isWorkspaceSourceBusyFailure(outerErr) }) ?? null)
           ).catch((retryError) => {
             logger.warn(
               { err: retryError, runId: livenessRun.id },

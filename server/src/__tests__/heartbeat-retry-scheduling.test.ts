@@ -1,4 +1,8 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -31,6 +35,8 @@ import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.j
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.ts";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS, SERVER_RESTART_RETRY_MAX_ATTEMPTS } from "../services/execution-recovery-attempt.js";
+import { createWorkspaceSelfHealRetry } from "../services/heartbeat/workspace-self-heal-retry.js";
+import { WORKSPACE_SELF_HEAL_QUARANTINE_ACTION, WORKSPACE_SELF_HEAL_REFUSED_ACTION, WORKSPACE_SELF_HEAL_RETRY_REASON } from "../services/workspace-self-heal.js";
 
 const mockTelemetryClient = vi.hoisted(() => ({ track: vi.fn() }));
 const mockTrackAgentTaskRun = vi.hoisted(() => vi.fn());
@@ -1551,6 +1557,183 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
         eq(activityLog.action, "execution_workspace.workspace_validation_quarantined"),
       ));
     expect(activity).toHaveLength(0);
+  });
+
+  describe("workspace self-heal (APP-7450)", () => {
+    const roots: string[] = [];
+
+    afterEach(async () => {
+      await Promise.all(roots.splice(0).map((root) => fs.rm(root, { recursive: true, force: true })));
+    });
+
+    function git(cwd: string, ...args: string[]) {
+      return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", env: { ...process.env, LC_ALL: "C",
+        GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "test@example.invalid",
+        GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "test@example.invalid" } }).trim();
+    }
+
+    /** A pushed repository with a linked worktree checked out on a foreign branch. */
+    async function incoherentWorktree() {
+      const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "retry-self-heal-")));
+      roots.push(root);
+      const remote = path.join(root, "remote.git");
+      const repo = path.join(root, "repo");
+      execFileSync("git", ["init", "--bare", "-b", "main", remote]);
+      execFileSync("git", ["init", "-b", "main", repo]);
+      await fs.writeFile(path.join(repo, "README.md"), "hello\n");
+      git(repo, "add", "README.md");
+      git(repo, "commit", "-m", "initial");
+      git(repo, "remote", "add", "origin", remote);
+      git(repo, "push", "-u", "origin", "main");
+      git(repo, "branch", "issue-branch", "main");
+      const worktree = path.join(repo, ".paperclip", "worktrees", "issue-branch");
+      git(repo, "worktree", "add", "-b", "foreign-branch", worktree, "main");
+      return { repo, worktree };
+    }
+
+    async function seedSelfHealFixture(input: {
+      worktree: string;
+      errorCode?: string;
+      validation?: (workspaceId: string) => Record<string, unknown>;
+    }) {
+      const fixture = await seedMaxTurnFixture({ issueStatus: "in_progress" });
+      const projectId = randomUUID();
+      const executionWorkspaceId = randomUUID();
+      await db.insert(projects).values({ id: projectId, companyId: fixture.companyId, name: "App", status: "in_progress" });
+      await db.insert(executionWorkspaces).values({
+        id: executionWorkspaceId, companyId: fixture.companyId, projectId, sourceIssueId: fixture.issueId,
+        mode: "isolated_workspace", strategyType: "git_worktree", name: "issue-branch", status: "active",
+        cwd: input.worktree, providerRef: input.worktree, baseRef: "origin/main", branchName: "issue-branch",
+        providerType: "git_worktree", metadata: { existing: true },
+      });
+      await db.update(issues).set({ projectId, executionWorkspaceId, executionWorkspacePreference: "reuse_existing" })
+        .where(eq(issues.id, fixture.issueId));
+      const validation = input.validation?.(executionWorkspaceId) ?? {
+        reason: "git_worktree_branch_incoherence",
+        fingerprint: "workspace_incoherence:v1:sha256:self-heal",
+        executionWorkspaceId,
+        worktreePath: input.worktree,
+        expectedBranch: "issue-branch",
+        actualBranch: "foreign-branch",
+      };
+      await db.update(heartbeatRuns).set({
+        error: "workspace validation failed before dispatch",
+        errorCode: input.errorCode ?? "workspace_validation_failed",
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+          ...(input.errorCode === "setup_failed" ? {} : { workspaceValidation: validation }) },
+      }).where(eq(heartbeatRuns.id, fixture.runId));
+      return { ...fixture, executionWorkspaceId };
+    }
+
+    function selfHealRetry() {
+      return createWorkspaceSelfHealRetry(db, {
+        scheduleBoundedRetryForRun: (run, _agent, opts) => heartbeat.scheduleBoundedRetry(run.id, opts),
+        appendRunEvent: async () => undefined,
+      });
+    }
+
+    async function loadRunAndAgent(runId: string, agentId: string) {
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+      return { run: run!, agent: agent! };
+    }
+
+    it("quarantines a clean, pushed incoherent worktree and retries in a fresh workspace", async () => {
+      const { repo, worktree } = await incoherentWorktree();
+      const { companyId, agentId, issueId, runId, executionWorkspaceId } = await seedSelfHealFixture({ worktree });
+      const { run, agent } = await loadRunAndAgent(runId, agentId);
+
+      const scheduled = await selfHealRetry()(run, agent, { sourceBusy: false });
+
+      expect(scheduled?.outcome).toBe("scheduled");
+      await expect(fs.access(worktree)).rejects.toThrow();
+      const quarantined = (await fs.readdir(path.join(repo, ".paperclip", "stale-worktrees")))[0]!;
+      expect(git(path.join(repo, ".paperclip", "stale-worktrees", quarantined), "status", "--porcelain")).toBe("");
+      const [issue] = await db.select({ executionWorkspaceId: issues.executionWorkspaceId }).from(issues)
+        .where(eq(issues.id, issueId));
+      expect(issue?.executionWorkspaceId).toBeNull();
+      const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, executionWorkspaceId));
+      expect(workspace).toMatchObject({ status: "archived", cleanupReason: "workspace_validation_failed" });
+      expect(workspace?.metadata).toMatchObject({ workspaceValidationQuarantine: { selfHeal: {
+        safetyVerdict: "clean_and_pushed", failedExecutionWorkspaceId: executionWorkspaceId, attempt: 1, maxAttempts: 2,
+        worktreePath: worktree } } });
+      const [activity] = await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),
+        eq(activityLog.action, WORKSPACE_SELF_HEAL_QUARANTINE_ACTION)));
+      expect(activity?.details).toMatchObject({ issueId, selfHealReason: "git_worktree_branch_incoherence",
+        actorType: "system", agentId, runId, oldWorkspaceId: executionWorkspaceId, newWorkspaceId: null,
+        safetyVerdict: "clean_and_pushed" });
+      const [retryRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId));
+      expect(retryRun).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: WORKSPACE_SELF_HEAL_RETRY_REASON });
+      expect(retryRun?.contextSnapshot).toMatchObject({ workspaceValidationRecovery: {
+        strategy: "quarantine_failed_workspace_and_retry_clean", failedExecutionWorkspaceId: executionWorkspaceId } });
+    });
+
+    it.each([
+      { name: "uncommitted files", prepare: async (worktree: string) => fs.writeFile(path.join(worktree, "README.md"), "edited\n"), verdict: "dirty" },
+      { name: "an unpushed commit", prepare: async (worktree: string) => {
+        await fs.writeFile(path.join(worktree, "local.txt"), "local\n");
+        git(worktree, "add", "local.txt");
+        git(worktree, "commit", "-m", "local only");
+      }, verdict: "unpushed_commits" },
+    ])("refuses to quarantine a worktree with $name and keeps the recovery hold", async ({ prepare, verdict }) => {
+      const { worktree } = await incoherentWorktree();
+      await prepare(worktree);
+      const { companyId, agentId, issueId, runId, executionWorkspaceId } = await seedSelfHealFixture({ worktree });
+      const { run, agent } = await loadRunAndAgent(runId, agentId);
+
+      expect(await selfHealRetry()(run, agent, { sourceBusy: false })).toBeNull();
+
+      await expect(fs.access(worktree)).resolves.toBeUndefined();
+      const [workspace] = await db.select({ status: executionWorkspaces.status }).from(executionWorkspaces)
+        .where(eq(executionWorkspaces.id, executionWorkspaceId));
+      expect(workspace?.status).toBe("active");
+      const [issue] = await db.select({ executionWorkspaceId: issues.executionWorkspaceId }).from(issues)
+        .where(eq(issues.id, issueId));
+      expect(issue?.executionWorkspaceId).toBe(executionWorkspaceId);
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId))).toHaveLength(0);
+      const [failed] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(failed?.resultJson).toMatchObject({ workspaceSelfHeal: { refusal: "data_loss_risk", safety: { safe: false, verdict } } });
+      const [refusal] = await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),
+        eq(activityLog.action, WORKSPACE_SELF_HEAL_REFUSED_ACTION)));
+      expect(refusal?.details).toMatchObject({ refusal: "data_loss_risk", safetyVerdict: verdict, oldWorkspaceId: executionWorkspaceId });
+    });
+
+    it("stops quarantining after two attempts for the same issue and failure", async () => {
+      const { worktree } = await incoherentWorktree();
+      const { companyId, agentId, issueId, runId, executionWorkspaceId } = await seedSelfHealFixture({ worktree });
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        await db.insert(activityLog).values({ companyId, actorType: "system", actorId: "heartbeat",
+          action: WORKSPACE_SELF_HEAL_QUARANTINE_ACTION, entityType: "execution_workspace", entityId: randomUUID(),
+          details: { issueId, selfHealReason: "git_worktree_branch_incoherence" } });
+      }
+      const { run, agent } = await loadRunAndAgent(runId, agentId);
+
+      expect(await selfHealRetry()(run, agent, { sourceBusy: false })).toBeNull();
+
+      await expect(fs.access(worktree)).resolves.toBeUndefined();
+      const [failed] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(failed?.resultJson).toMatchObject({ workspaceSelfHeal: { refusal: "attempt_cap_reached", attempts: 2,
+        executionWorkspaceId } });
+    });
+
+    it("retries a busy workspace source with jittered backoff instead of holding the issue", async () => {
+      const { worktree } = await incoherentWorktree();
+      const { agentId, runId, executionWorkspaceId, now } = await seedSelfHealFixture({ worktree, errorCode: "setup_failed" });
+      const { run, agent } = await loadRunAndAgent(runId, agentId);
+
+      const scheduled = await selfHealRetry()(run, agent, { sourceBusy: true });
+
+      expect(scheduled?.outcome).toBe("scheduled");
+      const [retryRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId));
+      expect(retryRun).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: WORKSPACE_SELF_HEAL_RETRY_REASON,
+        scheduledRetryAttempt: 1 });
+      expect(retryRun!.scheduledRetryAt!.getTime()).toBeGreaterThan(now.getTime());
+      const [workspace] = await db.select({ status: executionWorkspaces.status }).from(executionWorkspaces)
+        .where(eq(executionWorkspaces.id, executionWorkspaceId));
+      expect(workspace?.status).toBe("active");
+      // A setup failure that is not lock contention is not this lane's.
+      expect(await selfHealRetry()(run, agent, { sourceBusy: false })).toBeNull();
+    });
   });
 
   it("does not schedule accepted interaction continuation infra retries after terminal issue status", async () => {
