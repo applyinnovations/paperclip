@@ -544,6 +544,32 @@ def write_sysroot(root, *, proc_cgroup=None, files=None, meminfo_kib=None):
     return root
 
 
+class CheckWriteProbeTests(unittest.TestCase):
+    def run_probe(self, path, files):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = write_sysroot(pathlib.Path(tmp) / "root", proc_cgroup=f"0::{path}\n", files=files)
+            fx = ChangedCiFixture(tmp, pr_files={"server/src/app.ts": "export {};\n", **SERVER_TESTS_2})
+            proc = fx.run(extra_env={"XLAB_CI_SYSROOT": str(root), "CI_USERNS_NONROOT_UID": "1000"})
+            self.assertEqual(proc.returncode, 0, describe(proc))
+            return [line for line in proc.stderr.splitlines() if line.startswith("xlab_io snapshot=")]
+
+    def test_container_totals_include_shell_entry_and_exit(self):
+        lines = self.run_probe(POD_CGROUP, {
+            "io.stat": "259:1 wbytes=999999\n",
+            f"{POD_CGROUP.lstrip('/')}/io.stat": "259:1 rbytes=5 wbytes=32 wios=1\n8:0 wbytes=0\n",
+        })
+        self.assertEqual(lines, [
+            f"xlab_io snapshot={point} device={dev} total_write_bytes={total}"
+            for point in ("shell", "exit") for dev, total in (("259:1", 32), ("8:0", 0))
+        ])
+
+    def test_missing_step_data_never_falls_back_to_host(self):
+        self.assertEqual(self.run_probe(POD_CGROUP, {"io.stat": "259:1 wbytes=999999\n"}), [
+            "xlab_io snapshot=shell status=unavailable",
+            "xlab_io snapshot=exit status=unavailable",
+        ])
+
+
 class RealPodMemoryProbeTests(unittest.TestCase):
     """APP-8346: the probe reads the run step's own cgroup, as test-affected's
     pod lays it out, not only the XLAB_CI_MEMORY_LIMIT_BYTES hook.

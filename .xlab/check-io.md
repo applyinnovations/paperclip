@@ -18,3 +18,10 @@ whole-run xlab_io samples separately from the sequential pnpm-cache,
 install and preflight phases. Tests and typechecking overlap, so their
 writes stay in the whole-run sample. Verify physical worker writes and
 duration before changing any automatic routing.
+
+Both PR runners log cumulative per-device run-container counters at shell
+entry and exit. Compare the exit values directly for matched fresh containers.
+The shell entry value includes toolchain setup. Subtracting it removes
+that work from the measurement. These counters exclude image pulls, clone,
+separate seed steps and cleanup after the script exits. Missing readings
+and delayed writeback limit attribution. Check node counters separately.
