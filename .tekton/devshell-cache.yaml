@@ -13,6 +13,8 @@
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
+  labels:
+    ci.xlab.now/log-buffer: memory
   generateName: devshell-cache-
   annotations:
     pipelinesascode.tekton.dev/on-event: "[push]"

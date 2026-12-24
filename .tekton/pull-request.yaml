@@ -20,6 +20,8 @@
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
+  labels:
+    ci.xlab.now/log-buffer: memory
   generateName: test-affected-
   annotations:
     # Ready pull requests targeting any branch (including stacked PRs, always
