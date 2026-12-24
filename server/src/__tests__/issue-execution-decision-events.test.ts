@@ -5,6 +5,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
+  agentRuntimeState,
   agentWakeupRequests,
   agents,
   companies,
@@ -77,6 +78,7 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
     await db.delete(agentWakeupRequests);
     await db.delete(issues);
     await db.delete(companyMemberships);
+    await db.delete(agentRuntimeState);
     await db.delete(agents);
     await db.delete(companies);
   });
@@ -116,6 +118,7 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
     reviewerAgentId: string;
     identifier: string;
     requireReviewedSha?: boolean;
+    approvalUserId?: string;
     description?: string;
   }) {
     const issueId = randomUUID();
@@ -138,7 +141,12 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
           approvalsNeeded: 1,
           participants: [{ id: randomUUID(), type: "agent", agentId: input.reviewerAgentId }],
           ...(input.requireReviewedSha ? { requireReviewedSha: true } : {}),
-        }],
+        }, ...(input.approvalUserId ? [{
+          id: randomUUID(),
+          type: "approval" as const,
+          approvalsNeeded: 1 as const,
+          participants: [{ id: randomUUID(), type: "user" as const, userId: input.approvalUserId }],
+        }] : [])],
       },
       executionState: {
         status: "pending",
@@ -1121,6 +1129,42 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
         pendingDecision: { stageId, stageType: "review", outcome: "approved" },
       }),
     ).resolves.toBeUndefined();
+  });
+
+  it("persists only the new SHA review in the active cycle after Board feedback", async () => {
+    const seeded = await seedCompany("XSH");
+    const { companyId, reviewerAgentId, implementerAgentId } = seeded;
+    const { issueId, stageId } = await seedPendingReview({
+      ...seeded, identifier: "XSH-1", requireReviewedSha: true, approvalUserId: "board-user",
+    });
+    await db.insert(companyMemberships).values({
+      companyId, principalType: "user", principalId: "board-user", status: "active", membershipRole: "owner",
+    });
+    const path = `/api/issues/${issueId}`;
+    async function patchAs(agentId: string, body: Record<string, string>) {
+      const run = await seedRun(companyId, agentId, issueId);
+      const response = await request(app(agentActor(companyId, agentId, run))).patch(path).send(body);
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      return response;
+    }
+    const first = await patchAs(reviewerAgentId, { decision: "approve", comment: `Reviewed-SHA: ${REVIEWED_SHA}` });
+    const board = app({
+      type: "board", userId: "board-user", companyIds: [companyId], source: "local_implicit", isInstanceAdmin: true,
+    });
+    await request(board).patch(path).send({ decision: "request_changes", comment: "Revise the patch." }).expect(200);
+    const retry = await patchAs(implementerAgentId, { status: "done", comment: "Updated the patch." });
+    expect(retry.body.executionState).toMatchObject({ currentStageId: stageId, completedStageIds: [], cycleDecisionIds: [] });
+
+    const fresh = await patchAs(reviewerAgentId, { decision: "approve", comment: `Reviewed-SHA: ${"b".repeat(40)}` });
+    expect(fresh.body.assigneeUserId).toBe("board-user");
+    expect(fresh.body.executionState.currentStageId).toBe(first.body.executionState.currentStageId);
+    const [persisted] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(persisted.executionState).toMatchObject({
+      completedStageIds: [stageId], cycleDecisionIds: [fresh.body.executionState.lastDecisionId],
+    });
+    const history = await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId));
+    expect(history).toHaveLength(3);
+    expect(history.map((row) => row.id)).toContain(first.body.executionState.lastDecisionId);
   });
 
   it("upgrades a legacy two-stage executionState across stage-2 changes_requested -> resubmit -> approve without replaying stage 1", async () => {
