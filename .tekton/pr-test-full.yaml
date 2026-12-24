@@ -18,6 +18,8 @@
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
+  labels:
+    ci.xlab.now/log-buffer: memory
   generateName: pr-test-full-
   annotations:
     pipelinesascode.tekton.dev/on-comment: "^/test-full(\\s|$)"
