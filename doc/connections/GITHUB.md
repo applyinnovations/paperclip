@@ -218,13 +218,20 @@ Set it in the agent's `permissions` in `.paperclip.yaml`, or with
 | Profile | Token permissions | Typical agents |
 | --- | --- | --- |
 | `write` (default) | All permissions of the installation | Engineers, release managers |
-| `review` | Contents, Checks, Commit statuses: read. Pull requests, Issues: write | Code reviewers |
-| `read-only` | Contents, Pull requests, Checks, Commit statuses: read. Issues: write | Verifiers |
+| `review` | Metadata, Contents, Checks, Commit statuses: read. Pull requests, Issues: write | Code reviewers |
+| `read-only` | Metadata, Contents, Pull requests, Checks, Commit statuses: read. Issues: write | Verifiers |
 
 Paperclip mints `review` and `read-only` tokens with GitHub's per-token
 `permissions`. GitHub itself refuses writes that the profile does not allow.
 For example, `git push` with a `review` token gets HTTP 403. Tokens are cached
 per company, App installation and profile.
+
+The installation must grant every permission a `review` or `read-only` token
+requests. If it lacks one, GitHub refuses to mint the token with HTTP 422.
+Paperclip then logs a `github_app_installation_permission_rejected` warning
+with the company, installation, profile and requested permissions, and the
+agent gets no token. To fix it, add the missing permission to the GitHub App's
+repository permissions, then accept the permission update on the installation.
 
 An agent with `review` or `read-only` gets only these App tokens. Personal and
 dedicated connection tokens, company-secret tokens and server environment
